@@ -1,5 +1,17 @@
 # Changelog
 
+## 2.1.0 (2026-12-07)
+
+### Architecture, Distributed Persistence & Offline Testing Upgrade
+
+* **Domain Coordinators (`@wiersect/wacore/coordinators`)**: Clean domain-separated coordinators (`messages`, `groups`, `newsletters`, `communities`, `profile`, `privacy`, `presence`, `status`, `business`) mounted directly on `WiersectClient` (`client.coordinators`, `client.messages`, `client.groups`, `client.newsletters`, `client.communities`, `client.profile`, `client.privacy`, `client.presence`, `client.statusCoordinator`, `client.business`).
+* **Zero-Dep RESP2 TCP/TLS Redis Client, Auth & Store (`@wiersect/wacore/redis`)**: Pure Node.js (`node:net` + `node:tls`) Redis client (`WiersectRespClient`, `createRespRedisClient`, `parseRedisUrl`, `encodeRespCommand`, `tryParseRespFrame`), multi-tenant `useRedisAuthState`, bounded-L1 `WiersectRedisStore`, and automatic `redis://`/`rediss://` detection in `useWiersectAuthState()` and `connectWiersect()`.
+* **Write-Behind & Composite Multi-Backend Persistence (`@wiersect/wacore/persistence`)**: `createWriteBehindAuthState` (read-through hot cache + coalesced async batch flush for bursty Signal key writes) and `createCompositeAuthState` (per-`SignalDataTypeMap`-category routing across specialized storage backends such as AES-256-GCM Vault + Redis/SQLite).
+* **In-Process Offline Test Harness (`@wiersect/wacore/testing`)**: `createWiersectTestHarness` for deterministic end-to-end testing of command routers, interactive button clicks, wizard scenes, moderation plugins, anti-call guards, polls, and coordinators without connecting to live WhatsApp servers.
+* **24 Modular ESM Subpath Exports**: Zero additional runtime npm dependencies added.
+
+---
+
 ## 2.0.0 (2026-12-07)
 
 ### Major Platform & Security Architecture Upgrade

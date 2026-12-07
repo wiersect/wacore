@@ -1,8 +1,8 @@
 {
   "name": "@wiersect/wacore",
   "type": "module",
-  "version": "2.0.0",
-  "description": "Wiersect WhatsApp Multi-Device Platform — Modular Engine with AES-256-GCM Encrypted Session Vault, SQLite FTS Store, Interactive UI & Fluent Builders, Zero-Dep Sticker EXIF, Wizard Scenes, Multi-Bot Fleet, Signed Webhooks & REST Bridge, Shield Plugins, Cron Broadcaster, Priority Anti-Spam Queue & Prometheus Telemetry",
+  "version": "2.1.0",
+  "description": "Wiersect WhatsApp Multi-Device Platform — Modular Engine with Domain Coordinators, Zero-Dep RESP2 Redis, AES-256-GCM Session Vault, Write-Behind & Composite Persistence, SQLite Store, Interactive Builders, Wizard Scenes, Multi-Bot Fleet, Signed Webhooks, REST Bridge & Offline Test Harness",
   "keywords": [
     "whatsapp",
     "whatsapp-api",
@@ -102,6 +102,22 @@
       "types": "./lib/Fleet/index.d.ts",
       "default": "./lib/Fleet/index.js"
     },
+    "./coordinators": {
+      "types": "./lib/Coordinators/index.d.ts",
+      "default": "./lib/Coordinators/index.js"
+    },
+    "./redis": {
+      "types": "./lib/Redis/index.d.ts",
+      "default": "./lib/Redis/index.js"
+    },
+    "./persistence": {
+      "types": "./lib/Persistence/index.d.ts",
+      "default": "./lib/Persistence/index.js"
+    },
+    "./testing": {
+      "types": "./lib/Testing/index.d.ts",
+      "default": "./lib/Testing/index.js"
+    },
     "./client": {
       "types": "./lib/Client/index.d.ts",
       "default": "./lib/Client/index.js"
@@ -115,7 +131,6 @@
     "lib/**/*.d.ts",
     "WAProto/index.js",
     "WAProto/index.d.ts",
-    "NOTICE.md",
     "engine-requirements.js"
   ],
   "scripts": {

@@ -92,7 +92,7 @@ describe('interactive buttons modification', () => {
 					title: 'Main Menu',
 					subtitle: 'Choose action',
 					text: 'Silakan pilih layanan:',
-					footer: 'WhiskeySockets Mod',
+					footer: '@wiersect/wacore',
 					offer: {
 						text: 'Promo 50%',
 						url: 'https://example.com/promo',
@@ -124,7 +124,7 @@ describe('interactive buttons modification', () => {
 			const flow = msg.interactiveMessage?.nativeFlowMessage
 			expect(msg.interactiveMessage?.header?.title).toBe('Main Menu')
 			expect(msg.interactiveMessage?.body?.text).toBe('Silakan pilih layanan:')
-			expect(msg.interactiveMessage?.footer?.text).toBe('WhiskeySockets Mod')
+			expect(msg.interactiveMessage?.footer?.text).toBe('@wiersect/wacore')
 			expect(msg.messageContextInfo?.deviceListMetadataVersion).toBe(2)
 			expect(flow?.buttons).toHaveLength(5)
 			expect(flow?.buttons?.[0]?.name).toBe('quick_reply')

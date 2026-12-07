@@ -2,12 +2,12 @@ import makeWASocket, { getButtonResponse, useMultiFileAuthState } from '../src'
 
 /**
  * Contoh penggunaan fitur Interactive Buttons, List, Carousel, dan parser klik tombol
- * pada WhiskeySockets/Baileys hasil modifikasi.
+ * pada @wiersect/wacore.
  *
  * Jalankan dengan: npm run example:buttons
  */
 async function startBot() {
-	const { state, saveCreds } = await useMultiFileAuthState('baileys_auth_info')
+	const { state, saveCreds } = await useMultiFileAuthState('wiersect_auth_info')
 	const sock = makeWASocket({ auth: state })
 
 	sock.ev.on('creds.update', saveCreds)
@@ -37,7 +37,7 @@ async function startBot() {
 					{
 						title: 'Menu Utama',
 						text: 'Pilih layanan yang kamu butuhkan:',
-						footer: 'WhiskeySockets/Baileys Mod',
+						footer: '@wiersect/wacore',
 						interactiveButtons: [
 							{ id: 'order_now', text: 'Pesan Sekarang' },
 							{ url: 'https://example.com', text: 'Buka Website' },

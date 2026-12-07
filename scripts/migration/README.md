@@ -93,6 +93,6 @@ To run the rollback check with another implementation on the current side, pass 
 ## Notes
 
 - Old releases are data. `install-versions.mjs` never runs their install scripts. Their code runs only when the generator or the rollback check imports them.
-- Up to 7.0.0-rc13, `libsignal` is a git dependency on `whiskeysockets/libsignal-node`, so a fresh install gets today's HEAD of that repo (6.0.1, commit 64345d0 when these fixtures were generated), not the commit users got at the time. The manifest records what was used.
+- Up to 7.0.0-rc13, `libsignal` is a git dependency on `libsignal-node`, so a fresh install gets today's HEAD of that repo (6.0.1, commit 64345d0 when these fixtures were generated), not the commit users got at the time. The manifest records what was used.
 - 6.17.16 pulls in a git-hosted eslint config and many dev packages; its install takes the longest (about 15 minutes on a cold cache).
 - No published release ships `useSqliteAuthState`, so every fixture is multi-file. The SQLite path is covered by migrating each fixture into SQLite with the current build.

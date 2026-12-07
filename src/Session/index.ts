@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs'
 import { dirname, extname } from 'node:path'
+import { type RedisCommandExecutor, useRedisAuthState } from '../Redis'
 import type { AuthenticationState, SignalDataSet, SignalDataTypeMap } from '../Types'
 import { initAuthCreds } from '../Utils/auth-utils'
 import type { ILogger } from '../Utils/logger'
@@ -8,11 +9,21 @@ import { useMultiFileAuthState } from '../Utils/use-multi-file-auth-state'
 import { useSqliteAuthState } from '../Utils/use-sqlite-auth-state'
 import { useEncryptedVaultAuthState, type VaultKdfOptions } from '../Vault'
 
-export type WiersectSessionBackend = 'memory' | 'sqlite' | 'folder' | 'vault'
+export type WiersectSessionBackend = 'memory' | 'sqlite' | 'folder' | 'vault' | 'redis'
 
 export type WiersectSessionTarget =
 	| string
 	| { type: 'memory' }
+	| {
+			type: 'redis'
+			url?: string
+			client?: RedisCommandExecutor
+			prefix?: string
+			ttlSec?: number
+			/** Optional existing multi-file auth folder to migrate into Redis on first boot */
+			migrateFromFolder?: string
+			logger?: ILogger
+	  }
 	| {
 			type: 'sqlite'
 			dbPath: string
@@ -146,6 +157,41 @@ export const useMemoryAuthState = (): WiersectAuthHandle => {
 export const useWiersectAuthState = async (target: WiersectSessionTarget): Promise<WiersectAuthHandle> => {
 	if (target === ':memory:' || (typeof target === 'object' && target.type === 'memory')) {
 		return useMemoryAuthState()
+	}
+
+	const isRedisString = typeof target === 'string' && /^rediss?:\/\//i.test(target)
+	if (isRedisString || (typeof target === 'object' && target.type === 'redis')) {
+		const opts = typeof target === 'string' ? { url: target } : target
+		const redisAuth = await useRedisAuthState({
+			url: opts.url,
+			client: 'client' in opts ? opts.client : undefined,
+			prefix: 'prefix' in opts ? opts.prefix : undefined,
+			ttlSec: 'ttlSec' in opts ? opts.ttlSec : undefined
+		})
+
+		if (
+			'migrateFromFolder' in opts &&
+			opts.migrateFromFolder &&
+			!redisAuth.state.creds.registered &&
+			(await pathExists(opts.migrateFromFolder))
+		) {
+			const legacy = await useMultiFileAuthState(opts.migrateFromFolder)
+			if (legacy.state.creds.registered || legacy.state.creds.me?.id) {
+				await migrateAuthState({
+					from: legacy.state,
+					to: redisAuth.state,
+					logger: opts.logger
+				})
+				await redisAuth.saveCreds()
+			}
+		}
+
+		return {
+			state: redisAuth.state,
+			saveCreds: redisAuth.saveCreds,
+			close: redisAuth.close,
+			backend: 'redis'
+		}
 	}
 
 	if (typeof target === 'object' && target.type === 'vault') {
