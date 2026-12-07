@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { WIERSECT_NAME, WIERSECT_VERSION } from '../Branding'
+import { createSseHub, renderWiersectDashboardHtml, type WiersectSseHub } from '../Dashboard'
 import type { WiersectInspector } from '../Inspector'
 import type { WiersectMcpServer } from '../Mcp'
 import { sendStickerMessage, type StickerConversionOptions } from '../Media/sticker'
@@ -222,6 +223,7 @@ export const createWebhookDispatcher = (options: WiersectWebhookOptions): Wierse
 	new WiersectWebhookDispatcher(options)
 
 export type BridgeClientHost = SerializerSocketContext & {
+	readonly ev?: Pick<BaileysEventEmitter, 'on' | 'off'>
 	readonly status?: SocketStatus
 	readonly user?: { id?: string; name?: string; lid?: string }
 	readonly telemetry?: WiersectTelemetry
@@ -291,6 +293,8 @@ export class WiersectHttpBridge {
 	private readonly maxBodyBytes: number
 	private readonly defaultPort: number
 	private readonly defaultHost: string
+	public readonly sse: WiersectSseHub
+	private unbindSse?: () => void
 
 	constructor(
 		private readonly client: BridgeClientHost,
@@ -301,25 +305,32 @@ export class WiersectHttpBridge {
 		this.maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? 5 * 1024 * 1024)
 		this.defaultPort = options.port ?? 3000
 		this.defaultHost = options.host ?? '127.0.0.1'
+		this.sse = createSseHub()
+		if (client.ev) {
+			this.unbindSse = this.sse.bind(client.ev)
+		}
 	}
 
-	private isAuthorized(req: IncomingMessage, pathname: string): boolean {
+	private isAuthorized(req: IncomingMessage, url: URL): boolean {
 		if (!this.apiKey) {
 			return true
 		}
 
-		if (this.publicHealth && req.method === 'GET' && pathname === '/health') {
+		if (this.publicHealth && req.method === 'GET' && url.pathname === '/health') {
 			return true
 		}
 
 		const authHeader = req.headers.authorization
 		const apiKeyHeader = req.headers['x-api-key']
+		const queryToken = url.searchParams.get('token')
 		const provided =
 			typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
 				? authHeader.slice(7).trim()
 				: typeof apiKeyHeader === 'string'
 					? apiKeyHeader.trim()
-					: ''
+					: typeof queryToken === 'string'
+						? queryToken.trim()
+						: ''
 
 		return Boolean(provided && constantTimeEqualStrings(provided, this.apiKey))
 	}
@@ -329,7 +340,7 @@ export class WiersectHttpBridge {
 		const pathname = url.pathname
 		const method = req.method || 'GET'
 
-		if (!this.isAuthorized(req, pathname)) {
+		if (!this.isAuthorized(req, url)) {
 			sendJson(res, 401, { ok: false, error: 'Unauthorized' })
 			return
 		}
@@ -370,6 +381,83 @@ export class WiersectHttpBridge {
 					ok: true,
 					metrics: this.client.telemetry ? this.client.telemetry.getSnapshot(extra) : extra
 				})
+				return
+			}
+
+			if (method === 'GET' && pathname === '/dashboard') {
+				const snap = this.client.telemetry?.getSnapshot({
+					queueSize: this.client.sendQueue?.size ?? 0,
+					queuePending: this.client.sendQueue?.pending ?? 0
+				})
+				const outboxStats = this.client.outbox ? await this.client.outbox.getStats() : undefined
+				const deadLetters = this.client.outbox ? await this.client.outbox.listDeadLetters() : undefined
+				const html = renderWiersectDashboardHtml({
+					status: this.client.status ?? 'unknown',
+					user: this.client.user ?? null,
+					uptimeSec: Number(((Date.now() - this.startedAt) / 1000).toFixed(2)),
+					queueSize: this.client.sendQueue?.size ?? 0,
+					queuePending: this.client.sendQueue?.pending ?? 0,
+					metrics: snap
+						? {
+								messagesIn: snap.messagesReceived,
+								messagesOut: snap.messagesSent,
+								errors: snap.commandErrors,
+								latencyP50Ms: snap.commandLatency.p50Ms,
+								latencyP95Ms: snap.commandLatency.p95Ms
+							}
+						: undefined,
+					outboxStats,
+					deadLetters,
+					recentEntries: this.client.inspector?.getEntries({ limit: 20 }),
+					apiTokenQuery: url.searchParams.get('token') ?? undefined
+				})
+				res.writeHead(200, {
+					'Content-Type': 'text/html; charset=utf-8',
+					'Content-Length': Buffer.byteLength(html)
+				})
+				res.end(html)
+				return
+			}
+
+			if (method === 'GET' && pathname === '/events') {
+				this.sse.subscribe(req, res)
+				return
+			}
+
+			if (method === 'GET' && pathname === '/outbox') {
+				if (!this.client.outbox) {
+					sendJson(res, 200, { ok: true, enabled: false, stats: null, deadLetters: [] })
+					return
+				}
+
+				const [stats, deadLetters] = await Promise.all([
+					this.client.outbox.getStats(),
+					this.client.outbox.listDeadLetters()
+				])
+				sendJson(res, 200, { ok: true, enabled: true, stats, deadLetters })
+				return
+			}
+
+			if (method === 'POST' && pathname === '/outbox/retry') {
+				if (!this.client.outbox) {
+					sendJson(res, 400, { ok: false, error: 'Durable outbox is not enabled' })
+					return
+				}
+
+				const body = await readJsonBody(req, this.maxBodyBytes)
+				const id = typeof body.id === 'string' ? body.id : ''
+				if (!id) {
+					sendJson(res, 400, { ok: false, error: 'Field "id" is required' })
+					return
+				}
+
+				const job = await this.client.outbox.retryDeadLetter(id)
+				if (!job) {
+					sendJson(res, 404, { ok: false, error: 'Dead-letter job not found' })
+					return
+				}
+
+				sendJson(res, 200, { ok: true, job })
 				return
 			}
 
@@ -493,6 +581,9 @@ export class WiersectHttpBridge {
 	}
 
 	stop(): Promise<void> {
+		this.unbindSse?.()
+		this.unbindSse = undefined
+		this.sse.closeAll()
 		const server = this.server
 		this.server = undefined
 		if (!server) {

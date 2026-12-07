@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.1.0 (2026-12-07)
+
+### Full Developer & Bot Ecosystem Expansion
+
+* **Official `wacore` CLI & Project Scaffolder (`@wiersect/wacore/cli`, `bin/wacore.js`)**: Zero-dep `npx wacore` binary with `wacore init <dir> --template basic|group-admin|store-bot|ai-agent|gateway` (generates full TypeScript project + Dockerfile + `.env.example`), `wacore doctor [--json]` (checks Node, SQLite, `sharp`, `ffmpeg`), `wacore vault inspect <file>`, and headless `wacore mcp`.
+* **Embedded Dark-Mode Web Admin Dashboard & Live SSE Hub (`@wiersect/wacore/dashboard`)**: Zero-dependency HTML5 Control Plane mounted at `GET /dashboard`, live Server-Sent Events stream (`GET /events`), and Outbox DLQ management (`GET /outbox`, `POST /outbox/retry`) directly inside `WiersectHttpBridge`.
+* **Zero-Dep Multi-LLM AI Hub (`@wiersect/wacore/ai`)**: Built-in `openaiCompatibleProvider` (OpenAI, Groq, DeepSeek, OpenRouter, Ollama), `geminiProvider` (text + multimodal vision), `anthropicProvider`, bounded sliding-window `WiersectConversationMemory`, multi-round tool/function calling loop, and 1-line `WiersectAiAgent.middleware()` / `commandHandler()`.
+* **Hot-Reload Directory Loader & 6 New Official Bot Plugins (`@wiersect/wacore/loader`, `@wiersect/wacore/plugins`)**: `WiersectPluginLoader` (`createPluginLoader`, `defineCommand`, `WiersectRouter.removeCommand()`) for debounced `fs.watch` live reloading without restarting WhatsApp, plus **6 new built-in plugins** (`welcomePlugin`, `antiDeletePlugin`, `antiViewOncePlugin`, `afkPlugin`, `autoStickerPlugin`, `rateLimitPlugin` — **9 official plugins total**).
+* **Commerce, Cart, Invoice & Payment Webhook Toolkit (`@wiersect/wacore/commerce`)**: `WiersectCartManager`, `formatCurrency`, `formatReceiptText`, `buildCatalogCarousel`, `buildCheckoutInteractive`, and constant-time HMAC `verifyPaymentSignature`.
+* **34 Modular ESM Subpath Exports + Showcase Bot Archetypes**: Added runnable [Example/example-ai-bot.ts](./Example/example-ai-bot.ts) and [Example/example-store-bot.ts](./Example/example-store-bot.ts) with zero new runtime npm dependencies.
+
+---
+
 ## 3.0.0 (2026-12-07)
 
 ### Enterprise Platform, Embedded MCP Server, 9-Backend Storage & Resilience Engine

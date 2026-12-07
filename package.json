@@ -1,8 +1,8 @@
 {
   "name": "@wiersect/wacore",
   "type": "module",
-  "version": "3.0.0",
-  "description": "Wiersect WhatsApp Multi-Device Platform v3 — Embedded Zero-Dep MCP Server, 9 Session Backends (Vault, Redis, Postgres, MySQL, Mongo, HTTP KV, SQLite), Crash-Safe Durable Outbox & Circuit Breaker, Blackbox Inspector, Domain Coordinators, WhatsApp Flows, Pure-JS PTT Waveform, vCard 3.0 & Chaos Test Harness",
+  "version": "3.1.0",
+  "description": "Wiersect WhatsApp Multi-Device Ecosystem v3.1 — Official CLI Scaffolder, Embedded Web Dashboard & SSE, Multi-LLM AI Hub, Hot-Reload Plugin Loader & 9 Plugins, Commerce Toolkit, Embedded MCP Server, 9 Session Backends, Durable Outbox, Flight Recorder, Pure-JS Waveform & Chaos Test Harness",
   "keywords": [
     "whatsapp",
     "whatsapp-api",
@@ -25,6 +25,9 @@
   },
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "bin": {
+    "wacore": "./bin/wacore.js"
+  },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
@@ -138,6 +141,26 @@
       "types": "./lib/Contacts/index.d.ts",
       "default": "./lib/Contacts/index.js"
     },
+    "./ai": {
+      "types": "./lib/Ai/index.d.ts",
+      "default": "./lib/Ai/index.js"
+    },
+    "./loader": {
+      "types": "./lib/Loader/index.d.ts",
+      "default": "./lib/Loader/index.js"
+    },
+    "./commerce": {
+      "types": "./lib/Commerce/index.d.ts",
+      "default": "./lib/Commerce/index.js"
+    },
+    "./dashboard": {
+      "types": "./lib/Dashboard/index.d.ts",
+      "default": "./lib/Dashboard/index.js"
+    },
+    "./cli": {
+      "types": "./lib/Cli/index.d.ts",
+      "default": "./lib/Cli/index.js"
+    },
     "./client": {
       "types": "./lib/Client/index.d.ts",
       "default": "./lib/Client/index.js"
@@ -147,6 +170,7 @@
     "./package.json": "./package.json"
   },
   "files": [
+    "bin/wacore.js",
     "lib/**/*.js",
     "lib/**/*.d.ts",
     "WAProto/index.js",

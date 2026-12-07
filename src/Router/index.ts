@@ -266,6 +266,24 @@ export class WiersectRouter {
 		}))
 	}
 
+	removeCommand(name: string): boolean {
+		const target = this.caseSensitive ? name.trim() : name.trim().toLowerCase()
+		const before = this.commands.length
+		for (let i = this.commands.length - 1; i >= 0; i--) {
+			const entry = this.commands[i]!
+			const primary = this.caseSensitive ? entry.primary : entry.primary.toLowerCase()
+			if (primary === target || entry.names.has(target)) {
+				this.commands.splice(i, 1)
+			}
+		}
+
+		return this.commands.length < before
+	}
+
+	clearCommands(): void {
+		this.commands.splice(0, this.commands.length)
+	}
+
 	generateHelpText(header = 'Available Commands'): string {
 		const defaultPrefix = this.prefixes[0] ?? '!'
 		const grouped = new Map<string, RegisteredCommandInfo[]>()

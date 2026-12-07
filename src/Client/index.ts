@@ -437,11 +437,21 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	const pluginTeardowns: PluginTeardown[] = []
 	const registeredPlugins = new Set<string>()
 
+	const sendSticker = (
+		jid: string,
+		input: Buffer | { url: string | URL },
+		metadata?: StickerConversionOptions,
+		options?: MiscMessageGenerationOptions
+	) => sendStickerMessage({ sendMessage: queuedSendMessage }, jid, input, metadata, options)
+
 	const pluginHost = {
 		...serializerContext,
 		ev: sock.ev,
 		rejectCall: effectiveRejectCall,
-		groupParticipantsUpdate: effectiveGroupParticipantsUpdate
+		groupParticipantsUpdate: effectiveGroupParticipantsUpdate,
+		groupMetadata: sock.groupMetadata,
+		sendSticker,
+		store
 	}
 
 	const register = async (plugin: WiersectPlugin): Promise<void> => {
@@ -518,13 +528,6 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 
 	const sendAlbum = (jid: string, items: AlbumItemInput[], options?: SendAlbumOptions) =>
 		sendAlbumMessage({ sendMessage: queuedSendMessage }, jid, items, options)
-
-	const sendSticker = (
-		jid: string,
-		input: Buffer | { url: string | URL },
-		metadata?: StickerConversionOptions,
-		options?: MiscMessageGenerationOptions
-	) => sendStickerMessage({ sendMessage: queuedSendMessage }, jid, input, metadata, options)
 
 	const sendStatusMention = (targetJids: string[], content: AnyMessageContent, options?: StatusMentionOptions) =>
 		sendStatusMentionMessage(
@@ -670,6 +673,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		? createWiersectBridge(
 				{
 					...serializerContext,
+					ev: sock.ev,
 					telemetry,
 					inspector,
 					mcp,
