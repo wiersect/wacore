@@ -1,0 +1,24 @@
+# Dependencies & build output
+node_modules/
+lib/
+coverage/
+docs/
+*.tgz
+*.tsbuildinfo
+
+# Logs & OS artifacts
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
+
+# Environment & local bot runtime state
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+session*/
+wiersect-session*/
+auth_info*/
+wiersect-store*.json

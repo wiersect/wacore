@@ -1,0 +1,189 @@
+{
+  "name": "@wiersect/wacore",
+  "type": "module",
+  "version": "1.0.0",
+  "description": "Wiersect WhatsApp Multi-Device Engine — modular WebSocket core with Interactive UI, Album & Status Mention, Custom Pairing, Anti-Spam Queue, Memory Store, and Collectors",
+  "keywords": [
+    "whatsapp",
+    "whatsapp-api",
+    "whatsapp-bot",
+    "multi-device",
+    "interactive-buttons",
+    "wiersect",
+    "wacore",
+    "automation"
+  ],
+  "homepage": "https://github.com/wiersect/wacore",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/wiersect/wacore.git"
+  },
+  "license": "MIT",
+  "author": "wiersect",
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./branding": {
+      "types": "./lib/Branding/index.d.ts",
+      "default": "./lib/Branding/index.js"
+    },
+    "./interactive": {
+      "types": "./lib/Interactive/index.d.ts",
+      "default": "./lib/Interactive/index.js"
+    },
+    "./media": {
+      "types": "./lib/Media/index.d.ts",
+      "default": "./lib/Media/index.js"
+    },
+    "./pairing": {
+      "types": "./lib/Pairing/index.d.ts",
+      "default": "./lib/Pairing/index.js"
+    },
+    "./queue": {
+      "types": "./lib/Queue/index.d.ts",
+      "default": "./lib/Queue/index.js"
+    },
+    "./store": {
+      "types": "./lib/Store/index.d.ts",
+      "default": "./lib/Store/index.js"
+    },
+    "./collector": {
+      "types": "./lib/Collector/index.d.ts",
+      "default": "./lib/Collector/index.js"
+    },
+    "./lifecycle": {
+      "types": "./lib/Lifecycle/index.d.ts",
+      "default": "./lib/Lifecycle/index.js"
+    },
+    "./serializer": {
+      "types": "./lib/Serializer/index.d.ts",
+      "default": "./lib/Serializer/index.js"
+    },
+    "./router": {
+      "types": "./lib/Router/index.d.ts",
+      "default": "./lib/Router/index.js"
+    },
+    "./session": {
+      "types": "./lib/Session/index.d.ts",
+      "default": "./lib/Session/index.js"
+    },
+    "./client": {
+      "types": "./lib/Client/index.d.ts",
+      "default": "./lib/Client/index.js"
+    },
+    "./WAProto/*": "./WAProto/*",
+    "./lib/*": "./lib/*",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib/**/*.js",
+    "lib/**/*.d.ts",
+    "WAProto/index.js",
+    "WAProto/index.d.ts",
+    "NOTICE.md",
+    "engine-requirements.js"
+  ],
+  "scripts": {
+    "build:all": "npm run build && npm run build:docs",
+    "build:docs": "typedoc",
+    "build": "tsc -P tsconfig.build.json && tsc-esm-fix --tsconfig=tsconfig.build.json --ext=.js",
+    "changelog:last": "conventional-changelog -p angular -r 2",
+    "changelog:preview": "conventional-changelog -p angular -u",
+    "changelog:update": "conventional-changelog -p angular -i CHANGELOG.md -s -r 0",
+    "example": "tsx ./Example/example-wiersect.ts",
+    "example:buttons": "tsx ./Example/example-buttons.ts",
+    "format": "prettier --write \"src/**/*.{ts,js,json,md}\"",
+    "lint": "tsc && eslint src --ext .js,.ts",
+    "lint:fix": "npm run format && npm run lint -- --fix",
+    "prepack": "npm run build",
+    "preinstall": "node ./engine-requirements.js",
+    "release": "release-it",
+    "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js --testMatch '**/*.test.ts'",
+    "test:e2e": "NODE_TLS_REJECT_UNAUTHORIZED=0 node --experimental-vm-modules ./node_modules/jest/bin/jest.js --runInBand --forceExit --testMatch '**/*.test-e2e.ts'",
+    "typecheck": "tsc --noEmit",
+    "update:version": "tsx ./scripts/update-version.ts"
+  },
+  "dependencies": {
+    "@cacheable/node-cache": "^1.4.0",
+    "@hapi/boom": "^9.1.3",
+    "async-mutex": "^0.5.0",
+    "long": "^5.2.3",
+    "lru-cache": "^11.1.0",
+    "music-metadata": "^11.16.0",
+    "pino": "^9.6",
+    "protococktail": "^2.1029496320.0",
+    "@whiskeysockets/baileys-core": "^0.6.0",
+    "libsignal": "^7.0.0",
+    "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "@eslint/eslintrc": "^3.3.1",
+    "@eslint/js": "^9.31.0",
+    "@jest/globals": "^30.5.2",
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/jest": "^30.0.0",
+    "@types/node": "^20.9.0",
+    "@types/ws": "^8.0.0",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
+    "@whiskeysockets/eslint-config": "^1.0.0",
+    "better-sqlite3": "^12.11.1",
+    "conventional-changelog": "^7.1.1",
+    "conventional-changelog-angular": "^8.0.0",
+    "esbuild-register": "^3.6.0",
+    "eslint": "^9",
+    "eslint-config-prettier": "^10.1.2",
+    "eslint-plugin-prettier": "^5.4.0",
+    "jest": "^30.5.2",
+    "jimp": "^1.6.1",
+    "jiti": "^2.4.2",
+    "json": "^11.0.0",
+    "link-preview-js": "^4.0.4",
+    "lru-cache": "^11.1.0",
+    "open": "^8.4.2",
+    "pino-pretty": "^13.1.1",
+    "prettier": "^3.5.3",
+    "release-it": "^20.0.1",
+    "sharp": "^0.35.6",
+    "ts-jest": "^29.4.0",
+    "tsc-esm-fix": "^3.1.2",
+    "tsx": "^4.20.3",
+    "typedoc": "^0.27.9",
+    "typedoc-plugin-markdown": "4.4.2",
+    "typescript": "^5.8.2"
+  },
+  "peerDependencies": {
+    "audio-decode": "^2.1.3",
+    "better-sqlite3": "^11.0.0 || ^12.11.1",
+    "jimp": "^1.6.1",
+    "link-preview-js": "^3.0.0 || ^4.0.4",
+    "sharp": "*"
+  },
+  "peerDependenciesMeta": {
+    "audio-decode": {
+      "optional": true
+    },
+    "better-sqlite3": {
+      "optional": true
+    },
+    "jimp": {
+      "optional": true
+    },
+    "link-preview-js": {
+      "optional": true
+    },
+    "sharp": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

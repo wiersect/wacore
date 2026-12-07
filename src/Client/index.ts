@@ -1,0 +1,518 @@
+import { Boom } from '@hapi/boom'
+import { proto } from 'protococktail'
+import { printWiersectBanner, type WiersectBannerOptions } from '../Branding'
+import {
+	awaitButton,
+	type AwaitButtonOptions,
+	awaitMessage,
+	type AwaitMessageOptions,
+	awaitPollVote,
+	type AwaitPollVoteOptions,
+	createMessageCollector,
+	type MessageCollectorOptions
+} from '../Collector'
+import { DEFAULT_CONNECTION_CONFIG } from '../Defaults'
+import { createSmartReconnectPolicy, type SmartReconnectOptions } from '../Lifecycle'
+import {
+	type AlbumItemInput,
+	sendAlbumMessage,
+	type SendAlbumOptions,
+	sendStatusMentionMessage,
+	sendStickerMessage,
+	type StatusMentionOptions,
+	type StickerConversionOptions
+} from '../Media'
+import { type CustomPairingCodeOptions, requestCustomPairingCode } from '../Pairing'
+import { type WiersectQueueOptions, WiersectSendQueue } from '../Queue'
+import { createWiersectRouter, WiersectRouter, type WiersectRouterOptions } from '../Router'
+import { type SerializedMessage, serializeMessage, type SerializerSocketContext } from '../Serializer'
+import { useWiersectAuthState, type WiersectAuthHandle, type WiersectSessionTarget } from '../Session'
+import { makeCommunitiesSocket } from '../Socket/communities'
+import { createWiersectStore, WiersectMemoryStore, type WiersectStoreOptions } from '../Store'
+import type {
+	AnyMessageContent,
+	AuthenticationState,
+	MiscMessageGenerationOptions,
+	PollMessageOptions,
+	SocketStatus,
+	UserFacingSocketConfig,
+	WAMessage,
+	WAMessageKey
+} from '../Types'
+import { delay } from '../Utils/generics'
+import { isJidNewsletter, isJidStatusBroadcast } from '../WABinary'
+
+export type WiersectClientConfig = UserFacingSocketConfig & {
+	/** Print the `@wiersect/wacore` startup banner to stdout when creating the client */
+	showBanner?: boolean
+	/** Customize the startup banner when `showBanner` is enabled */
+	bannerOptions?: WiersectBannerOptions
+	/**
+	 * Built-in bounded memory/file store:
+	 * - `true`: create a default `WiersectMemoryStore`
+	 * - options object: create a configured `WiersectMemoryStore`
+	 * - `WiersectMemoryStore` instance: attach an existing store
+	 * Automatically binds `sock.ev` and wires `getMessage` + `cachedGroupMetadata`.
+	 */
+	store?: WiersectMemoryStore | boolean | WiersectStoreOptions
+	/**
+	 * Built-in anti-spam send queue & rate limiter:
+	 * - `true`: enable with defaults (`minDelayMs: 350`, `jitterMs: 250`, `maxConcurrent: 1`)
+	 * - options object: customize pacing, jitter, concurrency, and optional typing simulation
+	 */
+	antiSpam?: boolean | WiersectQueueOptions
+	/**
+	 * Built-in smart auto-reconnect policy:
+	 * - `true` or options object: uses non-destructive reconnect with exponential backoff + instant 515 retry
+	 */
+	autoReconnect?: boolean | SmartReconnectOptions
+	/**
+	 * Built-in command, button action, regex, media & middleware router:
+	 * - `false`: create an unbound router instance
+	 * - `true` / `undefined`: auto-bind a default `WiersectRouter` (O(1) no-op until routes are added)
+	 * - options object or `WiersectRouter` instance: attach & auto-bind
+	 */
+	router?: WiersectRouter | boolean | WiersectRouterOptions
+}
+
+export type WiersectConnectConfig = Omit<WiersectClientConfig, 'auth'> & {
+	/**
+	 * Unified session target (`':memory:'`, `'./session.db'` for SQLite, `'./session'` for folder, or explicit object).
+	 * Ignored if `auth` is provided directly. Defaults to `'./wiersect-session'`.
+	 */
+	session?: WiersectSessionTarget
+	/** Optional pre-initialized `AuthenticationState` (overrides `session`) */
+	auth?: AuthenticationState
+}
+
+export type OnMessageOptions = {
+	/** Include outgoing messages sent by the bot (`fromMe: true`). Default: `false` */
+	includeSelf?: boolean
+	/** Include `status@broadcast` updates. Default: `false` */
+	includeStatus?: boolean
+	/** Only fire for live `notify` upserts (ignore history `append`). Default: `true` */
+	notifyOnly?: boolean
+}
+
+const resolveStore = (option: WiersectClientConfig['store']): WiersectMemoryStore | undefined => {
+	if (!option) {
+		return undefined
+	}
+
+	if (option instanceof WiersectMemoryStore) {
+		return option
+	}
+
+	if (option === true) {
+		return createWiersectStore()
+	}
+
+	return createWiersectStore(option)
+}
+
+const resolveQueue = (option: WiersectClientConfig['antiSpam']): WiersectSendQueue => {
+	if (!option) {
+		return new WiersectSendQueue({ enabled: false, minDelayMs: 0, jitterMs: 0 })
+	}
+
+	if (option === true) {
+		return new WiersectSendQueue({ enabled: true })
+	}
+
+	return new WiersectSendQueue({ enabled: true, ...option })
+}
+
+const resolveRouter = (option: WiersectClientConfig['router']): WiersectRouter => {
+	if (option instanceof WiersectRouter) {
+		return option
+	}
+
+	if (typeof option === 'object' && option !== null) {
+		return createWiersectRouter(option)
+	}
+
+	return createWiersectRouter()
+}
+
+const extractTargetKey = (msgOrKey: WAMessage | WAMessageKey): { key: WAMessageKey; jid: string } => {
+	const key = 'key' in msgOrKey ? msgOrKey.key : msgOrKey
+	const jid = key.remoteJid
+	if (!jid) {
+		throw new Boom('Message key must include a remoteJid', { statusCode: 400 })
+	}
+
+	return { key, jid }
+}
+
+/**
+ * Creates a full-featured `@wiersect/wacore` WhatsApp Multi-Device client with
+ * Interactive UI, Album, Sticker EXIF & Status Mention, Custom 8-Char Pairing,
+ * Anti-Spam Queue, Bounded Memory/File Store, Smart Reconnect, Message Serializer,
+ * Command/Middleware Router, and Async Collectors.
+ */
+export const createWiersectClient = (config: WiersectClientConfig) => {
+	const {
+		showBanner,
+		bannerOptions,
+		store: storeOption,
+		antiSpam,
+		autoReconnect,
+		router: routerOption,
+		...baseSocketConfig
+	} = config
+
+	if (showBanner) {
+		printWiersectBanner(bannerOptions)
+	}
+
+	const store = resolveStore(storeOption)
+	const sendQueue = resolveQueue(antiSpam)
+	const router = resolveRouter(routerOption)
+
+	const shouldUseSmartReconnect = Boolean(autoReconnect)
+	const reconnectPolicy = shouldUseSmartReconnect
+		? createSmartReconnectPolicy(typeof autoReconnect === 'object' ? autoReconnect : {})
+		: baseSocketConfig.reconnect
+
+	const resolvedConfig = {
+		...DEFAULT_CONNECTION_CONFIG,
+		...baseSocketConfig,
+		...(store
+			? {
+					getMessage: baseSocketConfig.getMessage ?? store.getMessage,
+					cachedGroupMetadata: baseSocketConfig.cachedGroupMetadata ?? store.cachedGroupMetadata
+				}
+			: {}),
+		...(shouldUseSmartReconnect
+			? {
+					autoConnect: false,
+					reconnect: reconnectPolicy
+				}
+			: {})
+	}
+
+	const sock = makeCommunitiesSocket(resolvedConfig)
+	const unbindStore = store?.bind(sock.ev)
+
+	const rawSendMessage = sock.sendMessage
+	const queuedSendMessage = (
+		jid: string,
+		content: AnyMessageContent,
+		options?: MiscMessageGenerationOptions
+	): Promise<WAMessage | undefined> => {
+		const shouldSimulateTyping =
+			sendQueue.enabled && sendQueue.simulateTypingMs > 0 && !isJidStatusBroadcast(jid) && !isJidNewsletter(jid)
+
+		return sendQueue.enqueue(() => rawSendMessage(jid, content, options), {
+			onBeforeRun: shouldSimulateTyping
+				? async () => {
+						await sock.sendPresenceUpdate('composing', jid).catch(() => {})
+						await delay(sendQueue.simulateTypingMs)
+						await sock.sendPresenceUpdate('paused', jid).catch(() => {})
+					}
+				: undefined
+		})
+	}
+
+	const serializerContext: SerializerSocketContext = {
+		authState: sock.authState,
+		sendMessage: queuedSendMessage,
+		readMessages: sock.readMessages,
+		updateMediaMessage: sock.updateMediaMessage,
+		logger: resolvedConfig.logger
+	}
+
+	const unbindRouter =
+		routerOption !== false
+			? router.bind({
+					...serializerContext,
+					ev: sock.ev
+				})
+			: undefined
+
+	sock.registerSocketEndHandler(() => {
+		unbindStore?.()
+		unbindRouter?.()
+		store?.stopAutoSave()
+		sendQueue.clear('Client closed')
+	})
+
+	const serialize = (msg: WAMessage): SerializedMessage => serializeMessage(serializerContext, msg)
+
+	const onMessage = (
+		listener: (msg: SerializedMessage) => void | Promise<void>,
+		opts: OnMessageOptions = {}
+	): (() => void) => {
+		const includeSelf = opts.includeSelf ?? false
+		const includeStatus = opts.includeStatus ?? false
+		const notifyOnly = opts.notifyOnly ?? true
+
+		const handler = ({ messages, type }: { messages: WAMessage[]; type: string }) => {
+			if (notifyOnly && type !== 'notify') {
+				return
+			}
+
+			for (const raw of messages) {
+				if (!raw.message) {
+					continue
+				}
+
+				if (!includeSelf && raw.key.fromMe) {
+					continue
+				}
+
+				const serialized = serialize(raw)
+				if (!includeStatus && serialized.isStatus) {
+					continue
+				}
+
+				void Promise.resolve(listener(serialized)).catch(err => {
+					resolvedConfig.logger.error({ err, messageId: serialized.id }, 'Unhandled error in onMessage listener')
+				})
+			}
+		}
+
+		sock.ev.on('messages.upsert', handler)
+		return () => {
+			sock.ev.off('messages.upsert', handler)
+		}
+	}
+
+	const sendAlbum = (jid: string, items: AlbumItemInput[], options?: SendAlbumOptions) =>
+		sendAlbumMessage({ sendMessage: queuedSendMessage }, jid, items, options)
+
+	const sendSticker = (
+		jid: string,
+		input: Buffer | { url: string | URL },
+		metadata?: StickerConversionOptions,
+		options?: MiscMessageGenerationOptions
+	) => sendStickerMessage({ sendMessage: queuedSendMessage }, jid, input, metadata, options)
+
+	const sendStatusMention = (targetJids: string[], content: AnyMessageContent, options?: StatusMentionOptions) =>
+		sendStatusMentionMessage(
+			{
+				authState: sock.authState,
+				groupMetadata: sock.groupMetadata,
+				sendMessage: queuedSendMessage,
+				relayMessage: sock.relayMessage
+			},
+			targetJids,
+			content,
+			options
+		)
+
+	const sendPoll = (
+		jid: string,
+		name: string,
+		values: string[],
+		opts?: Omit<PollMessageOptions, 'name' | 'values'> & MiscMessageGenerationOptions
+	) => {
+		const {
+			selectableCount,
+			contentType,
+			optionImageHashes,
+			messageSecret,
+			toAnnouncementGroup,
+			...generationOptions
+		} = opts ?? {}
+		return queuedSendMessage(
+			jid,
+			{
+				poll: {
+					name,
+					values,
+					selectableCount: selectableCount ?? 1,
+					...(contentType ? { contentType } : {}),
+					...(optionImageHashes ? { optionImageHashes } : {}),
+					...(messageSecret ? { messageSecret } : {}),
+					...(toAnnouncementGroup !== undefined ? { toAnnouncementGroup } : {})
+				}
+			},
+			generationOptions
+		)
+	}
+
+	const reply = (msg: WAMessage, content: string | AnyMessageContent, options?: MiscMessageGenerationOptions) =>
+		serialize(msg).reply(content, options)
+
+	const react = (msgOrKey: WAMessage | WAMessageKey, emoji: string) => {
+		const { key, jid } = extractTargetKey(msgOrKey)
+		return queuedSendMessage(jid, { react: { text: emoji, key } })
+	}
+
+	const editMessage = (msgOrKey: WAMessage | WAMessageKey, text: string, options?: MiscMessageGenerationOptions) => {
+		const { key, jid } = extractTargetKey(msgOrKey)
+		return queuedSendMessage(jid, { text, edit: key }, options)
+	}
+
+	const deleteMessage = (msgOrKey: WAMessage | WAMessageKey) => {
+		const { key, jid } = extractTargetKey(msgOrKey)
+		return queuedSendMessage(jid, { delete: key })
+	}
+
+	const pinMessage = (msgOrKey: WAMessage | WAMessageKey, time: 86400 | 604800 | 2592000 = 86400) => {
+		const { key, jid } = extractTargetKey(msgOrKey)
+		return queuedSendMessage(jid, { pin: key, type: proto.PinInChat.Type.PIN_FOR_ALL, time })
+	}
+
+	const unpinMessage = (msgOrKey: WAMessage | WAMessageKey) => {
+		const { key, jid } = extractTargetKey(msgOrKey)
+		return queuedSendMessage(jid, { pin: key, type: proto.PinInChat.Type.UNPIN_FOR_ALL })
+	}
+
+	const customPairing = (phoneNumber: string, customCode?: string, options?: CustomPairingCodeOptions) =>
+		requestCustomPairingCode(sock, phoneNumber, customCode, options)
+
+	const createCollector = (jid: string, options?: MessageCollectorOptions) =>
+		createMessageCollector(sock.ev, jid, options)
+
+	const waitNextMessage = (jid: string, options?: AwaitMessageOptions) => awaitMessage(sock.ev, jid, options)
+
+	const waitNextButton = (jid: string, options?: AwaitButtonOptions) => awaitButton(sock.ev, jid, options)
+
+	const waitNextPollVote = (pollKeyOrMsg: WAMessageKey | WAMessage, options?: AwaitPollVoteOptions) =>
+		awaitPollVote(sock.ev, pollKeyOrMsg, options)
+
+	const { creds } = sock.authState
+	const client = Object.defineProperties(
+		{
+			...sock,
+			sendMessage: queuedSendMessage,
+			store,
+			sendQueue,
+			router,
+			serialize,
+			onMessage,
+			sendAlbum,
+			sendSticker,
+			sendStatusMention,
+			sendPoll,
+			reply,
+			react,
+			editMessage,
+			deleteMessage,
+			pinMessage,
+			unpinMessage,
+			requestCustomPairingCode: customPairing,
+			createCollector,
+			awaitMessage: waitNextMessage,
+			awaitButton: waitNextButton,
+			awaitPollVote: waitNextPollVote
+		},
+		{
+			user: {
+				get: () => creds.me,
+				enumerable: true,
+				configurable: true
+			},
+			status: {
+				get: sock.getStatus,
+				enumerable: true,
+				configurable: true
+			}
+		}
+	) as typeof sock & {
+		readonly status: SocketStatus
+		readonly store: WiersectMemoryStore | undefined
+		readonly sendQueue: WiersectSendQueue
+		readonly router: WiersectRouter
+		serialize: typeof serialize
+		onMessage: typeof onMessage
+		sendAlbum: typeof sendAlbum
+		sendSticker: typeof sendSticker
+		sendStatusMention: typeof sendStatusMention
+		sendPoll: typeof sendPoll
+		reply: typeof reply
+		react: typeof react
+		editMessage: typeof editMessage
+		deleteMessage: typeof deleteMessage
+		pinMessage: typeof pinMessage
+		unpinMessage: typeof unpinMessage
+		requestCustomPairingCode: typeof customPairing
+		createCollector: typeof createCollector
+		awaitMessage: typeof waitNextMessage
+		awaitButton: typeof waitNextButton
+		awaitPollVote: typeof waitNextPollVote
+	}
+
+	if (shouldUseSmartReconnect && baseSocketConfig.autoConnect !== false) {
+		queueMicrotask(() => {
+			void client.connect().catch(err => {
+				resolvedConfig.logger.debug({ err }, 'autoReconnect initial connect ended')
+			})
+		})
+	}
+
+	return client
+}
+
+export type WiersectClient = ReturnType<typeof createWiersectClient>
+
+export type ConnectedWiersectClient = WiersectClient & {
+	/** Closes any managed session handle (e.g. SQLite WAL database) */
+	closeSession: () => void
+	/** Active session backend metadata if managed by `connectWiersect` */
+	readonly sessionBackend: WiersectAuthHandle['backend'] | 'custom'
+}
+
+/**
+ * High-level async one-liner to initialize auth state (`:memory:`, single-file SQLite `.db`,
+ * or multi-file folder), auto-wire `creds.update -> saveCreds`, and launch a `WiersectClient`.
+ */
+export const connectWiersect = async (config: WiersectConnectConfig = {}): Promise<ConnectedWiersectClient> => {
+	const { session, auth: directAuth, ...clientOptions } = config
+
+	let authHandle: WiersectAuthHandle | undefined
+	let authState: AuthenticationState
+	let sessionBackend: ConnectedWiersectClient['sessionBackend'] = 'custom'
+
+	if (directAuth) {
+		authState = directAuth
+	} else {
+		authHandle = await useWiersectAuthState(session ?? './wiersect-session')
+		authState = authHandle.state
+		sessionBackend = authHandle.backend
+	}
+
+	const client = createWiersectClient({
+		...clientOptions,
+		auth: authState
+	})
+
+	let sessionClosed = false
+	const closeSession = () => {
+		if (sessionClosed) {
+			return
+		}
+
+		sessionClosed = true
+		if (onCredsUpdate) {
+			client.ev.off('creds.update', onCredsUpdate)
+		}
+
+		authHandle?.close()
+	}
+
+	const onCredsUpdate = authHandle
+		? () => {
+				void authHandle.saveCreds().catch(() => {})
+			}
+		: undefined
+
+	if (onCredsUpdate) {
+		client.ev.on('creds.update', onCredsUpdate)
+	}
+
+	client.registerSocketEndHandler(() => {
+		closeSession()
+	})
+
+	return Object.assign(client, {
+		closeSession,
+		sessionBackend
+	})
+}
+
+export const createWiersectSocket = createWiersectClient
+
+export default createWiersectClient
