@@ -42,6 +42,18 @@ Modular WhatsApp Multi-Device WebSocket engine built for modern bots and automat
 
 ---
 
+## Installation
+
+```bash
+# Install directly from the GitHub Release tarball (recommended)
+npm install https://github.com/wiersect/wacore/releases/download/v1.0.0/wiersect-wacore-1.0.0.tgz
+
+# Or from npm (once published)
+npm install @wiersect/wacore
+```
+
+---
+
 ## Quick Start
 
 ```ts
