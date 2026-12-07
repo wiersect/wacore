@@ -14,7 +14,7 @@ jobs:
     name: Verify & Publish Release
     runs-on: ubuntu-latest
     env:
-      NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      NPM_PUBLISH_TOKEN: ${{ secrets.NPM_TOKEN }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -53,5 +53,7 @@ jobs:
             release-assets/SHA256SUMS.txt
 
       - name: Publish to npm (when NPM_TOKEN secret is configured)
-        if: env.NODE_AUTH_TOKEN != ''
+        if: env.NPM_PUBLISH_TOKEN != ''
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: npm publish --provenance --access public
