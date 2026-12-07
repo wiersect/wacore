@@ -2,7 +2,9 @@ import { execFileSync } from 'node:child_process'
 import { promises as fs } from 'node:fs'
 import { arch, platform, totalmem } from 'node:os'
 import { basename, join, resolve } from 'node:path'
+import { inspectBackupHeader } from '../Backup'
 import { renderWiersectBanner, WIERSECT_NAME, WIERSECT_VERSION } from '../Branding'
+import { renderQrTerminal } from '../Qr'
 import { createWiersectTestHarness } from '../Testing'
 
 export type CliTemplateName = 'basic' | 'group-admin' | 'store-bot' | 'ai-agent' | 'gateway'
@@ -342,6 +344,12 @@ const printHelp = (out: (msg: string) => void): void => {
 	out('  doctor [--json]                                                        Check Node, SQLite, sharp & ffmpeg')
 	out('  vault inspect <file.vault>                                             Inspect WVAC vault header metadata')
 	out(
+		'  backup inspect <file.wbkp>                                             Inspect WBKP encrypted archive metadata'
+	)
+	out(
+		'  qr <text>                                                              Render a zero-dep Unicode QR in terminal'
+	)
+	out(
 		'  mcp                                                                    Start headless MCP JSON-RPC stdio server'
 	)
 	out(
@@ -409,6 +417,27 @@ export const runWiersectCli = async (argv: string[], io: WiersectCliIo = {}): Pr
 		try {
 			const info = await inspectVaultFile(resolve(cwd, argv[2]))
 			out(JSON.stringify(info, null, 2))
+			return 0
+		} catch (e) {
+			err(e instanceof Error ? e.message : String(e))
+			return 1
+		}
+	}
+
+	if (cmd === 'backup' && argv[1] === 'inspect' && argv[2]) {
+		try {
+			const raw = await fs.readFile(resolve(cwd, argv[2]))
+			out(JSON.stringify(inspectBackupHeader(raw), null, 2))
+			return 0
+		} catch (e) {
+			err(e instanceof Error ? e.message : String(e))
+			return 1
+		}
+	}
+
+	if (cmd === 'qr' && argv[1]) {
+		try {
+			out(renderQrTerminal(argv.slice(1).join(' ')))
 			return 0
 		} catch (e) {
 			err(e instanceof Error ? e.message : String(e))

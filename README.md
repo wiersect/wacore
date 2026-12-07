@@ -1,78 +1,50 @@
 # @wiersect/wacore
 
-Modular, zero-backdoor **WhatsApp Multi-Device Enterprise Ecosystem (v3.1.0)** — complete with an official `wacore` CLI scaffolder, embedded Web Admin Dashboard & SSE stream, Multi-LLM AI Hub, hot-reload plugin loader + 9 built-in bot plugins, Commerce/Cart toolkit, Embedded MCP Server, 9 session backends, and **34 ESM subpath exports** with zero added runtime bloat.
+Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.0.0)** — an end-to-end omnichannel, AI, automation, CRM, RBAC, commerce, media, security, and fleet ecosystem shipping **44 ESM subpath exports**, an official `wacore` CLI binary, and **zero added runtime npm dependencies**.
 
 > Distributed under the **MIT License**. See [LICENSE](./LICENSE).
 
 ---
 
-## What's Inside (v3.1.0)
+## Platform Pillars (v4.0.0 — 44 Modular Subpaths)
 
-- **Official `wacore` CLI & Scaffolder (`@wiersect/wacore/cli`, `npx wacore`)**: `wacore init <dir> --template basic|group-admin|store-bot|ai-agent|gateway`, `wacore doctor`, `wacore vault inspect <file>`, and `wacore mcp`.
-- **Embedded Web Admin Dashboard & Live SSE (`@wiersect/wacore/dashboard`, `@wiersect/wacore/bridge`)**: Dark-mode Control Plane (`GET /dashboard`), live SSE event stream (`GET /events`), Dead-Letter Outbox UI (`GET /outbox`, `POST /outbox/retry`), `/health`, `/metrics` (JSON & Prometheus), `/diagnostics`, and `/mcp`.
-- **Zero-Dep Multi-LLM AI Agent Hub (`@wiersect/wacore/ai`)**: Pure `fetch` adapters for **OpenAI / Groq / DeepSeek / OpenRouter / Ollama**, **Google Gemini (Text + Vision)**, and **Anthropic Claude** with sliding-window per-chat memory and multi-round tool/function calling.
-- **Hot-Reload Command Loader & 9 Built-in Bot Plugins (`@wiersect/wacore/loader`, `@wiersect/wacore/plugins`)**: Live `fs.watch` command reloading (`createPluginLoader`, `defineCommand`) plus `antiCallPlugin`, `moderationPlugin`, `autoReadPlugin`, `welcomePlugin`, `antiDeletePlugin`, `antiViewOncePlugin`, `afkPlugin`, `autoStickerPlugin`, and `rateLimitPlugin`.
-- **Commerce, Cart, Receipt & Payment Webhook Toolkit (`@wiersect/wacore/commerce`)**: `createCartManager`, `buildCatalogCarousel`, `buildCheckoutInteractive`, `formatReceiptText`, and constant-time HMAC `verifyPaymentSignature`.
-- **Embedded Zero-Dep MCP Server (`@wiersect/wacore/mcp`)**: Model Context Protocol JSON-RPC 2.0 server exposing 9 WhatsApp tools, resources, and prompts over `stdio` or Streamable HTTP/SSE.
-- **9 Unified Session Backends & Multi-DB Store Suite (`@wiersect/wacore/adapters`, `@wiersect/wacore/redis`, `@wiersect/wacore/vault`, `@wiersect/wacore/persistence`)**: `:memory:`, atomic folder, WAL SQLite, `AES-256-GCM` Encrypted Vault, zero-dep RESP2 Redis, PostgreSQL, MySQL/MariaDB, MongoDB/Document, and Edge HTTP KV, plus Write-Behind & Composite routing.
-- **Crash-Safe Durable Outbox, Circuit Breaker, Flight Recorder & Chaos Testing (`@wiersect/wacore/outbox`, `@wiersect/wacore/inspector`, `@wiersect/wacore/testing`)**: WAL SQLite transactional outbox (`Idempotency-Key` + DLQ), 3-state circuit breaker, inbound dedup guard, secret-redacting blackbox inspector, policy firewall guards, chaos fault injection & loopback WebSocket mock server.
-- **Domain Coordinators, Rich UI, Pure-JS Waveform & vCard 3.0 (`@wiersect/wacore/coordinators`, `@wiersect/wacore/interactive`, `@wiersect/wacore/media`, `@wiersect/wacore/contacts`)**: 9 domain coordinators, Interactive Buttons, Carousel Cards, WhatsApp Flows (`Buttons.flow`), pure-JS 64-bar PTT audio waveform, WebP Sticker EXIF, Albums, Status Mentions, and RFC 2426 vCard 3.0.
+- **Zero-Dep QR Engine & Live Pairing Control Plane (`@wiersect/wacore/qr`, `@wiersect/wacore/dashboard`, `@wiersect/wacore/bridge`)**: Pure-JS ISO 18004 QR encoder (`renderQrTerminal`, `renderQrSvg`, `renderQrPng`), Dark-Mode Web Dashboard (`GET /dashboard`), live `/qr.svg` & `/qr.png`, real-time SSE (`/events`), Outbox DLQ API, Prometheus `/metrics`, `/diagnostics`, and `/mcp`.
+- **RBAC, VIP, Quotas & Content Safety Firewall (`@wiersect/wacore/rbac`, `@wiersect/wacore/guard`)**: 8-tier role hierarchy, wildcard permissions, expiring VIP grants, credit wallets, UTC-daily quotas, LLM prompt-injection firewall, Luhn payment-card/token PII masker, and phishing/APK URL scanner.
+- **CRM Helpdesk Handoff, No-Code JSON Workflows & Campaigns (`@wiersect/wacore/crm`, `@wiersect/wacore/workflows`, `@wiersect/wacore/campaigns`)**: Live-agent ticket routing & bot-pause takeover, SLA/CSAT analytics, JSON-serializable multi-turn DAG chatbot flows, audience tagging, `STOP`/`BERHENTI` opt-out compliance, and spintax A/B broadcasts.
+- **AI Hub, Embedded MCP Server, i18n, Economy & Commerce (`@wiersect/wacore/ai`, `@wiersect/wacore/mcp`, `@wiersect/wacore/i18n`, `@wiersect/wacore/economy`, `@wiersect/wacore/commerce`)**: Zero-dep OpenAI/Groq/DeepSeek/Ollama, Gemini (Text+Vision) & Anthropic providers with sliding memory & tool-calling; native MCP JSON-RPC 2.0 server (`stdio` + HTTP/SSE); phone-prefix multi-language i18n; XP/coins/streaks/trivia engine; shopping cart, receipts & HMAC payment verifier.
+- **Media Inspector, Transcoder, Pure-JS Waveform & vCard 3.0 (`@wiersect/wacore/transcode`, `@wiersect/wacore/media`, `@wiersect/wacore/contacts`, `@wiersect/wacore/interactive`)**: Binary media sniffer & dimension parser (PNG, JPEG, GIF, animated WebP, WAV, Ogg, MP3, MP4, PDF), safe FFmpeg animated WebP sticker & Opus PTT pipeline, pure-JS 64-bar PTT waveform, WebP Sticker EXIF, Albums, Status Mentions, WhatsApp Flows, and vCard 3.0.
+- **9 Session Backends, Encrypted Backup, Durable Outbox, Hot-Reload Loader & 9 Plugins (`@wiersect/wacore/adapters`, `@wiersect/wacore/backup`, `@wiersect/wacore/outbox`, `@wiersect/wacore/loader`, `@wiersect/wacore/plugins`, `@wiersect/wacore/cli`)**: Memory, Folder, SQLite, AES-256-GCM Vault, zero-dep RESP2 Redis, PostgreSQL, MySQL, MongoDB, Edge HTTP KV; gzip+AES-256-GCM cross-backend `WBKP` backups; crash-safe SQLite outbox + circuit breaker; `fs.watch` hot-reload loader; 9 built-in plugins; and `npx wacore` CLI (`init`, `doctor`, `qr`, `vault`, `backup`, `mcp`).
 
 ---
 
-## Installation & Quick CLI Start
+## Installation & CLI
 
 ```bash
 # Install directly from the GitHub Release tarball (recommended)
-npm install https://github.com/wiersect/wacore/releases/download/v3.1.0/wiersect-wacore-3.1.0.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v4.0.0/wiersect-wacore-4.0.0.tgz
 
-# Scaffold a new bot project in seconds (basic | group-admin | store-bot | ai-agent | gateway)
+# Scaffold a ready-to-run TypeScript bot + Dockerfile
 npx wacore init my-bot --template store-bot
 
-# Check host runtime & optional media tools (Node, SQLite, sharp, ffmpeg)
+# Check environment, render QR in terminal, or inspect encrypted vault/backup headers
 npx wacore doctor
+npx wacore qr "https://github.com/wiersect/wacore"
+npx wacore backup inspect ./session.wbkp
 ```
 
 ---
 
-## Modular Subpath Exports (34 Entrypoints)
+## Modular Subpath Exports (44 Entrypoints)
 
-| Import Path | Highlights |
+| Category | Subpath Imports |
 | --- | --- |
-| `@wiersect/wacore` | Full ecosystem API + `connectWiersect`, `createWiersectClient`, `makeWASocket` |
-| `@wiersect/wacore/client` | `connectWiersect`, `createWiersectClient`, `WiersectClient` |
-| `@wiersect/wacore/cli` | `runWiersectCli`, `scaffoldWiersectProject`, `runDoctorCheck`, `inspectVaultFile` |
-| `@wiersect/wacore/dashboard` | `renderWiersectDashboardHtml`, `WiersectSseHub`, `createSseHub` |
-| `@wiersect/wacore/ai` | `createWiersectAiAgent`, `openaiCompatibleProvider`, `geminiProvider`, `anthropicProvider`, `WiersectConversationMemory` |
-| `@wiersect/wacore/loader` | `createPluginLoader`, `WiersectPluginLoader`, `defineCommand` (hot-reload directory loader) |
-| `@wiersect/wacore/commerce` | `createCartManager`, `buildCatalogCarousel`, `buildCheckoutInteractive`, `formatReceiptText`, `verifyPaymentSignature` |
-| `@wiersect/wacore/mcp` | Zero-dep `WiersectMcpServer` (`stdio`, Streamable HTTP/SSE, 9 WhatsApp tools, resources, prompts) |
-| `@wiersect/wacore/adapters` | Multi-tenant PostgreSQL, MySQL, MongoDB/Document & Edge HTTP KV auth + store adapters |
-| `@wiersect/wacore/outbox` | `WiersectDurableOutbox` (SQLite WAL & Memory), `WiersectCircuitBreaker`, `WiersectDedupGuard` |
-| `@wiersect/wacore/inspector` | `WiersectInspector` flight recorder, secret redactor, outbound/inbound policy firewall & diagnostics |
-| `@wiersect/wacore/contacts` | `createVCard`, `buildVCard`, `parseVCard` (RFC 2426 vCard 3.0 with WhatsApp `waid` JIDs) |
-| `@wiersect/wacore/coordinators` | `createWiersectCoordinators` (`messages`, `groups`, `newsletters`, `communities`, `profile`, `privacy`, `presence`, `status`, `business`) |
-| `@wiersect/wacore/redis` | Zero-dep `WiersectRespClient`, `createRespRedisClient`, `useRedisAuthState`, `WiersectRedisStore` |
-| `@wiersect/wacore/persistence` | `createWriteBehindAuthState`, `createCompositeAuthState` |
-| `@wiersect/wacore/testing` | `createWiersectTestHarness` (chaos fault injection) & `createWiersectMockWsServer` |
-| `@wiersect/wacore/vault` | `useEncryptedVaultAuthState`, `encryptVaultPayload`, `decryptVaultPayload`, `rotateVaultPassphrase` |
-| `@wiersect/wacore/session` | `useWiersectAuthState` (9 backends), `useMemoryAuthState` |
-| `@wiersect/wacore/store` | `WiersectSqliteStore`, `createWiersectSqliteStore`, `WiersectMemoryStore`, `createWiersectStore` |
-| `@wiersect/wacore/scenes` | `createWizardScene`, `createWiersectStage`, `WiersectStage` |
-| `@wiersect/wacore/fleet` | `WiersectFleet` (`round-robin`, `least-busy`, `sticky-jid`, `weighted`, tag routing & failover) |
-| `@wiersect/wacore/bridge` | `WiersectWebhookDispatcher`, `WiersectHttpBridge` (`/dashboard`, `/events`, `/outbox`, `/health`, `/metrics`, `/diagnostics`, `/mcp`, `/send/*`) |
-| `@wiersect/wacore/plugins` | 9 official plugins (`antiCall`, `moderation`, `autoRead`, `welcome`, `antiDelete`, `antiViewOnce`, `afk`, `autoSticker`, `rateLimit`) |
-| `@wiersect/wacore/scheduler` | `WiersectScheduler`, `createWiersectScheduler`, `matchesCron` |
-| `@wiersect/wacore/telemetry` | `WiersectTelemetry`, `createWiersectTelemetry` (JSON + Prometheus) |
-| `@wiersect/wacore/serializer` | `serializeMessage`, `unwrapMessageContent`, `extractMessageText` |
-| `@wiersect/wacore/router` | `WiersectRouter`, `createWiersectRouter`, `Filters` |
-| `@wiersect/wacore/interactive` | `Buttons` (incl. `flow`, `callPermission`), `createSections`, `createInteractive`, `createCarousel` |
-| `@wiersect/wacore/media` | Pure-JS 64-bar `computePureAudioWaveform`, `sendStickerMessage`, `injectStickerExif`, `sendAlbumMessage`, `sendStatusMentionMessage` |
-| `@wiersect/wacore/queue` | Priority `WiersectSendQueue` (`high`/`normal`/`low`, per-chat cooldown, retries) |
-| `@wiersect/wacore/collector` | `createMessageCollector`, `awaitMessage`, `awaitButton`, `awaitPollVote`, `parsePollVotes` |
-| `@wiersect/wacore/pairing` | `requestCustomPairingCode`, `normalizePhoneNumber`, `normalizeCustomPairingCode` |
-| `@wiersect/wacore/lifecycle` | `createSmartReconnectPolicy` |
-| `@wiersect/wacore/branding` | `renderWiersectBanner`, `printWiersectBanner`, `formatPairingBanner`, `createWiersectLogger` |
+| **Core & Client** | `@wiersect/wacore`, `/client`, `/coordinators`, `/branding`, `/lifecycle`, `/pairing`, `/serializer`, `/router`, `/collector`, `/scenes`, `/scheduler` |
+| **AI & Agents** | `/ai`, `/mcp`, `/workflows`, `/guard` |
+| **Business & Growth** | `/crm`, `/commerce`, `/campaigns`, `/rbac`, `/i18n`, `/economy` |
+| **Media & Rich UI** | `/interactive`, `/media`, `/transcode`, `/contacts`, `/qr` |
+| **Persistence & Backup** | `/session`, `/vault`, `/redis`, `/adapters`, `/persistence`, `/store`, `/backup` |
+| **Resilience & Ops** | `/outbox`, `/queue`, `/inspector`, `/telemetry`, `/fleet`, `/bridge`, `/dashboard`, `/testing` |
+| **Developer Ecosystem** | `/cli`, `/loader`, `/plugins` |
 
 ---
 

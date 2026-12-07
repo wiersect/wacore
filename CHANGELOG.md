@@ -1,5 +1,23 @@
 # Changelog
 
+## 4.0.0 (2026-12-07)
+
+### Ultra-Wide Omnichannel, Automation, Security & Bot Ecosystem (44 Subpath Exports)
+
+* **Zero-Dep ISO 18004 QR Code & PNG/SVG/Terminal Engine (`@wiersect/wacore/qr`)**: Pure TypeScript Reed-Solomon GF(256) QR encoder (Versions 1..12, up to 367 bytes) with Unicode half-block `renderQrTerminal`, vector `renderQrSvg`, pure-JS `zlib` `renderQrPng` (`Buffer`), live `/qr.svg` + `/qr.png` endpoints & Pairing QR card in `GET /dashboard`, plus `wacore qr <text>` CLI.
+* **Pure-JS Media Inspector & Safe FFmpeg Transcoder (`@wiersect/wacore/transcode`)**: Zero-dep binary sniffer & image dimension parser (`inspectMediaBuffer` for PNG, JPEG, GIF, animated WebP `VP8X`/`ANIM`, WAV, Ogg, MP3, MP4, PDF) + safe `execFile` FFmpeg pipelines (`transcodeToAnimatedWebp`, `transcodeToOpusPtt`).
+* **RBAC, Expiring VIP Subscriptions, Credit Wallet & Daily Quotas (`@wiersect/wacore/rbac`)**: 8-tier role hierarchy (`owner` -> `banned`), wildcard permissions (`admin.*`), expiring VIP grants, UTC-daily quota tracking, JSON snapshots, and 1-line `WiersectRouter` middlewares.
+* **AI Prompt-Injection Firewall, PII Masker & Phishing Guard (`@wiersect/wacore/guard`)**: `detectPromptInjection`, Luhn-validated payment-card/API-token/JWT `maskPiiText`, raw-IP/punycode/`.apk` `analyzeUrls`, and `WiersectContentGuard` adapters for `WiersectRouter` & `WiersectInspector`.
+* **Helpdesk CRM, Live-Agent Takeover Handoff & CSAT Analytics (`@wiersect/wacore/crm`)**: Least-loaded agent ticket assignment, `handoffMiddleware()` pausing automated bot replies during human CS sessions with message relaying, SLA breach detection, and 1–5 star CSAT tracking.
+* **No-Code JSON DAG Workflow & Funnel Engine (`@wiersect/wacore/workflows`)**: JSON-serializable multi-turn automation graphs (`send_text`, `send_interactive`, `ask_input` regex validation, `condition`, `set_var`, `http_request`, `custom_action`).
+* **Multi-Language i18n & Phone-Prefix Locale Detection (`@wiersect/wacore/i18n`)**: Automatic ITU calling-code locale inference (`detectLocaleFromJid`), nested keys, `zero | one | other` pluralization, per-user overrides, and router middleware.
+* **Gamification, Economy, XP Leveling & Live Trivia Engine (`@wiersect/wacore/economy`)**: Wallets, bank, transfers with tax, quadratic XP/level curves, 24h daily streaks, leaderboards, and interactive trivia rounds.
+* **Audience Segmentation, Opt-Out Compliance & Spintax Campaigns (`@wiersect/wacore/campaigns`)**: Contact tagging, automatic `STOP`/`BERHENTI` suppression (`optOutMiddleware`), `{A|B}` spintax + `{{var}}` personalization, and A/B broadcast analytics.
+* **Portable Compressed & Encrypted Session Backup (`@wiersect/wacore/backup`)**: `gzip` + `AES-256-GCM` + `scrypt` + SHA-256 manifest `WBKP` v1 cross-backend archive (`createEncryptedBackup`, `restoreEncryptedBackup`, `inspectBackupHeader`, `wacore backup inspect`).
+* **44 Modular ESM Subpath Exports**: 100% backwards-compatible with v1–v3 and zero new runtime npm dependencies.
+
+---
+
 ## 3.1.0 (2026-12-07)
 
 ### Full Developer & Bot Ecosystem Expansion

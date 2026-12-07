@@ -21,6 +21,8 @@ export type DashboardSnapshot = {
 	deadLetters?: OutboxRecord[]
 	recentEntries?: InspectorEntry[]
 	apiTokenQuery?: string
+	/** Optional live QR SVG markup rendered when awaiting WhatsApp pairing */
+	qrSvg?: string
 }
 
 const escapeHtml = (input: string): string =>
@@ -60,6 +62,10 @@ export const renderWiersectDashboardHtml = (snap: DashboardSnapshot): string => 
 				`<tr><td><code>${escapeHtml(job.id)}</code></td><td>${escapeHtml(job.jid)}</td><td>${escapeHtml(job.lastError ?? '-')}</td><td><button class="btn-sm" onclick="retryJob('${escapeHtml(job.id)}')">Retry</button></td></tr>`
 		)
 		.join('')
+
+	const qrCardHtml = snap.qrSvg
+		? `<div class="card" style="margin-bottom:16px;text-align:center"><h3 style="margin-top:0">Scan Pairing QR</h3><div style="display:inline-block;background:#fff;padding:12px;border-radius:10px">${snap.qrSvg}</div><div style="font-size:12px;color:var(--muted);margin-top:8px">Endpoints: <code>/qr.svg</code> · <code>/qr.png</code></div></div>`
+		: ''
 
 	return `<!doctype html>
 <html lang="en">
@@ -108,6 +114,7 @@ th{color:var(--muted);font-weight:600;}
     <div class="card"><div class="kpi-label">Outbox (P/S/D)</div><div class="kpi-val">${snap.outboxStats?.pending ?? 0} / ${snap.outboxStats?.sent ?? 0} / ${snap.outboxStats?.dead ?? 0}</div></div>
     <div class="card"><div class="kpi-label">Errors</div><div class="kpi-val">${snap.metrics?.errors ?? 0}</div></div>
   </div>
+  ${qrCardHtml}
 
   <div class="cols">
     <div class="card">

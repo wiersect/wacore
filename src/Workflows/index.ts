@@ -1,0 +1,363 @@
+import { createInteractive } from '../Interactive'
+import type { RouterContext, RouterMiddleware } from '../Router'
+
+export type WorkflowTrigger =
+	| { type: 'command'; value: string }
+	| { type: 'keyword'; value: string }
+	| { type: 'regex'; value: string }
+	| { type: 'action'; value: string }
+
+export type WorkflowStep =
+	| { type: 'send_text'; text: string; next?: string }
+	| {
+			type: 'send_interactive'
+			title?: string
+			body: string
+			footer?: string
+			buttons: { id: string; text: string }[]
+			next?: string
+	  }
+	| {
+			type: 'ask_input'
+			prompt?: string
+			saveAs: string
+			validationRegex?: string
+			invalidMessage?: string
+			next?: string
+	  }
+	| {
+			type: 'condition'
+			variable: string
+			operator: 'eq' | 'neq' | 'contains' | 'gt' | 'lt' | 'regex'
+			value: string | number
+			trueNext?: string
+			falseNext?: string
+	  }
+	| { type: 'set_var'; variable: string; value: string | number | boolean; next?: string }
+	| {
+			type: 'http_request'
+			url: string
+			method?: 'GET' | 'POST'
+			bodyTemplate?: string
+			headers?: Record<string, string>
+			saveResponseAs?: string
+			next?: string
+			errorNext?: string
+	  }
+	| { type: 'custom_action'; actionName: string; params?: Record<string, unknown>; next?: string }
+
+export type WorkflowDefinition = {
+	id: string
+	name: string
+	trigger: WorkflowTrigger
+	initialStepId: string
+	steps: Record<string, WorkflowStep>
+}
+
+export type WorkflowSessionState = {
+	workflowId: string
+	waitingStepId: string
+	vars: Record<string, unknown>
+	expiresAt: number
+}
+
+export type WorkflowActionHandler = (
+	ctx: RouterContext,
+	vars: Record<string, unknown>,
+	params: Record<string, unknown>
+) => unknown
+
+export type WorkflowEngineOptions = {
+	fetchImpl?: typeof fetch
+	/** Idle session TTL in ms (default: `300_000` = 5 min) */
+	ttlMs?: number
+	/** Maximum steps executed in a single turn to guard against infinite cycles (default: `25`) */
+	maxStepsPerTurn?: number
+}
+
+const interpolateTemplate = (tpl: string, vars: Record<string, unknown>, ctx: RouterContext): string => {
+	return tpl.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_match, path: string) => {
+		if (path === 'pushName') {
+			return ctx.pushName ?? ''
+		}
+
+		if (path === 'sender') {
+			return ctx.sender
+		}
+
+		if (path === 'chat') {
+			return ctx.chat
+		}
+
+		const parts = path.split('.')
+		let cur: unknown = vars
+		for (const seg of parts) {
+			if (cur && typeof cur === 'object' && seg in (cur as Record<string, unknown>)) {
+				cur = (cur as Record<string, unknown>)[seg]
+			} else {
+				cur = undefined
+				break
+			}
+		}
+
+		return cur === undefined || cur === null ? '' : String(cur)
+	})
+}
+
+const evaluateCondition = (
+	actual: unknown,
+	op: 'eq' | 'neq' | 'contains' | 'gt' | 'lt' | 'regex',
+	expected: string | number
+): boolean => {
+	const actualStr = actual === undefined || actual === null ? '' : String(actual)
+	if (op === 'eq') {
+		return actualStr.toLowerCase() === String(expected).toLowerCase()
+	}
+
+	if (op === 'neq') {
+		return actualStr.toLowerCase() !== String(expected).toLowerCase()
+	}
+
+	if (op === 'contains') {
+		return actualStr.toLowerCase().includes(String(expected).toLowerCase())
+	}
+
+	if (op === 'gt') {
+		return Number(actual) > Number(expected)
+	}
+
+	if (op === 'lt') {
+		return Number(actual) < Number(expected)
+	}
+
+	return new RegExp(String(expected), 'i').test(actualStr)
+}
+
+const matchesTrigger = (trigger: WorkflowTrigger, ctx: RouterContext): boolean => {
+	const text = ctx.text.trim()
+	if (trigger.type === 'command') {
+		const lower = trigger.value.toLowerCase().replace(/^[!./]+/, '')
+		const stripped = text
+			.replace(/^[!./]+/, '')
+			.split(/\s+/)[0]
+			?.toLowerCase()
+		return /^[!./]/.test(text) && stripped === lower
+	}
+
+	if (trigger.type === 'keyword') {
+		return text.toLowerCase().includes(trigger.value.toLowerCase())
+	}
+
+	if (trigger.type === 'regex') {
+		return new RegExp(trigger.value, 'i').test(text)
+	}
+
+	return Boolean(ctx.buttonId && ctx.buttonId === trigger.value)
+}
+
+/**
+ * Declarative JSON-serializable DAG workflow & chatbot funnel engine for `@wiersect/wacore`.
+ * Enables no-code visual bot builders, multi-turn `ask_input` validation, branching conditions,
+ * outbound REST `http_request` steps, and interactive cards.
+ */
+export class WiersectWorkflowEngine {
+	private readonly workflows = new Map<string, WorkflowDefinition>()
+	private readonly actions = new Map<string, WorkflowActionHandler>()
+	private readonly sessions = new Map<string, WorkflowSessionState>()
+	private readonly fetchFn: typeof fetch
+	private readonly ttlMs: number
+	private readonly maxStepsPerTurn: number
+
+	constructor(options: WorkflowEngineOptions = {}) {
+		this.fetchFn = options.fetchImpl ?? globalThis.fetch
+		this.ttlMs = Math.max(5_000, options.ttlMs ?? 300_000)
+		this.maxStepsPerTurn = Math.max(2, options.maxStepsPerTurn ?? 25)
+	}
+
+	registerWorkflow(def: WorkflowDefinition): this {
+		this.workflows.set(def.id, def)
+		return this
+	}
+
+	removeWorkflow(id: string): boolean {
+		return this.workflows.delete(id)
+	}
+
+	registerAction(name: string, handler: WorkflowActionHandler): this {
+		this.actions.set(name, handler)
+		return this
+	}
+
+	exportWorkflows(): WorkflowDefinition[] {
+		return Array.from(this.workflows.values())
+	}
+
+	importWorkflows(jsonOrList: string | WorkflowDefinition[]): number {
+		const list = typeof jsonOrList === 'string' ? (JSON.parse(jsonOrList) as WorkflowDefinition[]) : jsonOrList
+		for (const wf of list) {
+			this.registerWorkflow(wf)
+		}
+
+		return list.length
+	}
+
+	private sessionKey(ctx: Pick<RouterContext, 'chat' | 'sender'>): string {
+		return `${ctx.chat}::${ctx.sender}`
+	}
+
+	private async executeStep(
+		step: WorkflowStep,
+		ctx: RouterContext,
+		vars: Record<string, unknown>
+	): Promise<{ nextStepId?: string; pauseAtStep?: boolean }> {
+		if (step.type === 'send_text') {
+			await ctx.reply(interpolateTemplate(step.text, vars, ctx))
+			return { nextStepId: step.next }
+		}
+
+		if (step.type === 'send_interactive') {
+			const builder = createInteractive().body(interpolateTemplate(step.body, vars, ctx))
+			if (step.title) {
+				builder.title(interpolateTemplate(step.title, vars, ctx))
+			}
+
+			if (step.footer) {
+				builder.footer(interpolateTemplate(step.footer, vars, ctx))
+			}
+
+			for (const btn of step.buttons) {
+				builder.quickReply(btn.text, btn.id)
+			}
+
+			await ctx.reply(builder.build())
+			return { nextStepId: step.next }
+		}
+
+		if (step.type === 'ask_input') {
+			if (step.prompt) {
+				await ctx.reply(interpolateTemplate(step.prompt, vars, ctx))
+			}
+
+			return { pauseAtStep: true }
+		}
+
+		if (step.type === 'set_var') {
+			vars[step.variable] = typeof step.value === 'string' ? interpolateTemplate(step.value, vars, ctx) : step.value
+			return { nextStepId: step.next }
+		}
+
+		if (step.type === 'condition') {
+			const passed = evaluateCondition(vars[step.variable], step.operator, step.value)
+			return { nextStepId: passed ? step.trueNext : step.falseNext }
+		}
+
+		if (step.type === 'http_request') {
+			try {
+				const url = interpolateTemplate(step.url, vars, ctx)
+				const method = step.method ?? 'GET'
+				const body = step.bodyTemplate ? interpolateTemplate(step.bodyTemplate, vars, ctx) : undefined
+				const res = await this.fetchFn(url, {
+					method,
+					headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), ...(step.headers ?? {}) },
+					...(body ? { body } : {})
+				})
+				const text = await res.text()
+				let parsed: unknown = text
+				try {
+					parsed = JSON.parse(text)
+				} catch {
+					// keep raw text
+				}
+
+				if (step.saveResponseAs) {
+					vars[step.saveResponseAs] = parsed
+				}
+
+				return { nextStepId: res.ok ? step.next : (step.errorNext ?? step.next) }
+			} catch {
+				return { nextStepId: step.errorNext }
+			}
+		}
+
+		const fn = this.actions.get(step.actionName)
+		if (fn) {
+			await fn(ctx, vars, step.params ?? {})
+		}
+
+		return { nextStepId: step.next }
+	}
+
+	private async runFromStep(
+		wf: WorkflowDefinition,
+		startStepId: string,
+		ctx: RouterContext,
+		vars: Record<string, unknown>
+	): Promise<void> {
+		const key = this.sessionKey(ctx)
+		let currentId: string | undefined = startStepId
+
+		for (let i = 0; i < this.maxStepsPerTurn && currentId; i++) {
+			const step = wf.steps[currentId]
+			if (!step) {
+				break
+			}
+
+			const outcome = await this.executeStep(step, ctx, vars)
+			if (outcome.pauseAtStep) {
+				this.sessions.set(key, {
+					workflowId: wf.id,
+					waitingStepId: currentId,
+					vars,
+					expiresAt: Date.now() + this.ttlMs
+				})
+				return
+			}
+
+			currentId = outcome.nextStepId
+		}
+
+		this.sessions.delete(key)
+	}
+
+	middleware(): RouterMiddleware {
+		return async (ctx, next) => {
+			const key = this.sessionKey(ctx)
+			const now = Date.now()
+			const active = this.sessions.get(key)
+
+			if (active && active.expiresAt > now) {
+				const wf = this.workflows.get(active.workflowId)
+				const step = wf?.steps[active.waitingStepId]
+				if (wf && step?.type === 'ask_input') {
+					const answer = ctx.text.trim()
+					if (step.validationRegex && !new RegExp(step.validationRegex).test(answer)) {
+						await ctx.reply(step.invalidMessage ?? 'Input tidak valid, silakan coba lagi.')
+						return
+					}
+
+					active.vars[step.saveAs] = answer
+					this.sessions.delete(key)
+					if (step.next) {
+						await this.runFromStep(wf, step.next, ctx, active.vars)
+					}
+
+					return
+				}
+			} else if (active) {
+				this.sessions.delete(key)
+			}
+
+			for (const wf of this.workflows.values()) {
+				if (matchesTrigger(wf.trigger, ctx)) {
+					await this.runFromStep(wf, wf.initialStepId, ctx, {})
+					return
+				}
+			}
+
+			await next()
+		}
+	}
+}
+
+export const createWorkflowEngine = (options?: WorkflowEngineOptions): WiersectWorkflowEngine =>
+	new WiersectWorkflowEngine(options)

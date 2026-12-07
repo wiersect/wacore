@@ -7,6 +7,7 @@ import type { WiersectInspector } from '../Inspector'
 import type { WiersectMcpServer } from '../Mcp'
 import { sendStickerMessage, type StickerConversionOptions } from '../Media/sticker'
 import type { WiersectDurableOutbox } from '../Outbox'
+import { renderQrPng, renderQrSvg } from '../Qr'
 import { serializeMessage, type SerializerSocketContext } from '../Serializer'
 import type { WiersectTelemetry } from '../Telemetry'
 import type { AnyMessageContent, BaileysEventEmitter, BaileysEventMap, SocketStatus } from '../Types'
@@ -295,6 +296,8 @@ export class WiersectHttpBridge {
 	private readonly defaultHost: string
 	public readonly sse: WiersectSseHub
 	private unbindSse?: () => void
+	private unbindQr?: () => void
+	private latestQr?: string
 
 	constructor(
 		private readonly client: BridgeClientHost,
@@ -308,7 +311,21 @@ export class WiersectHttpBridge {
 		this.sse = createSseHub()
 		if (client.ev) {
 			this.unbindSse = this.sse.bind(client.ev)
+			const onConn = (update: BaileysEventMap['connection.update']) => {
+				if (update.qr) {
+					this.latestQr = update.qr
+				} else if (update.connection === 'open') {
+					this.latestQr = undefined
+				}
+			}
+
+			client.ev.on('connection.update', onConn)
+			this.unbindQr = () => client.ev?.off('connection.update', onConn)
 		}
+	}
+
+	setQr(qr?: string): void {
+		this.latestQr = qr
 	}
 
 	private isAuthorized(req: IncomingMessage, url: URL): boolean {
@@ -409,13 +426,44 @@ export class WiersectHttpBridge {
 					outboxStats,
 					deadLetters,
 					recentEntries: this.client.inspector?.getEntries({ limit: 20 }),
-					apiTokenQuery: url.searchParams.get('token') ?? undefined
+					apiTokenQuery: url.searchParams.get('token') ?? undefined,
+					qrSvg: this.latestQr ? renderQrSvg(this.latestQr, { scale: 4, margin: 2 }) : undefined
 				})
 				res.writeHead(200, {
 					'Content-Type': 'text/html; charset=utf-8',
 					'Content-Length': Buffer.byteLength(html)
 				})
 				res.end(html)
+				return
+			}
+
+			if (method === 'GET' && pathname === '/qr.svg') {
+				if (!this.latestQr) {
+					sendJson(res, 404, { ok: false, error: 'No active pairing QR code' })
+					return
+				}
+
+				const svg = renderQrSvg(this.latestQr, { scale: 6, margin: 4 })
+				res.writeHead(200, {
+					'Content-Type': 'image/svg+xml; charset=utf-8',
+					'Content-Length': Buffer.byteLength(svg)
+				})
+				res.end(svg)
+				return
+			}
+
+			if (method === 'GET' && pathname === '/qr.png') {
+				if (!this.latestQr) {
+					sendJson(res, 404, { ok: false, error: 'No active pairing QR code' })
+					return
+				}
+
+				const png = renderQrPng(this.latestQr, { scale: 6, margin: 4 })
+				res.writeHead(200, {
+					'Content-Type': 'image/png',
+					'Content-Length': png.length
+				})
+				res.end(png)
 				return
 			}
 
@@ -583,6 +631,8 @@ export class WiersectHttpBridge {
 	stop(): Promise<void> {
 		this.unbindSse?.()
 		this.unbindSse = undefined
+		this.unbindQr?.()
+		this.unbindQr = undefined
 		this.sse.closeAll()
 		const server = this.server
 		this.server = undefined
