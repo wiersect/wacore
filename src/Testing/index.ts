@@ -1,5 +1,7 @@
 import { Boom } from '@hapi/boom'
+import type { AddressInfo } from 'node:net'
 import P from 'pino'
+import { type WebSocket, WebSocketServer } from 'ws'
 import { createWiersectClient, type WiersectClient, type WiersectClientConfig } from '../Client'
 import { useMemoryAuthState } from '../Session'
 import type {
@@ -11,6 +13,7 @@ import type {
 	WAPresence
 } from '../Types'
 import { sha256 } from '../Utils/crypto'
+import { delay } from '../Utils/generics'
 
 export type HarnessOutboxEntry = {
 	jid: string
@@ -31,11 +34,26 @@ export type HarnessPresenceUpdate = {
 	jid?: string
 }
 
+export type HarnessChaosOptions = {
+	/** Probabilistic outbound send failure rate (`0..1`, default: `0`) */
+	failureRate?: number
+	/** Deterministic count of upcoming outbound sends that should fail before recovering */
+	failNextCount?: number
+	/** Artificial outbound send latency in ms */
+	latencyMs?: number
+	/** Number of duplicate copies emitted for each injected incoming message */
+	duplicateIncoming?: number
+	/** Custom HTTP status code for chaos failures (default: `503`) */
+	errorStatusCode?: number
+}
+
 export type WiersectTestHarnessOptions = Omit<Partial<WiersectClientConfig>, 'auth' | 'offlineTransport'> & {
 	/** Simulated bot account JID (default: `'628000000000:1@s.whatsapp.net'`) */
 	botJid?: string
 	/** Simulated bot display name (default: `'Wiersect Test Bot'`) */
 	botName?: string
+	/** Optional chaos fault injection configuration */
+	chaos?: HarnessChaosOptions
 }
 
 export type InjectTextOptions = {
@@ -53,12 +71,17 @@ export type InjectButtonKind = 'native_flow' | 'buttons' | 'list' | 'template'
 const waitTick = () => new Promise<void>(resolve => setImmediate(resolve))
 
 /**
- * In-process offline WhatsApp test harness for `@wiersect/wacore`.
+ * In-process offline WhatsApp test harness for `@wiersect/wacore` with built-in chaos fault injection.
  * Allows deterministic end-to-end testing of commands, wizard scenes, interactive button clicks,
- * moderation rules, anti-call guards, polls, and coordinators without touching real WhatsApp servers.
+ * durable outbox recovery, circuit breakers, dedup guards, moderation rules, anti-call, and polls.
  */
 export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = {}) => {
-	const { botJid = '628000000000:1@s.whatsapp.net', botName = 'Wiersect Test Bot', ...clientOverrides } = options
+	const {
+		botJid = '628000000000:1@s.whatsapp.net',
+		botName = 'Wiersect Test Bot',
+		chaos: initialChaos,
+		...clientOverrides
+	} = options
 
 	const memAuth = useMemoryAuthState()
 	memAuth.state.creds.registered = true
@@ -70,7 +93,12 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 	const groupActions: HarnessGroupAction[] = []
 	const presenceUpdates: HarnessPresenceUpdate[] = []
 	const outboxWaiters: Array<(entry: HarnessOutboxEntry) => void> = []
+	let chaos: HarnessChaosOptions = { ...(initialChaos ?? {}) }
 	let seq = 0
+
+	const setChaos = (next: HarnessChaosOptions): void => {
+		chaos = { ...next }
+	}
 
 	const client: WiersectClient = createWiersectClient({
 		autoConnect: false,
@@ -80,6 +108,19 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 		auth: memAuth.state,
 		offlineTransport: {
 			sendMessage: async (jid, content, sendOptions) => {
+				if (chaos.latencyMs && chaos.latencyMs > 0) {
+					await delay(chaos.latencyMs)
+				}
+
+				if (chaos.failNextCount && chaos.failNextCount > 0) {
+					chaos.failNextCount--
+					throw new Boom('Simulated chaos transport failure', { statusCode: chaos.errorStatusCode ?? 503 })
+				}
+
+				if (chaos.failureRate && chaos.failureRate > 0 && Math.random() < chaos.failureRate) {
+					throw new Boom('Simulated probabilistic chaos failure', { statusCode: chaos.errorStatusCode ?? 503 })
+				}
+
 				const id = sendOptions?.messageId ?? `MOCK-OUT-${++seq}`
 				const message: WAMessage = {
 					key: { remoteJid: jid, id, fromMe: true },
@@ -117,10 +158,14 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 	})
 
 	const injectRaw = async (raw: WAMessage): Promise<WAMessage> => {
-		client.ev.emit('messages.upsert', {
-			type: 'notify',
-			messages: [raw]
-		})
+		const deliveries = 1 + Math.max(0, Math.floor(chaos.duplicateIncoming ?? 0))
+		for (let i = 0; i < deliveries; i++) {
+			client.ev.emit('messages.upsert', {
+				type: 'notify',
+				messages: [raw]
+			})
+		}
+
 		await waitTick()
 		await waitTick()
 		return raw
@@ -278,6 +323,7 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 		readKeys,
 		groupActions,
 		presenceUpdates,
+		setChaos,
 		injectRaw,
 		injectText,
 		injectButtonClick,
@@ -291,6 +337,74 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 		close: async () => {
 			await client.end(undefined)
 			await memAuth.close()
+		}
+	}
+}
+
+export type WiersectMockWsServer = {
+	readonly url: string
+	readonly port: number
+	readonly receivedFrames: Buffer[]
+	readonly connectionCount: () => number
+	broadcastBinary: (frame: Buffer | Uint8Array) => void
+	disconnectAll: (code?: number, reason?: string) => void
+	close: () => Promise<void>
+}
+
+/**
+ * Local loopback binary `WebSocketServer` on `127.0.0.1:0` for testing raw WebSocket framing,
+ * binary protocol handshakes, and disconnect/reconnect resilience over real TCP sockets.
+ */
+export const createWiersectMockWsServer = async (opts?: {
+	onFrame?: (frame: Buffer, socket: WebSocket) => void
+}): Promise<WiersectMockWsServer> => {
+	const clients = new Set<WebSocket>()
+	const receivedFrames: Buffer[] = []
+
+	const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
+	await new Promise<void>((resolve, reject) => {
+		wss.once('listening', () => resolve())
+		wss.once('error', reject)
+	})
+
+	wss.on('connection', socket => {
+		clients.add(socket)
+		socket.on('close', () => clients.delete(socket))
+		socket.on('message', data => {
+			const buf = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data)
+			receivedFrames.push(buf)
+			opts?.onFrame?.(buf, socket)
+		})
+	})
+
+	const addr = wss.address() as AddressInfo
+	return {
+		url: `ws://127.0.0.1:${addr.port}`,
+		port: addr.port,
+		receivedFrames,
+		connectionCount: () => clients.size,
+		broadcastBinary: frame => {
+			const buf = Buffer.isBuffer(frame) ? frame : Buffer.from(frame)
+			for (const sock of clients) {
+				if (sock.readyState === sock.OPEN) {
+					sock.send(buf)
+				}
+			}
+		},
+		disconnectAll: (code = 1012, reason = 'Simulated stream restart') => {
+			for (const sock of clients) {
+				sock.close(code, reason)
+			}
+		},
+		close: async () => {
+			for (const sock of clients) {
+				sock.terminate()
+			}
+
+			clients.clear()
+			await new Promise<void>(resolve => {
+				wss.close(() => resolve())
+			})
 		}
 	}
 }

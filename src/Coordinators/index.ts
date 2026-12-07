@@ -1,3 +1,4 @@
+import { toContactMessagePayload, type VCardBuilder, type VCardInput } from '../Contacts'
 import { CarouselBuilder, InteractiveBuilder } from '../Interactive/fluent'
 import type { AlbumItemInput, SendAlbumOptions, StatusMentionOptions, StickerConversionOptions } from '../Media'
 import type { BroadcastOptions, BroadcastResult } from '../Scheduler'
@@ -90,6 +91,14 @@ export const createWiersectCoordinators = (host: CoordinatorHost) => {
 			values: string[],
 			opts?: Omit<PollMessageOptions, 'name' | 'values'> & MiscMessageGenerationOptions
 		) => host.sendPoll(jid, name, values, opts),
+		sendContact: (jid: string, contact: VCardInput | VCardBuilder, options?: MiscMessageGenerationOptions) =>
+			host.sendMessage(jid, { contacts: toContactMessagePayload([contact]) }, options),
+		sendContacts: (
+			jid: string,
+			contacts: (VCardInput | VCardBuilder)[],
+			displayName?: string,
+			options?: MiscMessageGenerationOptions
+		) => host.sendMessage(jid, { contacts: toContactMessagePayload(contacts, displayName) }, options),
 		reply: (msg: WAMessage, content: string | AnyMessageContent, options?: MiscMessageGenerationOptions) =>
 			host.reply(msg, content, options),
 		react: (msgOrKey: WAMessage | WAMessageKey, emoji: string) => host.react(msgOrKey, emoji),

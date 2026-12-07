@@ -22,7 +22,9 @@ import {
 } from '../Collector'
 import { createWiersectCoordinators, type WiersectCoordinators } from '../Coordinators'
 import { DEFAULT_CONNECTION_CONFIG } from '../Defaults'
+import { createWiersectInspector, WiersectInspector, type WiersectInspectorOptions } from '../Inspector'
 import { createSmartReconnectPolicy, type SmartReconnectOptions } from '../Lifecycle'
+import { createWiersectMcpServer, WiersectMcpServer, type WiersectMcpServerOptions } from '../Mcp'
 import {
 	type AlbumItemInput,
 	sendAlbumMessage,
@@ -32,6 +34,15 @@ import {
 	type StatusMentionOptions,
 	type StickerConversionOptions
 } from '../Media'
+import {
+	createDurableOutbox,
+	createInboundDedupGuard,
+	type DurableOutboxOptions,
+	type EnqueueDurableOptions,
+	type InboundDedupOptions,
+	WiersectDedupGuard,
+	WiersectDurableOutbox
+} from '../Outbox'
 import { type CustomPairingCodeOptions, requestCustomPairingCode } from '../Pairing'
 import type { PluginTeardown, WiersectPlugin } from '../Plugins'
 import { type WiersectQueueOptions, WiersectSendQueue } from '../Queue'
@@ -120,6 +131,14 @@ export type WiersectClientConfig = UserFacingSocketConfig & {
 	webhook?: WiersectWebhookOptions | WiersectWebhookDispatcher
 	/** Optional embedded `node:http` REST & observability bridge (call `await client.bridge.start()`) */
 	bridge?: WiersectBridgeOptions
+	/** Optional blackbox flight recorder & outbound/inbound policy firewall */
+	inspector?: boolean | WiersectInspector | WiersectInspectorOptions
+	/** Optional crash-safe durable transactional outbox & circuit breaker */
+	outbox?: boolean | WiersectDurableOutbox | DurableOutboxOptions
+	/** Optional bounded LRU + TTL inbound message deduplicator */
+	dedup?: boolean | WiersectDedupGuard | InboundDedupOptions
+	/** Optional embedded zero-dep MCP JSON-RPC 2.0 server (stdio, HTTP, or unified bridge `/mcp`) */
+	mcp?: boolean | WiersectMcpServer | WiersectMcpServerOptions
 	/** Optional offline transport interceptors used by `@wiersect/wacore/testing` */
 	offlineTransport?: OfflineTransportOverrides
 }
@@ -226,6 +245,30 @@ const resolveWebhook = (option: WiersectClientConfig['webhook']): WiersectWebhoo
 	return createWebhookDispatcher(option)
 }
 
+const resolveInspector = (option: WiersectClientConfig['inspector']): WiersectInspector | undefined => {
+	if (!option) {
+		return undefined
+	}
+
+	if (option instanceof WiersectInspector) {
+		return option
+	}
+
+	return createWiersectInspector(option === true ? {} : option)
+}
+
+const resolveDedup = (option: WiersectClientConfig['dedup']): WiersectDedupGuard | undefined => {
+	if (!option) {
+		return undefined
+	}
+
+	if (option instanceof WiersectDedupGuard) {
+		return option
+	}
+
+	return createInboundDedupGuard(option === true ? {} : option)
+}
+
 const extractTargetKey = (msgOrKey: WAMessage | WAMessageKey): { key: WAMessageKey; jid: string } => {
 	const key = 'key' in msgOrKey ? msgOrKey.key : msgOrKey
 	const jid = key.remoteJid
@@ -256,6 +299,10 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		plugins: initialPlugins,
 		webhook: webhookOption,
 		bridge: bridgeOption,
+		inspector: inspectorOption,
+		outbox: outboxOption,
+		dedup: dedupOption,
+		mcp: mcpOption,
 		offlineTransport,
 		...baseSocketConfig
 	} = config
@@ -269,6 +316,8 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	const router = resolveRouter(routerOption)
 	const telemetry = resolveTelemetry(telemetryOption)
 	const webhook = resolveWebhook(webhookOption)
+	const inspector = resolveInspector(inspectorOption)
+	const dedup = resolveDedup(dedupOption)
 
 	if (stage) {
 		router.use(stage.middleware())
@@ -299,6 +348,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	const sock = makeCommunitiesSocket(resolvedConfig)
 	const unbindStore = store?.bind(sock.ev)
 	const unbindTelemetry = telemetry?.bind(sock.ev)
+	const unbindInspector = inspector?.bind(sock.ev)
 
 	const effectiveSendMessage = offlineTransport?.sendMessage ?? sock.sendMessage
 	const effectiveRejectCall = offlineTransport?.rejectCall ?? sock.rejectCall
@@ -307,11 +357,15 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		sock.groupParticipantsUpdate) as typeof sock.groupParticipantsUpdate
 	const effectiveSendPresenceUpdate = offlineTransport?.sendPresenceUpdate ?? sock.sendPresenceUpdate
 
-	const queuedSendMessage = (
+	const queuedSendMessage = async (
 		jid: string,
 		content: AnyMessageContent,
 		options?: MiscMessageGenerationOptions
 	): Promise<WAMessage | undefined> => {
+		if (inspector) {
+			await inspector.evaluateOutbound({ jid, content })
+		}
+
 		const shouldSimulateTyping =
 			sendQueue.enabled && sendQueue.simulateTypingMs > 0 && !isJidStatusBroadcast(jid) && !isJidNewsletter(jid)
 
@@ -331,6 +385,22 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 				telemetry?.recordOutgoing(1)
 				return res
 			})
+	}
+
+	const outbox: WiersectDurableOutbox | undefined = !outboxOption
+		? undefined
+		: outboxOption instanceof WiersectDurableOutbox
+			? outboxOption
+			: createDurableOutbox(queuedSendMessage, outboxOption === true ? {} : outboxOption)
+
+	const sendDurable = (jid: string, content: AnyMessageContent, opts?: EnqueueDurableOptions) => {
+		if (!outbox) {
+			throw new Boom('Durable outbox is not enabled on this client (pass `outbox: true` in config)', {
+				statusCode: 400
+			})
+		}
+
+		return outbox.enqueue(jid, content, opts)
 	}
 
 	const serializerContext: SerializerSocketContext = {
@@ -418,12 +488,22 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 					continue
 				}
 
+				if (dedup && raw.key.id && !dedup.checkAndMark(raw.key.id)) {
+					continue
+				}
+
 				const serialized = serialize(raw)
 				if (!includeStatus && serialized.isStatus) {
 					continue
 				}
 
-				void Promise.resolve(listener(serialized)).catch(err => {
+				void (async () => {
+					if (inspector && !(await inspector.evaluateInbound(raw))) {
+						return
+					}
+
+					await listener(serialized)
+				})().catch(err => {
 					telemetry?.recordError()
 					resolvedConfig.logger.error({ err, messageId: serialized.id }, 'Unhandled error in onMessage listener')
 				})
@@ -556,11 +636,44 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 
 	const { creds } = sock.authState
 
+	const mcp: WiersectMcpServer | undefined = !mcpOption
+		? undefined
+		: mcpOption instanceof WiersectMcpServer
+			? mcpOption
+			: createWiersectMcpServer(
+					{
+						get status() {
+							return sock.getStatus()
+						},
+						get user() {
+							return creds.me
+						},
+						telemetry,
+						inspector,
+						sendQueue,
+						store: store as {
+							searchMessages?: (
+								query: string,
+								opts?: { chatJid?: string; limit?: number }
+							) => WAMessage[] | Promise<WAMessage[]>
+							getChatHistory?: (jid: string, limit?: number) => WAMessage[] | Promise<WAMessage[]>
+						},
+						sendMessage: queuedSendMessage,
+						sendPoll,
+						react,
+						groupParticipantsUpdate: effectiveGroupParticipantsUpdate
+					},
+					mcpOption === true ? {} : mcpOption
+				)
+
 	const bridge: WiersectHttpBridge | undefined = bridgeOption
 		? createWiersectBridge(
 				{
 					...serializerContext,
 					telemetry,
+					inspector,
+					mcp,
+					outbox,
 					sendQueue,
 					get status() {
 						return sock.getStatus()
@@ -576,12 +689,15 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	sock.registerSocketEndHandler(() => {
 		unbindStore?.()
 		unbindTelemetry?.()
+		unbindInspector?.()
 		unbindRouter?.()
 		unbindWebhook?.()
 		store?.stopAutoSave?.()
 		store?.close?.()
 		scheduler.stopAll()
 		sendQueue.clear('Client closed')
+		void outbox?.close().catch(() => {})
+		void mcp?.stopHttp().catch(() => {})
 		void bridge?.stop().catch(() => {})
 		for (const teardown of pluginTeardowns.splice(0, pluginTeardowns.length)) {
 			void Promise.resolve(teardown()).catch(() => {})
@@ -604,6 +720,10 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			scheduler,
 			webhook,
 			bridge,
+			inspector,
+			outbox,
+			dedup,
+			mcp,
 			coordinators,
 			messages: coordinators.messages,
 			groups: coordinators.groups,
@@ -615,6 +735,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			statusCoordinator: coordinators.status,
 			business: coordinators.business,
 			register,
+			sendDurable,
 			broadcast,
 			serialize,
 			onMessage,
@@ -656,6 +777,10 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		readonly scheduler: WiersectScheduler
 		readonly webhook: WiersectWebhookDispatcher | undefined
 		readonly bridge: WiersectHttpBridge | undefined
+		readonly inspector: WiersectInspector | undefined
+		readonly outbox: WiersectDurableOutbox | undefined
+		readonly dedup: WiersectDedupGuard | undefined
+		readonly mcp: WiersectMcpServer | undefined
 		readonly coordinators: WiersectCoordinators
 		readonly messages: WiersectCoordinators['messages']
 		readonly groups: WiersectCoordinators['groups']
@@ -667,6 +792,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		readonly statusCoordinator: WiersectCoordinators['status']
 		readonly business: WiersectCoordinators['business']
 		register: typeof register
+		sendDurable: typeof sendDurable
 		broadcast: typeof broadcast
 		serialize: typeof serialize
 		onMessage: typeof onMessage

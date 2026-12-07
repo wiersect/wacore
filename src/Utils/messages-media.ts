@@ -11,6 +11,7 @@ import { proto } from 'protococktail'
 import { pipeline, Readable, Transform } from 'stream'
 import { URL } from 'url'
 import { DEFAULT_ORIGIN, MEDIA_HKDF_KEY_MAPPING, MEDIA_PATH_MAP, type MediaType } from '../Defaults'
+import { computePureAudioWaveform } from '../Media/waveform'
 import type {
 	BaileysEventMap,
 	DownloadableMessage,
@@ -238,13 +239,12 @@ export async function getAudioDuration(buffer: Buffer | string | Readable) {
 }
 
 /**
-  referenced from and modifying https://github.com/wppconnect-team/wa-js/blob/main/src/chat/functions/prepareAudioWaveform.ts
+ * Generates a 64-bar WhatsApp PTT audio waveform using optional `audio-decode` when installed,
+ * automatically falling back to `@wiersect/wacore`'s built-in zero-dependency pure-JS waveform engine.
  */
 export async function getAudioWaveform(buffer: Buffer | string | Readable, logger?: ILogger) {
+	let audioData: Buffer | undefined
 	try {
-		// @ts-ignore
-		const { default: decoder } = await import('audio-decode')
-		let audioData: Buffer
 		if (Buffer.isBuffer(buffer)) {
 			audioData = buffer
 		} else if (typeof buffer === 'string') {
@@ -254,6 +254,8 @@ export async function getAudioWaveform(buffer: Buffer | string | Readable, logge
 			audioData = await toBuffer(buffer)
 		}
 
+		// @ts-ignore
+		const { default: decoder } = await import('audio-decode')
 		const audioBuffer = await decoder(audioData)
 
 		const rawData = audioBuffer.getChannelData(0) // We only need to work with one channel of data
@@ -279,6 +281,10 @@ export async function getAudioWaveform(buffer: Buffer | string | Readable, logge
 
 		return waveform
 	} catch (e) {
+		if (audioData && audioData.length > 0) {
+			return computePureAudioWaveform(audioData)
+		}
+
 		logger?.debug('Failed to generate waveform: ' + e)
 	}
 }

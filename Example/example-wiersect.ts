@@ -57,6 +57,10 @@ async function main() {
 		session,
 		store: './wiersect-store.db',
 		stage,
+		inspector: true,
+		dedup: true,
+		mcp: true,
+		outbox: true,
 		browser: Browsers.wiersect('Chrome'),
 		showBanner: true,
 		antiSpam: {
@@ -122,7 +126,7 @@ async function main() {
 			await client.presence.simulateTyping(ctx.chat, 300)
 
 			const sections = createSections()
-				.section('v2.1.0 Highlights', s =>
+				.section('v3.0.0 Highlights', s =>
 					s
 						.row('Carousel Card', 'demo_carousel', 'Kartu geser interaktif')
 						.row('Daftar Command', 'demo_help', 'Auto-generated help menu')
@@ -130,7 +134,7 @@ async function main() {
 				.build()
 
 			const menu = createInteractive()
-				.title('@wiersect/wacore v2.1.0')
+				.title('@wiersect/wacore v3.0.0')
 				.body('Halo! Pilih fitur dari tombol interaktif di bawah ini:')
 				.footer('Powered by Wiersect Engine')
 				.quickReply('Ping ⚡', 'btn_ping')

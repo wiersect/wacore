@@ -93,6 +93,43 @@ export const Buttons = {
 		})
 	}),
 
+	flow: (opts: {
+		text: string
+		flowId?: string
+		flowName?: string
+		flowCta?: string
+		flowToken?: string
+		screen?: string
+		data?: Record<string, unknown>
+		mode?: 'published' | 'draft'
+		flowAction?: 'navigate' | 'data_exchange'
+		flowMessageVersion?: string
+	}): NativeFlowButtonInput => ({
+		name: 'galaxy_message',
+		buttonParamsJson: JSON.stringify({
+			flow_message_version: opts.flowMessageVersion ?? '3',
+			flow_token: opts.flowToken ?? `wacore_flow_${Date.now()}`,
+			...(opts.flowId ? { flow_id: opts.flowId } : {}),
+			...(opts.flowName ? { flow_name: opts.flowName } : {}),
+			flow_cta: opts.flowCta ?? opts.text,
+			flow_action: opts.flowAction ?? 'navigate',
+			...(opts.mode ? { mode: opts.mode } : {}),
+			...(opts.screen || opts.data
+				? {
+						flow_action_payload: {
+							...(opts.screen ? { screen: opts.screen } : {}),
+							...(opts.data ? { data: opts.data } : {})
+						}
+					}
+				: {})
+		})
+	}),
+
+	callPermission: (text = 'Allow Call'): NativeFlowButtonInput => ({
+		name: 'call_permission_request',
+		buttonParamsJson: JSON.stringify({ display_text: text })
+	}),
+
 	raw: (name: string, params: string | Record<string, unknown>): NativeFlowButtonInput => ({
 		name,
 		buttonParamsJson: typeof params === 'string' ? params : JSON.stringify(params)
@@ -260,6 +297,14 @@ export class InteractiveBuilder {
 	singleSelect(text: string, sections: proto.Message.ListMessage.ISection[] | SectionsBuilder, icon?: string): this {
 		const builtSections = sections instanceof SectionsBuilder ? sections.build() : sections
 		return this.button(Buttons.singleSelect(text, builtSections, icon))
+	}
+
+	flow(opts: Parameters<typeof Buttons.flow>[0]): this {
+		return this.button(Buttons.flow(opts))
+	}
+
+	callPermission(text = 'Allow Call'): this {
+		return this.button(Buttons.callPermission(text))
 	}
 
 	build(): AnyRegularMessageContent {

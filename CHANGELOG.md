@@ -1,5 +1,19 @@
 # Changelog
 
+## 3.0.0 (2026-12-07)
+
+### Enterprise Platform, Embedded MCP Server, 9-Backend Storage & Resilience Engine
+
+* **Embedded Zero-Dep MCP JSON-RPC 2.0 Server (`@wiersect/wacore/mcp`)**: Built-in `WiersectMcpServer` (`createWiersectMcpServer`, `client.mcp`) exposing 9 WhatsApp AI agent tools (`wacore_get_status`, `wacore_send_text`, `wacore_send_interactive`, `wacore_send_poll`, `wacore_react`, `wacore_send_contact`, `wacore_group_participants`, `wacore_search_messages`, `wacore_get_chat_history`), live resources (`wacore://status`, `wacore://metrics`, `wacore://diagnostics`), and prompts over programmatic dispatch, `stdio`, standalone `node:http` Streamable HTTP/SSE, or unified `/mcp` on `WiersectHttpBridge`.
+* **Multi-Database Enterprise Persistence Suite (`@wiersect/wacore/adapters`)**: Zero-lock-in PostgreSQL (`$1`, `ON CONFLICT`) & MySQL/MariaDB (`?`, `ON DUPLICATE KEY UPDATE`) `useSqlAuthState` + `WiersectSqlStore`, Document/MongoDB `useDocumentAuthState` + `WiersectDocumentStore`, and Edge/Serverless REST `useHttpKvAuthState` — expanding `useWiersectAuthState()` to **9 unified session backends** (`memory`, `folder`, `sqlite`, `vault`, `redis`, `postgres`, `mysql`, `mongo`, `http-kv`).
+* **Crash-Safe Durable Transactional Outbox, Circuit Breaker & Dedup Guard (`@wiersect/wacore/outbox`)**: `WiersectDurableOutbox` (in-memory & WAL SQLite disk storage surviving crashes, `Idempotency-Key` deduplication in `client.sendDurable()` & `WiersectHttpBridge`, exponential retry backoff, and Dead-Letter Queue inspection/replay), 3-state `WiersectCircuitBreaker`, and bounded LRU+TTL `WiersectDedupGuard`.
+* **Blackbox Flight Recorder & Wire Firewall Inspector (`@wiersect/wacore/inspector`)**: Bounded ring-buffer `WiersectInspector` with automatic PII/secret redaction, pre-send & pre-receive policy firewall guards, and 1-click JSON `exportDiagnosticBundle()` exposed on `GET /diagnostics`.
+* **Pure-JS 64-Bar PTT Waveform, vCard 3.0 Contacts & WhatsApp Flows (`@wiersect/wacore/media`, `@wiersect/wacore/contacts`, `@wiersect/wacore/interactive`)**: Zero-dependency RIFF/WAVE PCM + OggS + MP3 64-bar voice-note waveform generator (wired automatically into `getAudioWaveform`), RFC 2426 `createVCard` / `buildVCard` / `parseVCard` with `waid` JID extraction + `client.messages.sendContact()`, and `Buttons.flow()` (`galaxy_message`) + `Buttons.callPermission()`.
+* **Sticky-JID / Weighted Multi-Tenant Fleet & Chaos / Wire WebSocket Testing (`@wiersect/wacore/fleet`, `@wiersect/wacore/testing`)**: Consistent FNV-1a `'sticky-jid'` affinity, `'weighted'` warm-up routing, tag filtering, deterministic chaos fault injection (`failNextCount`, `latencyMs`, `duplicateIncoming`), and real loopback `createWiersectMockWsServer()`.
+* **29 Modular ESM Subpath Exports**: 100% backwards-compatible with v1.x/v2.x and zero added runtime npm dependencies.
+
+---
+
 ## 2.1.0 (2026-12-07)
 
 ### Architecture, Distributed Persistence & Offline Testing Upgrade

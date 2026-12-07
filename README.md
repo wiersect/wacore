@@ -1,26 +1,20 @@
 # @wiersect/wacore
 
-Modular, zero-backdoor **WhatsApp Multi-Device TypeScript Platform (v2.1.0)** — built for production bots, multi-account fleets, and automation backends with **24 ESM subpath exports** and zero bloat.
+Modular, zero-backdoor **WhatsApp Multi-Device Enterprise TypeScript Platform (v3.0.0)** — built for AI agent integrations, high-throughput multi-tenant fleets, and crash-safe automation backends with **29 ESM subpath exports** and zero added runtime bloat.
 
 > Distributed under the **MIT License**. See [LICENSE](./LICENSE).
 
 ---
 
-## What's Inside (v2.1.0)
+## What's Inside (v3.0.0)
 
-- **Domain Coordinators (`@wiersect/wacore/coordinators`)**: Ergonomic domain-separated namespaces (`client.messages`, `client.groups`, `client.newsletters`, `client.communities`, `client.profile`, `client.privacy`, `client.presence`, `client.statusCoordinator`, `client.business`) built directly into `WiersectClient`.
-- **Zero-Dep RESP2 TCP/TLS Redis (`@wiersect/wacore/redis`)**: Built-in `WiersectRespClient` over `node:net`/`node:tls`, multi-tenant `useRedisAuthState`, and L1-cached `WiersectRedisStore` with automatic `redis://` & `rediss://` routing in `connectWiersect()`.
-- **Write-Behind & Composite Multi-Backend Persistence (`@wiersect/wacore/persistence`)**: `createWriteBehindAuthState` (read-through hot cache + coalesced async flush) and `createCompositeAuthState` (route sensitive keys to AES-256-GCM Vault and high-churn keys to Redis/SQLite).
-- **In-Process Offline Test Harness (`@wiersect/wacore/testing`)**: `createWiersectTestHarness` for deterministic testing of routers, scenes, interactive buttons, polls, anti-call, and moderation plugins with zero network calls.
-- **Encrypted Session Vault (`@wiersect/wacore/vault`)**: Zero-dependency `scrypt` + `AES-256-GCM` authenticated binary vault (`WVAC` v2 with header AAD binding, atomic writes, key zeroization, passphrase rotation & folder migration).
-- **SQLite Persistent Store (`@wiersect/wacore/store`)**: Both bounded JSON `WiersectMemoryStore` and WAL-mode `WiersectSqliteStore` (`searchMessages`, `getChatHistory`, `getStats`, `getMessage` retry decryption).
-- **Conversational Wizard Scenes (`@wiersect/wacore/scenes`)**: Multi-step `createWizardScene` + `createWiersectStage` with per-user state, TTL expiration, cancel escapes, and seamless router integration.
-- **Multi-Account Fleet (`@wiersect/wacore/fleet`)**: Run & orchestrate multiple WhatsApp numbers in one process with a unified event bus, `round-robin` / `least-busy` load balancing, and automatic failover.
-- **Signed Webhooks & Embedded REST Bridge (`@wiersect/wacore/bridge`)**: `HMAC-SHA256` signed outbound webhooks (`timingSafeEqual` verification, retries, dead-letter) + zero-dep `node:http` REST/Health/Prometheus server (`/health`, `/metrics`, `/send/text`, `/send/interactive`, `/send/sticker`).
-- **Plugin System & Shield Plugins (`@wiersect/wacore/plugins`)**: `defineWiersectPlugin` + built-in `antiCallPlugin`, `moderationPlugin` (anti-group-link, banned regex, sliding-window anti-flood with delete/warn/kick), and `autoReadPlugin`.
-- **5-Field Cron & Broadcast Scheduler (`@wiersect/wacore/scheduler`)**: Pure zero-dep cron matcher (`scheduleCron`, `scheduleOnce`, `scheduleMessage`) and safe jitter-paced `client.broadcast()`.
-- **Priority Anti-Spam Queue & Prometheus Telemetry (`@wiersect/wacore/queue`, `@wiersect/wacore/telemetry`)**: `high`/`normal`/`low` lanes, per-chat cooldowns, exponential retry backoff, latency percentiles (`p50`/`p95`), and `toPrometheusText()`.
-- **Interactive UI, Fluent Builders, Sticker EXIF, Albums & Status Mentions**: `Buttons`, `createSections`, `createInteractive`, `createCarousel`, pure Buffer RIFF/WebP Sticker EXIF engine (`sendSticker`), `sendAlbum`, `sendStatusMention`, `serializeMessage`, `WiersectRouter`, 8-char custom pairing, and `awaitMessage`/`awaitButton`/`awaitPollVote`.
+- **Embedded Zero-Dep MCP Server (`@wiersect/wacore/mcp`)**: Native Model Context Protocol JSON-RPC 2.0 server (`WiersectMcpServer`) exposing WhatsApp tools, telemetry/diagnostic resources, and prompts over `stdio`, Streamable HTTP + SSE, or unified `/mcp` on `WiersectHttpBridge`.
+- **9 Unified Session Backends & Multi-DB Store Suite (`@wiersect/wacore/adapters`, `@wiersect/wacore/redis`, `@wiersect/wacore/vault`, `@wiersect/wacore/session`)**: `:memory:`, atomic folder, WAL SQLite, `AES-256-GCM` + `scrypt` Encrypted Vault, zero-dep RESP2 TCP/TLS Redis, PostgreSQL, MySQL/MariaDB, MongoDB/Document, and Edge HTTP KV — plus Write-Behind & Composite multi-backend routing (`@wiersect/wacore/persistence`).
+- **Crash-Safe Durable Outbox, Circuit Breaker & Dedup Guard (`@wiersect/wacore/outbox`)**: WAL SQLite / in-memory transactional outbox (`client.sendDurable`, `Idempotency-Key` header in REST Bridge, Dead-Letter Queue replay), 3-state sliding `WiersectCircuitBreaker`, and bounded LRU+TTL inbound `WiersectDedupGuard`.
+- **Blackbox Flight Recorder & Firewall Inspector (`@wiersect/wacore/inspector`)**: Bounded ring-buffer event recorder with automatic secret redaction, outbound/inbound DLP policy firewall guards, and `exportDiagnosticBundle()` (`GET /diagnostics`).
+- **Domain Coordinators & Fluent Rich UI (`@wiersect/wacore/coordinators`, `@wiersect/wacore/interactive`, `@wiersect/wacore/contacts`)**: 9 domain coordinators (`messages`, `groups`, `newsletters`, `communities`, `profile`, `privacy`, `presence`, `status`, `business`), Interactive Buttons, Carousel Cards, WhatsApp Flows (`Buttons.flow`), Call Permission requests, and RFC 2426 vCard 3.0 Builder/Parser (`createVCard`, `parseVCard`).
+- **Zero-Dep Media Engine (`@wiersect/wacore/media`)**: Pure-JS 64-bar PTT audio waveform generator (WAV PCM/Float, OggS, MP3), zero-dep WebP Sticker EXIF engine (`sendSticker`), multi-item Albums (`sendAlbum`), and Status Mentions (`sendStatusMention`).
+- **Multi-Tenant Fleet, Scenes, Router, Shield Plugins, Cron & Chaos Test Harness (`@wiersect/wacore/fleet`, `@wiersect/wacore/testing`)**: `'round-robin'`, `'least-busy'`, `'sticky-jid'` consistent-hash affinity, and `'weighted'` fleet dispatch with automatic failover; Conversational Wizard Scenes; Command Router; Signed `HMAC-SHA256` Webhooks; Prometheus Telemetry; Chaos Fault Injection & loopback `createWiersectMockWsServer()`.
 
 ---
 
@@ -28,7 +22,7 @@ Modular, zero-backdoor **WhatsApp Multi-Device TypeScript Platform (v2.1.0)** �
 
 ```bash
 # Install directly from the GitHub Release tarball (recommended)
-npm install https://github.com/wiersect/wacore/releases/download/v2.1.0/wiersect-wacore-2.1.0.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v3.0.0/wiersect-wacore-3.0.0.tgz
 
 # Or from npm (once published)
 npm install @wiersect/wacore
@@ -36,29 +30,34 @@ npm install @wiersect/wacore
 
 ---
 
-## Modular Subpath Exports (24 Entrypoints)
+## Modular Subpath Exports (29 Entrypoints)
 
 | Import Path | Highlights |
 | --- | --- |
 | `@wiersect/wacore` | Full platform API + `connectWiersect`, `createWiersectClient`, `makeWASocket` |
 | `@wiersect/wacore/client` | `connectWiersect`, `createWiersectClient`, `WiersectClient` |
+| `@wiersect/wacore/mcp` | Zero-dep `WiersectMcpServer` (`stdio`, Streamable HTTP/SSE, 9 WhatsApp tools, resources, prompts) |
+| `@wiersect/wacore/adapters` | Multi-tenant PostgreSQL, MySQL, MongoDB/Document & Edge HTTP KV auth + store adapters |
+| `@wiersect/wacore/outbox` | `WiersectDurableOutbox` (SQLite WAL & Memory), `WiersectCircuitBreaker`, `WiersectDedupGuard` |
+| `@wiersect/wacore/inspector` | `WiersectInspector` flight recorder, secret redactor, outbound/inbound policy firewall & diagnostics |
+| `@wiersect/wacore/contacts` | `createVCard`, `buildVCard`, `parseVCard` (RFC 2426 vCard 3.0 with WhatsApp `waid` JIDs) |
 | `@wiersect/wacore/coordinators` | `createWiersectCoordinators` (`messages`, `groups`, `newsletters`, `communities`, `profile`, `privacy`, `presence`, `status`, `business`) |
 | `@wiersect/wacore/redis` | Zero-dep `WiersectRespClient`, `createRespRedisClient`, `useRedisAuthState`, `WiersectRedisStore` |
 | `@wiersect/wacore/persistence` | `createWriteBehindAuthState`, `createCompositeAuthState` |
-| `@wiersect/wacore/testing` | `createWiersectTestHarness` (in-process offline test harness) |
+| `@wiersect/wacore/testing` | `createWiersectTestHarness` (chaos fault injection) & `createWiersectMockWsServer` |
 | `@wiersect/wacore/vault` | `useEncryptedVaultAuthState`, `encryptVaultPayload`, `decryptVaultPayload`, `rotateVaultPassphrase` |
-| `@wiersect/wacore/session` | `useWiersectAuthState` (`:memory:`, `redis://`, `.vault`, `.db` SQLite, folder), `useMemoryAuthState` |
+| `@wiersect/wacore/session` | `useWiersectAuthState` (9 backends), `useMemoryAuthState` |
 | `@wiersect/wacore/store` | `WiersectSqliteStore`, `createWiersectSqliteStore`, `WiersectMemoryStore`, `createWiersectStore` |
 | `@wiersect/wacore/scenes` | `createWizardScene`, `createWiersectStage`, `WiersectStage` |
-| `@wiersect/wacore/fleet` | `WiersectFleet`, `createWiersectFleet` |
-| `@wiersect/wacore/bridge` | `WiersectWebhookDispatcher`, `verifyWebhookSignature`, `WiersectHttpBridge`, `createWiersectBridge` |
+| `@wiersect/wacore/fleet` | `WiersectFleet` (`round-robin`, `least-busy`, `sticky-jid`, `weighted`, tag routing & failover) |
+| `@wiersect/wacore/bridge` | `WiersectWebhookDispatcher`, `WiersectHttpBridge` (`/health`, `/metrics`, `/diagnostics`, `/mcp`, `/send/*`) |
 | `@wiersect/wacore/plugins` | `defineWiersectPlugin`, `antiCallPlugin`, `moderationPlugin`, `autoReadPlugin` |
 | `@wiersect/wacore/scheduler` | `WiersectScheduler`, `createWiersectScheduler`, `matchesCron` |
 | `@wiersect/wacore/telemetry` | `WiersectTelemetry`, `createWiersectTelemetry` (JSON + Prometheus) |
 | `@wiersect/wacore/serializer` | `serializeMessage`, `unwrapMessageContent`, `extractMessageText` |
 | `@wiersect/wacore/router` | `WiersectRouter`, `createWiersectRouter`, `Filters` |
-| `@wiersect/wacore/interactive` | `Buttons`, `createSections`, `createInteractive`, `createCarousel`, `getButtonResponse` |
-| `@wiersect/wacore/media` | `sendStickerMessage`, `injectStickerExif`, `extractStickerExif`, `sendAlbumMessage`, `sendStatusMentionMessage` |
+| `@wiersect/wacore/interactive` | `Buttons` (incl. `flow`, `callPermission`), `createSections`, `createInteractive`, `createCarousel` |
+| `@wiersect/wacore/media` | Pure-JS 64-bar `computePureAudioWaveform`, `sendStickerMessage`, `injectStickerExif`, `sendAlbumMessage`, `sendStatusMentionMessage` |
 | `@wiersect/wacore/queue` | Priority `WiersectSendQueue` (`high`/`normal`/`low`, per-chat cooldown, retries) |
 | `@wiersect/wacore/collector` | `createMessageCollector`, `awaitMessage`, `awaitButton`, `awaitPollVote`, `parsePollVotes` |
 | `@wiersect/wacore/pairing` | `requestCustomPairingCode`, `normalizePhoneNumber`, `normalizeCustomPairingCode` |
@@ -67,45 +66,33 @@ npm install @wiersect/wacore
 
 ---
 
-## Quick Start (v2.1.0)
+## Quick Start (v3.0.0)
 
 ```ts
 import {
 	antiCallPlugin,
 	connectWiersect,
 	createInteractive,
-	createWiersectStage,
-	createWizardScene,
+	createSqliteOutboxStorage,
+	createVCard,
 	moderationPlugin
 } from '@wiersect/wacore'
 
-// Multi-step conversational onboarding wizard
-const onboarding = createWizardScene(
-	'onboarding',
-	async ctx => {
-		await ctx.reply('Siapa nama kamu?')
-		ctx.wizard.next()
-	},
-	async ctx => {
-		ctx.wizard.state.name = ctx.text
-		await ctx.reply(`Halo ${ctx.text}! Selamat datang di @wiersect/wacore v2.1.`)
-		ctx.scene.leave()
-	}
-)
-
-const stage = createWiersectStage([onboarding], { ttlMs: 120_000 })
-
 const client = await connectWiersect({
-	// Supports AES-256-GCM Vault, 'redis://...', './session.db' (SQLite), folder, or ':memory:'
 	session: {
 		type: 'vault',
 		filePath: './wiersect.vault',
 		passphrase: process.env.VAULT_PASSPHRASE || 'change-me-in-prod'
 	},
-	// Supports './store.db' (SQLite), 'redis://...' (Redis), or in-memory/JSON store
 	store: './wiersect-store.db',
-	stage,
 	showBanner: true,
+	inspector: true,
+	dedup: true,
+	mcp: true,
+	outbox: {
+		storage: await createSqliteOutboxStorage('./wiersect-outbox.db'),
+		defaultMaxAttempts: 5
+	},
 	antiSpam: { minDelayMs: 500, jitterMs: 250, perChatMinDelayMs: 800, maxRetries: 2 },
 	autoReconnect: { maxAttempts: 10, baseDelayMs: 1_500 },
 	plugins: [
@@ -115,49 +102,29 @@ const client = await connectWiersect({
 	bridge: { apiKey: process.env.BRIDGE_API_KEY, port: 3000 }
 })
 
-client.router.command('daftar', async ctx => {
-	await (ctx as { scene?: { enter: (id: string) => Promise<void> } }).scene?.enter('onboarding')
+// Outbound policy firewall guard
+client.inspector?.addOutboundGuard('block-spam', ({ content }) => {
+	const text = 'text' in content && typeof content.text === 'string' ? content.text : ''
+	return text.includes('FORBIDDEN') ? { allowed: false, reason: 'Blocked content' } : true
 })
 
-client.router.command('menu', async ctx => {
-	await client.presence.simulateTyping(ctx.chat, 300)
-	const menu = createInteractive()
-		.title('@wiersect/wacore v2.1.0')
-		.body('Pilih fitur:')
-		.quickReply('Daftar Wizard', 'btn_register')
-		.copy('Salin Package', '@wiersect/wacore')
-	await client.messages.sendInteractive(ctx.chat, menu, { quoted: ctx.raw })
+// Crash-safe idempotent delivery
+await client.sendDurable('6281234567890@s.whatsapp.net', { text: 'Order #9001 confirmed!' }, {
+	idempotencyKey: 'order-9001-confirm'
 })
 
-// Start embedded /health, /metrics (Prometheus), and /send/* REST bridge
+// Rich vCard 3.0 contact card + WhatsApp Flow button
+const supportCard = createVCard('Wiersect Support').organization('@wiersect/wacore').phone('+6281234567890')
+await client.messages.sendContact('6281234567890@s.whatsapp.net', supportCard)
+
+const flowCard = createInteractive()
+	.title('@wiersect/wacore v3.0.0')
+	.body('Buka formulir interaktif langsung di dalam WhatsApp:')
+	.flow({ text: 'Isi Formulir', flowId: '1234567890', screen: 'WELCOME' })
+await client.messages.sendInteractive('6281234567890@s.whatsapp.net', flowCard)
+
+// Serves /health, /metrics, /diagnostics, /mcp (JSON-RPC 2.0 + SSE), and /send/* with Idempotency-Key
 await client.bridge?.start()
-```
-
-### Composite Multi-Backend Persistence & Offline Test Harness
-
-```ts
-import {
-	createCompositeAuthState,
-	createWiersectTestHarness,
-	createWriteBehindAuthState,
-	useWiersectAuthState
-} from '@wiersect/wacore'
-
-// Split sensitive Signal keys (Vault) from high-churn caches (Redis + Write-Behind)
-const vaultAuth = await useWiersectAuthState({ type: 'vault', filePath: './creds.vault', passphrase: 'secret' })
-const redisAuth = createWriteBehindAuthState(await useWiersectAuthState('redis://127.0.0.1:6379/0'))
-const composite = createCompositeAuthState({
-	credsBackend: vaultAuth,
-	defaultKeysBackend: redisAuth,
-	routes: { session: vaultAuth, 'identity-key': vaultAuth }
-})
-
-// Deterministic offline testing without connecting to WhatsApp servers
-const harness = createWiersectTestHarness()
-harness.client.router.command('ping', ctx => ctx.reply('Pong!'))
-await harness.injectText('628111111111@s.whatsapp.net', '!ping')
-console.log(harness.lastSent()?.content) // { text: 'Pong!' }
-await harness.close()
 ```
 
 ---

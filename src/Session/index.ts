@@ -1,5 +1,12 @@
 import { promises as fs } from 'node:fs'
 import { dirname, extname } from 'node:path'
+import {
+	type DocumentCollection,
+	type SqlExecutor,
+	useDocumentAuthState,
+	useHttpKvAuthState,
+	useSqlAuthState
+} from '../Adapters'
 import { type RedisCommandExecutor, useRedisAuthState } from '../Redis'
 import type { AuthenticationState, SignalDataSet, SignalDataTypeMap } from '../Types'
 import { initAuthCreds } from '../Utils/auth-utils'
@@ -9,7 +16,8 @@ import { useMultiFileAuthState } from '../Utils/use-multi-file-auth-state'
 import { useSqliteAuthState } from '../Utils/use-sqlite-auth-state'
 import { useEncryptedVaultAuthState, type VaultKdfOptions } from '../Vault'
 
-export type WiersectSessionBackend = 'memory' | 'sqlite' | 'folder' | 'vault' | 'redis'
+export type WiersectSessionBackend =
+	'memory' | 'sqlite' | 'folder' | 'vault' | 'redis' | 'postgres' | 'mysql' | 'mongo' | 'http-kv'
 
 export type WiersectSessionTarget =
 	| string
@@ -21,6 +29,34 @@ export type WiersectSessionTarget =
 			prefix?: string
 			ttlSec?: number
 			/** Optional existing multi-file auth folder to migrate into Redis on first boot */
+			migrateFromFolder?: string
+			logger?: ILogger
+	  }
+	| {
+			type: 'postgres' | 'mysql'
+			executor: SqlExecutor
+			sessionId?: string
+			tablePrefix?: string
+			autoCreateTables?: boolean
+			ownsExecutor?: boolean
+			migrateFromFolder?: string
+			logger?: ILogger
+	  }
+	| {
+			type: 'mongo'
+			collection: DocumentCollection
+			sessionId?: string
+			close?: () => Promise<void> | void
+			migrateFromFolder?: string
+			logger?: ILogger
+	  }
+	| {
+			type: 'http-kv'
+			baseUrl: string
+			apiKey?: string
+			namespace?: string
+			headers?: Record<string, string>
+			fetchImpl?: typeof fetch
 			migrateFromFolder?: string
 			logger?: ILogger
 	  }
@@ -58,6 +94,27 @@ const pathExists = async (targetPath: string): Promise<boolean> => {
 		return true
 	} catch {
 		return false
+	}
+}
+
+const maybeMigrateFolder = async (
+	folder: string | undefined,
+	targetState: AuthenticationState,
+	saveCreds: () => Promise<void>,
+	logger?: ILogger
+): Promise<void> => {
+	if (!folder || targetState.creds.registered || !(await pathExists(folder))) {
+		return
+	}
+
+	const legacy = await useMultiFileAuthState(folder)
+	if (legacy.state.creds.registered || legacy.state.creds.me?.id) {
+		await migrateAuthState({
+			from: legacy.state,
+			to: targetState,
+			logger
+		})
+		await saveCreds()
 	}
 }
 
@@ -148,10 +205,14 @@ export const useMemoryAuthState = (): WiersectAuthHandle => {
 }
 
 /**
- * Unified `@wiersect/wacore` auth state loader supporting:
+ * Unified `@wiersect/wacore` auth state loader supporting 9 backends:
  * - `':memory:'` or `{ type: 'memory' }` -> ephemeral in-memory store
+ * - `'redis://...'` / `'rediss://...'` or `{ type: 'redis', ... }` -> zero-dep RESP2 TCP/TLS Redis
+ * - `{ type: 'postgres' | 'mysql', executor, ... }` -> multi-tenant SQL adapter
+ * - `{ type: 'mongo', collection, ... }` -> multi-tenant Document / MongoDB adapter
+ * - `{ type: 'http-kv', baseUrl, ... }` -> Edge / Serverless REST KV adapter
  * - `{ type: 'vault', filePath, passphrase, migrateFromFolder? }` -> AES-256-GCM + scrypt encrypted vault
- * - `'./session.db'` (`*.db`, `*.sqlite`, `*.sqlite3`) or `{ type: 'sqlite', dbPath, migrateFromFolder? }` -> WAL-mode SQLite store
+ * - `'./session.db'` (`*.db`, `*.sqlite`, `*.sqlite3`) or `{ type: 'sqlite', dbPath, migrateFromFolder? }` -> WAL SQLite
  * - `'./session'` or `{ type: 'folder', folder }` -> atomic multi-file directory store
  */
 export const useWiersectAuthState = async (target: WiersectSessionTarget): Promise<WiersectAuthHandle> => {
@@ -168,29 +229,67 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 			prefix: 'prefix' in opts ? opts.prefix : undefined,
 			ttlSec: 'ttlSec' in opts ? opts.ttlSec : undefined
 		})
-
-		if (
-			'migrateFromFolder' in opts &&
-			opts.migrateFromFolder &&
-			!redisAuth.state.creds.registered &&
-			(await pathExists(opts.migrateFromFolder))
-		) {
-			const legacy = await useMultiFileAuthState(opts.migrateFromFolder)
-			if (legacy.state.creds.registered || legacy.state.creds.me?.id) {
-				await migrateAuthState({
-					from: legacy.state,
-					to: redisAuth.state,
-					logger: opts.logger
-				})
-				await redisAuth.saveCreds()
-			}
-		}
-
+		await maybeMigrateFolder(
+			'migrateFromFolder' in opts ? opts.migrateFromFolder : undefined,
+			redisAuth.state,
+			redisAuth.saveCreds,
+			'logger' in opts ? opts.logger : undefined
+		)
 		return {
 			state: redisAuth.state,
 			saveCreds: redisAuth.saveCreds,
 			close: redisAuth.close,
 			backend: 'redis'
+		}
+	}
+
+	if (typeof target === 'object' && (target.type === 'postgres' || target.type === 'mysql')) {
+		const sqlAuth = await useSqlAuthState({
+			dialect: target.type,
+			executor: target.executor,
+			sessionId: target.sessionId,
+			tablePrefix: target.tablePrefix,
+			autoCreateTables: target.autoCreateTables,
+			ownsExecutor: target.ownsExecutor
+		})
+		await maybeMigrateFolder(target.migrateFromFolder, sqlAuth.state, sqlAuth.saveCreds, target.logger)
+		return {
+			state: sqlAuth.state,
+			saveCreds: sqlAuth.saveCreds,
+			close: sqlAuth.close,
+			backend: target.type
+		}
+	}
+
+	if (typeof target === 'object' && target.type === 'mongo') {
+		const docAuth = await useDocumentAuthState({
+			collection: target.collection,
+			sessionId: target.sessionId,
+			close: target.close
+		})
+		await maybeMigrateFolder(target.migrateFromFolder, docAuth.state, docAuth.saveCreds, target.logger)
+		return {
+			state: docAuth.state,
+			saveCreds: docAuth.saveCreds,
+			close: docAuth.close,
+			backend: 'mongo'
+		}
+	}
+
+	if (typeof target === 'object' && target.type === 'http-kv') {
+		const kvAuth = await useHttpKvAuthState({
+			baseUrl: target.baseUrl,
+			apiKey: target.apiKey,
+			namespace: target.namespace,
+			headers: target.headers,
+			fetchImpl: target.fetchImpl
+		})
+		await maybeMigrateFolder(target.migrateFromFolder, kvAuth.state, kvAuth.saveCreds, target.logger)
+		return {
+			state: kvAuth.state,
+			saveCreds: kvAuth.saveCreds,
+			close: kvAuth.close,
+			backend: 'http-kv'
 		}
 	}
 
@@ -201,19 +300,7 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 			flushDebounceMs: target.flushDebounceMs,
 			kdf: target.kdf
 		})
-
-		if (target.migrateFromFolder && !vault.state.creds.registered && (await pathExists(target.migrateFromFolder))) {
-			const legacy = await useMultiFileAuthState(target.migrateFromFolder)
-			if (legacy.state.creds.registered || legacy.state.creds.me?.id) {
-				await migrateAuthState({
-					from: legacy.state,
-					to: vault.state,
-					logger: target.logger
-				})
-				await vault.saveCreds()
-			}
-		}
-
+		await maybeMigrateFolder(target.migrateFromFolder, vault.state, vault.saveCreds, target.logger)
 		return {
 			state: vault.state,
 			saveCreds: vault.saveCreds,
@@ -233,19 +320,7 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 		}
 
 		const sqlite = await useSqliteAuthState({ dbPath })
-
-		if (migrateFromFolder && !sqlite.state.creds.registered && (await pathExists(migrateFromFolder))) {
-			const legacy = await useMultiFileAuthState(migrateFromFolder)
-			if (legacy.state.creds.registered || legacy.state.creds.me?.id) {
-				await migrateAuthState({
-					from: legacy.state,
-					to: sqlite.state,
-					logger
-				})
-				await sqlite.saveCreds()
-			}
-		}
-
+		await maybeMigrateFolder(migrateFromFolder, sqlite.state, sqlite.saveCreds, logger)
 		return {
 			state: sqlite.state,
 			saveCreds: sqlite.saveCreds,
@@ -254,7 +329,7 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 		}
 	}
 
-	const folder = typeof target === 'string' ? target : target.folder
+	const folder = typeof target === 'string' ? target : target.type === 'folder' ? target.folder : './wiersect-session'
 	await fs.mkdir(folder, { recursive: true })
 	const multiFile = await useMultiFileAuthState(folder)
 	return {

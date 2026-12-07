@@ -1,8 +1,8 @@
 {
   "name": "@wiersect/wacore",
   "type": "module",
-  "version": "2.1.0",
-  "description": "Wiersect WhatsApp Multi-Device Platform — Modular Engine with Domain Coordinators, Zero-Dep RESP2 Redis, AES-256-GCM Session Vault, Write-Behind & Composite Persistence, SQLite Store, Interactive Builders, Wizard Scenes, Multi-Bot Fleet, Signed Webhooks, REST Bridge & Offline Test Harness",
+  "version": "3.0.0",
+  "description": "Wiersect WhatsApp Multi-Device Platform v3 — Embedded Zero-Dep MCP Server, 9 Session Backends (Vault, Redis, Postgres, MySQL, Mongo, HTTP KV, SQLite), Crash-Safe Durable Outbox & Circuit Breaker, Blackbox Inspector, Domain Coordinators, WhatsApp Flows, Pure-JS PTT Waveform, vCard 3.0 & Chaos Test Harness",
   "keywords": [
     "whatsapp",
     "whatsapp-api",
@@ -117,6 +117,26 @@
     "./testing": {
       "types": "./lib/Testing/index.d.ts",
       "default": "./lib/Testing/index.js"
+    },
+    "./adapters": {
+      "types": "./lib/Adapters/index.d.ts",
+      "default": "./lib/Adapters/index.js"
+    },
+    "./outbox": {
+      "types": "./lib/Outbox/index.d.ts",
+      "default": "./lib/Outbox/index.js"
+    },
+    "./inspector": {
+      "types": "./lib/Inspector/index.d.ts",
+      "default": "./lib/Inspector/index.js"
+    },
+    "./mcp": {
+      "types": "./lib/Mcp/index.d.ts",
+      "default": "./lib/Mcp/index.js"
+    },
+    "./contacts": {
+      "types": "./lib/Contacts/index.d.ts",
+      "default": "./lib/Contacts/index.js"
     },
     "./client": {
       "types": "./lib/Client/index.d.ts",

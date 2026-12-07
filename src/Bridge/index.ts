@@ -2,7 +2,10 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { WIERSECT_NAME, WIERSECT_VERSION } from '../Branding'
+import type { WiersectInspector } from '../Inspector'
+import type { WiersectMcpServer } from '../Mcp'
 import { sendStickerMessage, type StickerConversionOptions } from '../Media/sticker'
+import type { WiersectDurableOutbox } from '../Outbox'
 import { serializeMessage, type SerializerSocketContext } from '../Serializer'
 import type { WiersectTelemetry } from '../Telemetry'
 import type { AnyMessageContent, BaileysEventEmitter, BaileysEventMap, SocketStatus } from '../Types'
@@ -222,6 +225,9 @@ export type BridgeClientHost = SerializerSocketContext & {
 	readonly status?: SocketStatus
 	readonly user?: { id?: string; name?: string; lid?: string }
 	readonly telemetry?: WiersectTelemetry
+	readonly inspector?: WiersectInspector
+	readonly mcp?: WiersectMcpServer
+	readonly outbox?: WiersectDurableOutbox
 	readonly sendQueue?: { size: number; pending: number }
 }
 
@@ -367,12 +373,40 @@ export class WiersectHttpBridge {
 				return
 			}
 
+			if (method === 'GET' && pathname === '/diagnostics') {
+				const bundle = this.client.inspector
+					? this.client.inspector.exportDiagnosticBundle({
+							status: this.client.status ?? 'unknown',
+							queueSize: this.client.sendQueue?.size ?? 0
+						})
+					: {
+							engine: WIERSECT_NAME,
+							version: WIERSECT_VERSION,
+							status: this.client.status ?? 'unknown',
+							inspector: 'disabled'
+						}
+				sendJson(res, 200, { ok: true, diagnostics: bundle })
+				return
+			}
+
+			if ((pathname === '/mcp' || pathname === '/mcp/sse') && this.client.mcp) {
+				await this.client.mcp.handleHttpRequest(req, res, { basePath: '/mcp' })
+				return
+			}
+
 			if (method === 'POST' && pathname === '/send/text') {
 				const body = await readJsonBody(req, this.maxBodyBytes)
 				const jid = typeof body.jid === 'string' ? body.jid : ''
 				const text = typeof body.text === 'string' ? body.text : ''
 				if (!jid || !text) {
 					sendJson(res, 400, { ok: false, error: 'Fields "jid" and "text" are required' })
+					return
+				}
+
+				const idemKey = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : ''
+				if (idemKey && this.client.outbox) {
+					const job = await this.client.outbox.enqueue(jid, { text }, { idempotencyKey: idemKey })
+					sendJson(res, 200, { ok: true, id: job.sentMessageId ?? null, outboxId: job.id, status: job.status })
 					return
 				}
 
@@ -387,6 +421,13 @@ export class WiersectHttpBridge {
 				const payload = body.payload as AnyMessageContent | undefined
 				if (!jid || !payload || typeof payload !== 'object') {
 					sendJson(res, 400, { ok: false, error: 'Fields "jid" and "payload" are required' })
+					return
+				}
+
+				const idemKey = typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'].trim() : ''
+				if (idemKey && this.client.outbox) {
+					const job = await this.client.outbox.enqueue(jid, payload, { idempotencyKey: idemKey })
+					sendJson(res, 200, { ok: true, id: job.sentMessageId ?? null, outboxId: job.id, status: job.status })
 					return
 				}
 
