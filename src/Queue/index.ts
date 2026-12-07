@@ -1,4 +1,5 @@
 import { Boom } from '@hapi/boom'
+import { jidNormalizedUser } from '../WABinary'
 
 export type QueuePriority = 'high' | 'normal' | 'low'
 
@@ -45,7 +46,7 @@ type QueueEntry<T> = {
 	onBeforeRun?: () => Promise<void>
 	priorityWeight: number
 	seq: number
-	jid?: string
+	normalizedJid?: string
 	retries: number
 	resolve: (value: T) => void
 	reject: (reason?: unknown) => void
@@ -57,16 +58,13 @@ const PRIORITY_WEIGHT: Record<QueuePriority, number> = {
 	low: 2
 }
 
-const sleepUnref = (ms: number) =>
-	new Promise<void>(resolve => {
-		if (ms <= 0) {
-			resolve()
-			return
-		}
+const normalizeChatJid = (jid?: string): string | undefined => {
+	if (!jid) {
+		return undefined
+	}
 
-		const timer = setTimeout(resolve, ms)
-		timer.unref?.()
-	})
+	return jidNormalizedUser(jid) || jid
+}
 
 /**
  * Anti-spam priority outgoing send queue with configurable minimum delay, random jitter,
@@ -85,12 +83,16 @@ export class WiersectSendQueue {
 	private queue: QueueEntry<unknown>[] = []
 	private activeCount = 0
 	private paused = false
-	private lastFinishedAt = 0
+	private nextGlobalSlotAt = 0
 	private seqCounter = 0
 	private completedCount = 0
 	private failedCount = 0
 	private retriedCount = 0
-	private readonly lastChatSendAt = new Map<string, number>()
+	private generation = 0
+	private clearReason = 'Send queue cleared'
+	private drainTimer?: ReturnType<typeof setTimeout>
+	private readonly sleepAborters = new Set<() => void>()
+	private readonly nextChatSlotAt = new Map<string, number>()
 
 	constructor(options: WiersectQueueOptions = {}) {
 		this.enabled = options.enabled !== false
@@ -128,6 +130,10 @@ export class WiersectSendQueue {
 
 	pause(): void {
 		this.paused = true
+		if (this.drainTimer) {
+			clearTimeout(this.drainTimer)
+			this.drainTimer = undefined
+		}
 	}
 
 	resume(): void {
@@ -140,6 +146,21 @@ export class WiersectSendQueue {
 	}
 
 	clear(reason = 'Send queue cleared'): void {
+		this.generation++
+		this.clearReason = reason
+		this.nextGlobalSlotAt = 0
+		this.nextChatSlotAt.clear()
+		if (this.drainTimer) {
+			clearTimeout(this.drainTimer)
+			this.drainTimer = undefined
+		}
+
+		for (const abortSleep of [...this.sleepAborters]) {
+			abortSleep()
+		}
+
+		this.sleepAborters.clear()
+
 		const err = new Boom(reason, { statusCode: 499 })
 		const pending = this.queue.splice(0, this.queue.length)
 		for (const entry of pending) {
@@ -151,7 +172,7 @@ export class WiersectSendQueue {
 		const retries = Math.max(0, hooks?.retries ?? this.maxRetries)
 
 		if (!this.enabled) {
-			return this.executeWithRetries(task, retries, hooks?.onBeforeRun)
+			return this.executeWithRetries(task, retries, hooks?.onBeforeRun, this.generation)
 		}
 
 		const priorityWeight = PRIORITY_WEIGHT[hooks?.priority ?? 'normal']
@@ -161,7 +182,7 @@ export class WiersectSendQueue {
 				onBeforeRun: hooks?.onBeforeRun,
 				priorityWeight,
 				seq: ++this.seqCounter,
-				jid: hooks?.jid,
+				normalizedJid: normalizeChatJid(hooks?.jid),
 				retries,
 				resolve: resolve as (value: unknown) => void,
 				reject
@@ -185,13 +206,43 @@ export class WiersectSendQueue {
 		})
 	}
 
+	private sleepInterruptible(ms: number, generation: number): Promise<boolean> {
+		if (ms <= 0) {
+			return Promise.resolve(this.generation === generation)
+		}
+
+		return new Promise<boolean>(resolve => {
+			let settled = false
+			const finish = (ok: boolean) => {
+				if (settled) {
+					return
+				}
+
+				settled = true
+				clearTimeout(timer)
+				this.sleepAborters.delete(onAbort)
+				resolve(ok)
+			}
+
+			const onAbort = () => finish(false)
+			const timer = setTimeout(() => finish(this.generation === generation), ms)
+			timer.unref?.()
+			this.sleepAborters.add(onAbort)
+		})
+	}
+
 	private async executeWithRetries<T>(
 		task: () => Promise<T>,
 		maxRetries: number,
-		onBeforeRun?: () => Promise<void>
+		onBeforeRun: (() => Promise<void>) | undefined,
+		generation: number
 	): Promise<T> {
 		let attempt = 0
 		while (true) {
+			if (this.generation !== generation) {
+				throw new Boom(this.clearReason, { statusCode: 499 })
+			}
+
 			try {
 				if (attempt === 0 && onBeforeRun) {
 					await onBeforeRun()
@@ -209,9 +260,81 @@ export class WiersectSendQueue {
 				this.retriedCount++
 				const backoff = this.retryDelayMs * 2 ** attempt
 				attempt++
-				await sleepUnref(backoff)
+				const stillValid = await this.sleepInterruptible(backoff, generation)
+				if (!stillValid) {
+					throw new Boom(this.clearReason, { statusCode: 499 })
+				}
 			}
 		}
+	}
+
+	private findReadyEntryIndex(now: number): number {
+		if (this.perChatMinDelayMs <= 0) {
+			return 0
+		}
+
+		for (let i = 0; i < this.queue.length; i++) {
+			const entry = this.queue[i]!
+			if (!entry.normalizedJid) {
+				return i
+			}
+
+			const readyAt = this.nextChatSlotAt.get(entry.normalizedJid) ?? 0
+			if (readyAt <= now) {
+				return i
+			}
+		}
+
+		return -1
+	}
+
+	private findEarliestChatReadyAt(): number | undefined {
+		let earliest: number | undefined
+		for (const entry of this.queue) {
+			const readyAt = entry.normalizedJid ? (this.nextChatSlotAt.get(entry.normalizedJid) ?? 0) : 0
+			if (earliest === undefined || readyAt < earliest) {
+				earliest = readyAt
+			}
+		}
+
+		return earliest
+	}
+
+	private scheduleDrainAt(targetTimeMs: number): void {
+		if (this.drainTimer) {
+			clearTimeout(this.drainTimer)
+			this.drainTimer = undefined
+		}
+
+		const delayMs = Math.max(1, targetTimeMs - Date.now())
+		this.drainTimer = setTimeout(() => {
+			this.drainTimer = undefined
+			this.drain()
+		}, delayMs)
+		this.drainTimer.unref?.()
+	}
+
+	private reserveSlot(normalizedJid: string | undefined, now: number): number {
+		const chatReadyAt = this.perChatMinDelayMs > 0 && normalizedJid ? (this.nextChatSlotAt.get(normalizedJid) ?? 0) : 0
+		const scheduledAt = Math.max(now, this.nextGlobalSlotAt, chatReadyAt)
+		const jitter = this.jitterMs > 0 ? Math.floor(Math.random() * (this.jitterMs + 1)) : 0
+		const globalSpacing = this.minDelayMs + jitter
+		if (globalSpacing > 0) {
+			this.nextGlobalSlotAt = scheduledAt + globalSpacing
+		}
+
+		if (this.perChatMinDelayMs > 0 && normalizedJid) {
+			this.nextChatSlotAt.delete(normalizedJid)
+			this.nextChatSlotAt.set(normalizedJid, scheduledAt + this.perChatMinDelayMs)
+			if (this.nextChatSlotAt.size > 2000) {
+				const oldest = this.nextChatSlotAt.keys().next().value
+				if (oldest !== undefined) {
+					this.nextChatSlotAt.delete(oldest)
+				}
+			}
+		}
+
+		return scheduledAt
 	}
 
 	private drain(): void {
@@ -219,57 +342,50 @@ export class WiersectSendQueue {
 			return
 		}
 
+		if (this.drainTimer) {
+			clearTimeout(this.drainTimer)
+			this.drainTimer = undefined
+		}
+
 		while (this.activeCount < this.maxConcurrent && this.queue.length > 0) {
-			const entry = this.queue.shift()!
+			const now = Date.now()
+			const readyIdx = this.findReadyEntryIndex(now)
+			if (readyIdx === -1) {
+				const earliest = this.findEarliestChatReadyAt()
+				if (earliest !== undefined) {
+					this.scheduleDrainAt(earliest)
+				}
+
+				return
+			}
+
+			const [entry] = this.queue.splice(readyIdx, 1)
+			if (!entry) {
+				return
+			}
+
+			const scheduledAt = this.reserveSlot(entry.normalizedJid, now)
+			const generation = this.generation
 			this.activeCount++
-			void this.runEntry(entry)
+			void this.runEntry(entry, scheduledAt, generation)
 		}
 	}
 
-	private async runEntry(entry: QueueEntry<unknown>): Promise<void> {
+	private async runEntry(entry: QueueEntry<unknown>, scheduledAt: number, generation: number): Promise<void> {
 		try {
-			const now = Date.now()
-			let waitMs = 0
-
-			if (this.lastFinishedAt > 0) {
-				const jitter = this.jitterMs > 0 ? Math.floor(Math.random() * (this.jitterMs + 1)) : 0
-				const globalTarget = this.minDelayMs + jitter
-				const elapsedGlobal = now - this.lastFinishedAt
-				if (elapsedGlobal < globalTarget) {
-					waitMs = Math.max(waitMs, globalTarget - elapsedGlobal)
-				}
-			}
-
-			if (this.perChatMinDelayMs > 0 && entry.jid) {
-				const lastForChat = this.lastChatSendAt.get(entry.jid)
-				if (lastForChat !== undefined) {
-					const elapsedChat = now - lastForChat
-					if (elapsedChat < this.perChatMinDelayMs) {
-						waitMs = Math.max(waitMs, this.perChatMinDelayMs - elapsedChat)
-					}
-				}
-			}
-
+			const waitMs = scheduledAt - Date.now()
 			if (waitMs > 0) {
-				await sleepUnref(waitMs)
-			}
-
-			const result = await this.executeWithRetries(entry.task, entry.retries, entry.onBeforeRun)
-			const finishedAt = Date.now()
-			this.lastFinishedAt = finishedAt
-			if (entry.jid) {
-				this.lastChatSendAt.set(entry.jid, finishedAt)
-				if (this.lastChatSendAt.size > 2000) {
-					const oldest = this.lastChatSendAt.keys().next().value
-					if (oldest !== undefined) {
-						this.lastChatSendAt.delete(oldest)
-					}
+				const stillValid = await this.sleepInterruptible(waitMs, generation)
+				if (!stillValid) {
+					throw new Boom(this.clearReason, { statusCode: 499 })
 				}
+			} else if (this.generation !== generation) {
+				throw new Boom(this.clearReason, { statusCode: 499 })
 			}
 
+			const result = await this.executeWithRetries(entry.task, entry.retries, entry.onBeforeRun, generation)
 			entry.resolve(result)
 		} catch (error) {
-			this.lastFinishedAt = Date.now()
 			entry.reject(error)
 		} finally {
 			this.activeCount--

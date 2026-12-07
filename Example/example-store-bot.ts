@@ -46,6 +46,16 @@ async function main() {
 		await ctx.reply(formatReceiptText(order, { storeName: 'Toko @wiersect/wacore' }))
 	})
 
+	client.router.action(/^order_cancel:/, async ctx => {
+		cart.clearCart(ctx.sender)
+		await ctx.reply('Pesanan dibatalkan dan keranjang dikosongkan.')
+	})
+
+	client.router.onError(async (err, ctx) => {
+		console.error('Store bot error:', err)
+		await ctx.reply(err instanceof Error ? err.message : 'Terjadi kesalahan saat memproses pesanan.')
+	})
+
 	const info = await client.bridge!.start()
 	console.log(`Store Dashboard running at ${info.url}/dashboard`)
 }

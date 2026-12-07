@@ -23,12 +23,15 @@ describe('App State Sync', () => {
 				patchMac: Buffer.alloc(32)
 			}
 
+			let thrown: unknown
 			try {
 				await decodeSyncdPatch(msg, 'regular_low', newLTHashState(), missingKeyFn, () => {}, true)
-				fail('should have thrown')
-			} catch (error: any) {
-				expect(isMissingKeyError(error)).toBe(true)
+			} catch (error) {
+				thrown = error
 			}
+
+			expect(thrown).toBeDefined()
+			expect(isMissingKeyError(thrown)).toBe(true)
 		})
 
 		it('decodeSyncdSnapshot throws with isMissingKey on missing snapshot key', async () => {
@@ -39,12 +42,15 @@ describe('App State Sync', () => {
 				mac: Buffer.alloc(32)
 			}
 
+			let thrown: unknown
 			try {
 				await decodeSyncdSnapshot('regular_low', snapshot, missingKeyFn, undefined, true)
-				fail('should have thrown')
-			} catch (error: any) {
-				expect(isMissingKeyError(error)).toBe(true)
+			} catch (error) {
+				thrown = error
 			}
+
+			expect(thrown).toBeDefined()
+			expect(isMissingKeyError(thrown)).toBe(true)
 		})
 
 		it('decodeSyncdMutations throws with isMissingKey on missing mutation key', async () => {
@@ -56,12 +62,15 @@ describe('App State Sync', () => {
 				}
 			]
 
+			let thrown: unknown
 			try {
 				await decodeSyncdMutations(records, newLTHashState(), missingKeyFn, () => {}, true)
-				fail('should have thrown')
-			} catch (error: any) {
-				expect(isMissingKeyError(error)).toBe(true)
+			} catch (error) {
+				thrown = error
 			}
+
+			expect(thrown).toBeDefined()
+			expect(isMissingKeyError(thrown)).toBe(true)
 		})
 
 		it('missing key errors are NOT irrecoverable on first attempt', async () => {

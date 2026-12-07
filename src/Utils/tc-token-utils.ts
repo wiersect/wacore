@@ -138,7 +138,7 @@ export async function resolveTcTokenJid(
 	jid: string,
 	getLIDForPN: (pn: string) => Promise<string | null>
 ): Promise<string> {
-	if (isLidUser(jid)) return jid
+	if (isLidUser(jid) || isHostedLidUser(jid)) return jid
 	const lid = await getLIDForPN(jid)
 	return lid ?? jid
 }
@@ -151,12 +151,12 @@ export async function resolveIssuanceJid(
 	getPNForLID?: (lid: string) => Promise<string | null>
 ): Promise<string> {
 	if (issueToLid) {
-		if (isLidUser(jid)) return jid
+		if (isLidUser(jid) || isHostedLidUser(jid)) return jid
 		const lid = await getLIDForPN(jid)
 		return lid ?? jid
 	}
 
-	if (!isLidUser(jid)) return jid
+	if (!isLidUser(jid) && !isHostedLidUser(jid)) return jid
 	if (getPNForLID) {
 		const pn = await getPNForLID(jid)
 		return pn ?? jid
@@ -238,8 +238,11 @@ export async function storeTcTokensFromIqResult({
 			continue
 		}
 
-		// In notifications tokenNode.attrs.jid is your own device JID, not the sender's
-		const rawJid = jidNormalizedUser(fallbackJid || tokenNode.attrs.jid)
+		// In notifications tokenNode.attrs.jid is your own device JID, not the sender's;
+		// in IQ results each token node carries its target contact's jid attribute.
+		const rawJid = jidNormalizedUser(
+			result.tag === 'notification' ? fallbackJid || tokenNode.attrs.jid : tokenNode.attrs.jid || fallbackJid
+		)
 		if (!isRegularUser(rawJid)) continue
 		const storageJid = await resolveTcTokenJid(rawJid, getLIDForPN)
 		const existingTcData = await keys.get('tctoken', [storageJid])

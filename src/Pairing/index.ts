@@ -30,10 +30,13 @@ export type CustomPairingResult = {
  */
 export const normalizePhoneNumber = (phoneNumber: string): string => {
 	const cleaned = phoneNumber.replace(/\D/g, '')
-	if (cleaned.length < 7 || cleaned.length > 15) {
-		throw new Boom(`Invalid phone number "${phoneNumber}": expected 7-15 digits after normalization`, {
-			statusCode: 400
-		})
+	if (!/^[1-9]\d{6,14}$/.test(cleaned)) {
+		throw new Boom(
+			`Invalid phone number "${phoneNumber}": expected 7-15 E.164 digits without leading zero after normalization`,
+			{
+				statusCode: 400
+			}
+		)
 	}
 
 	return cleaned
@@ -63,11 +66,11 @@ export const normalizeCustomPairingCode = (
 		code = bytesToCrockford(randomBytes(5)).slice(0, 8)
 	} else {
 		const cleaned = customCode.replace(/[\s-]+/g, '').toUpperCase()
-		if (!/^[A-Z0-9]+$/.test(cleaned)) {
+		if (cleaned.length === 0 && opts.padRandom) {
+			code = randomCrockfordChars(8)
+		} else if (!/^[A-Z0-9]+$/.test(cleaned)) {
 			throw new Boom('Custom pairing code must contain only A-Z and 0-9 characters', { statusCode: 400 })
-		}
-
-		if (cleaned.length < 8 && opts.padRandom) {
+		} else if (cleaned.length < 8 && opts.padRandom) {
 			code = cleaned + randomCrockfordChars(8 - cleaned.length)
 		} else if (cleaned.length !== 8) {
 			throw new Boom(

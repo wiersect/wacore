@@ -2,10 +2,11 @@ import { jest } from '@jest/globals'
 import { randomUUID } from 'node:crypto'
 import { Agent } from 'node:https'
 import P from 'pino'
-import makeWASocket, {
+import {
 	bindWaitForEvent,
 	type ConnectionState,
 	initAuthCreds,
+	makeWASocket,
 	type SignalDataTypeMap,
 	type SignalKeyStore
 } from '../../index'
@@ -21,9 +22,11 @@ const NOISE_ROOT_PUBLIC_KEY =
 
 describe('socket lifecycle (autoConnect: false) against the mock server', () => {
 	let sock: ReturnType<typeof makeWASocket> | undefined
+	let agent: Agent | undefined
 
 	afterAll(async () => {
 		await sock?.destroy()
+		agent?.destroy()
 	})
 
 	test('one connect() pairs, survives the 515 restart, and the same socket reconnects after disconnect()', async () => {
@@ -49,7 +52,7 @@ describe('socket lifecycle (autoConnect: false) against the mock server', () => 
 			}
 		}
 		const state = { creds: { ...initAuthCreds(), advSecretKey: ADV_SECRET_KEY }, keys }
-		const agent = new Agent({ rejectUnauthorized: false })
+		agent = new Agent({ rejectUnauthorized: false })
 
 		sock = makeWASocket({
 			auth: state,
@@ -68,7 +71,7 @@ describe('socket lifecycle (autoConnect: false) against the mock server', () => 
 			updates.push(update)
 			if (update.qr && !scanned) {
 				scanned = true
-				void postQrToMockPhone(SOCKET_URL, update.qr)
+				void postQrToMockPhone(SOCKET_URL, update.qr).catch(() => {})
 			}
 		})
 

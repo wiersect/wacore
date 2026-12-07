@@ -71,6 +71,7 @@ import {
 	isJidGroup,
 	isJidMetaAI,
 	isJidNewsletter,
+	isJidStatusBroadcast,
 	isLidUser,
 	isPnUser,
 	jidDecode,
@@ -409,7 +410,7 @@ export const makeMessagesSocket = (
 			const extracted = extractDeviceJids(
 				result?.list,
 				authState.creds.me!.id,
-				authState.creds.me!.lid!,
+				authState.creds.me?.lid || '',
 				ignoreZeroDevices
 			)
 			const deviceMap: { [_: string]: FullJid[] } = {}
@@ -530,14 +531,14 @@ export const makeMessagesSocket = (
 
 		if (jidsRequiringFetch.length) {
 			// LID if mapped, otherwise original
-			const wireJids = [
-				...jidsRequiringFetch.filter(jid => !!isLidUser(jid) || !!isHostedLidUser(jid)),
-				...(
-					(await signalRepository.lidMapping.getLIDsForPNs(
-						jidsRequiringFetch.filter(jid => !!isPnUser(jid) || !!isHostedPnUser(jid))
-					)) || []
-				).map(a => a.lid)
-			]
+			const pnJids = jidsRequiringFetch.filter(jid => !!isPnUser(jid) || !!isHostedPnUser(jid))
+			const lidMappings = pnJids.length ? (await signalRepository.lidMapping.getLIDsForPNs(pnJids)) || [] : []
+			const pnToLid = new Map(lidMappings.map(m => [m.pn, m.lid]))
+			const wireJids = [...new Set(jidsRequiringFetch.map(jid => pnToLid.get(jid) ?? jid))]
+
+			if (wireJids.length === 0) {
+				return false
+			}
 
 			logger.debug({ jidsRequiringFetch, wireJids }, 'fetching sessions')
 			const result = await query({
@@ -607,7 +608,11 @@ export const makeMessagesSocket = (
 		dsmMessage?: proto.IMessage
 	) => {
 		if (!recipientJids.length) {
-			return { nodes: [] as BinaryNode[], shouldIncludeDeviceIdentity: false }
+			return {
+				nodes: [] as BinaryNode[],
+				shouldIncludeDeviceIdentity: false,
+				failures: [] as Array<{ jid: string; cause: unknown }>
+			}
 		}
 
 		const patched = await patchMessageBeforeSending(message, recipientJids)
@@ -979,6 +984,10 @@ export const makeMessagesSocket = (
 				const senderKeyRecipients: string[] = []
 				for (const device of devices) {
 					const deviceJid = device.jid
+					if (deviceJid === meId || (meLid && deviceJid === meLid)) {
+						continue
+					}
+
 					const hasKey = !!senderKeyMap[deviceJid]
 					if (
 						(!hasKey || !!participant) &&
@@ -989,7 +998,6 @@ export const makeMessagesSocket = (
 						//todo: revamp all this logic
 						// the goal is to follow with what I said above for each group, and instead of a true false map of ids, we can set an array full of those the app has already sent pkmsgs
 						senderKeyRecipients.push(deviceJid)
-						senderKeyMap[deviceJid] = true
 					}
 				}
 
@@ -1009,6 +1017,13 @@ export const makeMessagesSocket = (
 					const result = await createParticipantNodes(senderKeyRecipients, senderKeyMsg, extraAttrs)
 					shouldIncludeDeviceIdentity = shouldIncludeDeviceIdentity || result.shouldIncludeDeviceIdentity
 
+					const failedJids = new Set(result.failures.map(f => f.jid))
+					for (const deviceJid of senderKeyRecipients) {
+						if (!failedJids.has(deviceJid)) {
+							senderKeyMap[deviceJid] = true
+						}
+					}
+
 					participants.push(...result.nodes)
 				}
 
@@ -1018,7 +1033,9 @@ export const makeMessagesSocket = (
 					content: ciphertext
 				})
 
-				await authState.keys.set({ 'sender-key-memory': { [jid]: senderKeyMap } })
+				if (!isStatus) {
+					await authState.keys.set({ 'sender-key-memory': { [jid]: senderKeyMap } })
+				}
 			} else {
 				// ADDRESSING CONSISTENCY: Match own identity to conversation context
 				// TODO: investigate if this is true
@@ -1033,9 +1050,13 @@ export const makeMessagesSocket = (
 				const { user: ownUser } = jidDecode(ownId)!
 				if (!participant) {
 					const patchedForReporting = await patchMessageBeforeSending(message, [jid])
-					reportingMessage = Array.isArray(patchedForReporting)
-						? patchedForReporting.find(item => item.recipientJid === jid) || patchedForReporting[0]
-						: patchedForReporting
+					if (Array.isArray(patchedForReporting)) {
+						const matched = patchedForReporting.find(item => item.recipientJid === jid) || patchedForReporting[0]
+						reportingMessage =
+							matched && 'message' in matched ? (matched as { message?: proto.IMessage }).message : matched
+					} else {
+						reportingMessage = patchedForReporting
+					}
 				}
 
 				if (!isRetryResend) {
@@ -1127,7 +1148,7 @@ export const makeMessagesSocket = (
 			}
 
 			if (isRetryResend) {
-				const isParticipantLid = isLidUser(participant!.jid)
+				const isParticipantLid = isLidUser(participant!.jid) || isHostedLidUser(participant!.jid)
 				const isMe = areJidsSameUser(participant!.jid, isParticipantLid ? meLid : meId)
 
 				let messageToSend = message
@@ -1214,10 +1235,10 @@ export const makeMessagesSocket = (
 			// ensure the message is only sent to that person
 			// if a retry receipt is sent to everyone -- it'll fail decryption for everyone else who received the msg
 			if (participant) {
-				if (isJidGroup(destinationJid)) {
+				if (isJidGroup(destinationJid) || isJidStatusBroadcast(destinationJid)) {
 					stanza.attrs.to = destinationJid
 					stanza.attrs.participant = participant.jid
-				} else if (areJidsSameUser(participant.jid, meId)) {
+				} else if (areJidsSameUser(participant.jid, meId) || (!!meLid && areJidsSameUser(participant.jid, meLid))) {
 					stanza.attrs.to = participant.jid
 					stanza.attrs.recipient = destinationJid
 				} else {
@@ -1297,12 +1318,14 @@ export const makeMessagesSocket = (
 
 			const nodesToPush: BinaryNode[] = [...(additionalNodes || [])]
 			const alreadyHasBizNode = nodesToPush.some(node => node.tag === 'biz')
+			const effectiveContent = normalizeMessageContent(reportingMessage ?? message) ?? normalizedContent
 			if (
 				!isNewsletter &&
 				!isRetryResend &&
-				((!alreadyHasBizNode && shouldIncludeBizBinaryNode(normalizedContent)) || addBizNode)
+				!alreadyHasBizNode &&
+				(shouldIncludeBizBinaryNode(effectiveContent) || addBizNode)
 			) {
-				nodesToPush.push(getBizBinaryNode(normalizedContent ?? message))
+				nodesToPush.push(getBizBinaryNode(effectiveContent ?? reportingMessage ?? message))
 			}
 
 			if (ai && is1on1Send && !hasBizBotNode(nodesToPush)) {
@@ -1508,7 +1531,10 @@ export const makeMessagesSocket = (
 			normalizedMessage.pollCreationMessage ||
 			normalizedMessage.pollCreationMessageV2 ||
 			normalizedMessage.pollCreationMessageV3 ||
-			normalizedMessage.pollUpdateMessage
+			normalizedMessage.pollCreationMessageV5 ||
+			normalizedMessage.pollUpdateMessage ||
+			normalizedMessage.pollResultSnapshotMessage ||
+			normalizedMessage.pollResultSnapshotMessageV3
 		) {
 			return 'poll'
 		}
@@ -1524,9 +1550,50 @@ export const makeMessagesSocket = (
 		return 'text'
 	}
 
+	const getHeaderMediaType = (
+		header:
+			| {
+					imageMessage?: proto.Message.IImageMessage | null
+					videoMessage?: proto.Message.IVideoMessage | null
+					documentMessage?: proto.Message.IDocumentMessage | null
+					locationMessage?: proto.Message.ILocationMessage | null
+					productMessage?: proto.Message.IProductMessage | null
+			  }
+			| null
+			| undefined
+	) => {
+		if (!header) {
+			return ''
+		}
+
+		if (header.imageMessage) {
+			return 'image'
+		}
+
+		if (header.videoMessage) {
+			return header.videoMessage.gifPlayback ? 'gif' : 'video'
+		}
+
+		if (header.documentMessage) {
+			return 'document'
+		}
+
+		if (header.locationMessage) {
+			return 'location'
+		}
+
+		if (header.productMessage) {
+			return 'product'
+		}
+
+		return ''
+	}
+
 	const getMediaType = (message: proto.IMessage) => {
 		if (message.imageMessage) {
 			return 'image'
+		} else if (message.ptvMessage) {
+			return 'ptv'
 		} else if (message.videoMessage) {
 			return message.videoMessage.gifPlayback ? 'gif' : 'video'
 		} else if (message.audioMessage) {
@@ -1555,6 +1622,16 @@ export const makeMessagesSocket = (
 			return 'native_flow_response'
 		} else if (message.groupInviteMessage) {
 			return 'url'
+		} else if (message.interactiveMessage?.header) {
+			return getHeaderMediaType(message.interactiveMessage.header)
+		} else if (message.buttonsMessage) {
+			return getHeaderMediaType(message.buttonsMessage)
+		} else if (message.templateMessage) {
+			const tpl =
+				message.templateMessage.hydratedTemplate ??
+				message.templateMessage.hydratedFourRowTemplate ??
+				message.templateMessage.fourRowTemplate
+			return getHeaderMediaType(tpl) || getHeaderMediaType(message.templateMessage.interactiveMessageTemplate?.header)
 		}
 
 		return ''
@@ -1698,7 +1775,11 @@ export const makeMessagesSocket = (
 		updateMemberLabel,
 		updateMediaMessage: async (message: WAMessage) => {
 			const content = assertMediaContent(message.message)
-			const mediaKey = content.mediaKey!
+			const mediaKey = content.mediaKey
+			if (!mediaKey) {
+				throw new Boom('Media message is missing mediaKey', { statusCode: 400 })
+			}
+
 			const meId = authState.creds.me!.id
 			const node = encryptMediaRetryRequest(message.key, mediaKey, meId)
 
@@ -1732,7 +1813,7 @@ export const makeMessagesSocket = (
 
 						return true
 					}
-				})
+				}, config.defaultQueryTimeoutMs)
 			])
 
 			if (error) {

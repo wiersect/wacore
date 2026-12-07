@@ -145,10 +145,15 @@ export const useMultiFileAuthState = async (
 		const release = await acquireFileLock(filePath)
 		try {
 			await writeFile(tmpPath, JSON.stringify(data, BufferJSON.replacer))
-			// Rotate the previous file to .bak. If it doesn't exist, that's fine.
-			await rename(filePath, bakPath).catch((err: unknown) => {
-				if (errorCode(err) !== 'ENOENT') throw err
-			})
+			// Rotate the previous file to .bak ONLY if it parses cleanly so we
+			// never overwrite a healthy backup with a corrupt primary file.
+			const existing = await tryReadAndParse(filePath)
+			if (existing.kind === 'ok') {
+				await rename(filePath, bakPath).catch((err: unknown) => {
+					if (errorCode(err) !== 'ENOENT') throw err
+				})
+			}
+
 			await rename(tmpPath, filePath)
 		} finally {
 			release()
@@ -332,10 +337,12 @@ export const useMultiFileAuthState = async (
 
 					for (const category in data) {
 						const type = category as keyof SignalDataTypeMap
-						for (const id in data[type]) {
-							const value = data[type][id]
+						const entries = data[type]
+						if (!entries) continue
+						for (const id in entries) {
+							const value = entries[id]
 							const file = `${type}-${id}.json`
-							if (value) {
+							if (value !== null && value !== undefined) {
 								writes.push({ file, value })
 							} else {
 								deletions.push(file)
@@ -366,7 +373,9 @@ export const useMultiFileAuthState = async (
 					await Promise.all(
 						entries
 							.filter(
-								f => f !== 'creds.json' && (f.endsWith('.json') || f.endsWith('.json.tmp') || f.endsWith('.json.bak'))
+								f =>
+									!f.startsWith('creds.json') &&
+									(f.endsWith('.json') || f.endsWith('.json.tmp') || f.endsWith('.json.bak'))
 							)
 							.map(f => unlinkIgnoreMissing(join(folder, f)))
 					)

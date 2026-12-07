@@ -69,10 +69,14 @@ describe('publishing newsletter messages', () => {
 		sock = makeMessagesRecvSocket({ ...DEFAULT_CONNECTION_CONFIG, emitOwnEvents: false })
 	})
 
-	afterEach(() => {
-		for (const [cleanup] of registerSocketEndHandler.mock.calls) {
+	const cleanupSockets = () => {
+		for (const [cleanup] of registerSocketEndHandler.mock.calls.splice(0)) {
 			cleanup()
 		}
+	}
+
+	afterEach(() => {
+		cleanupSockets()
 
 		jest.clearAllMocks()
 		jest.restoreAllMocks()
@@ -444,6 +448,7 @@ describe('publishing newsletter messages', () => {
 	})
 
 	it('times out an edit without sending it while the publish ACK is outstanding', async () => {
+		cleanupSockets()
 		jest.useFakeTimers()
 		const timeoutMs = 1000
 		sock = makeMessagesRecvSocket({
@@ -467,6 +472,7 @@ describe('publishing newsletter messages', () => {
 	})
 
 	it.each(['late ACK', 'expiry'])('holds a timed-out mutation until %s', async release => {
+		cleanupSockets()
 		jest.useFakeTimers()
 		const timeoutMs = 1000
 		sock = makeMessagesRecvSocket({
@@ -566,6 +572,7 @@ describe('publishing newsletter messages', () => {
 		['image', proto.MessageAssociation.AssociationType.HD_IMAGE_DUAL_UPLOAD, 'hd_image_dual_upload'],
 		['video', proto.MessageAssociation.AssociationType.HD_VIDEO_DUAL_UPLOAD, 'hd_video_dual_upload']
 	] as const)('publishes a channel %s HD child after the parent ACK', async (variant, associationType, wireType) => {
+		cleanupSockets()
 		jest.useFakeTimers({ doNotFake: ['nextTick'] })
 		sock = makeMessagesRecvSocket({
 			...DEFAULT_CONNECTION_CONFIG,

@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto'
+import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { createInterface } from 'node:readline'
@@ -104,47 +104,91 @@ export type McpHttpStartOptions = {
 	path?: string
 }
 
-const constantTimeEqual = (a: string, b: string): boolean => {
-	const bufA = Buffer.from(a, 'utf8')
-	const bufB = Buffer.from(b, 'utf8')
-	if (bufA.length !== bufB.length) {
-		return false
+class McpHttpError extends Error {
+	constructor(
+		readonly statusCode: number,
+		message: string
+	) {
+		super(message)
+		this.name = 'McpHttpError'
 	}
+}
 
-	return timingSafeEqual(bufA, bufB)
+const ALLOWED_PARTICIPANT_ACTIONS = new Set<ParticipantAction>(['add', 'remove', 'promote', 'demote'])
+
+const constantTimeEqual = (a: string, b: string): boolean => {
+	const hashA = createHash('sha256').update(a, 'utf8').digest()
+	const hashB = createHash('sha256').update(b, 'utf8').digest()
+	return timingSafeEqual(hashA, hashB)
+}
+
+const hasJsonContentType = (req: IncomingMessage): boolean => {
+	const contentType = req.headers['content-type']
+	return typeof contentType === 'string' && contentType.toLowerCase().includes('application/json')
 }
 
 const readHttpJson = (req: IncomingMessage, maxBytes: number): Promise<unknown> => {
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = []
 		let total = 0
+		let settled = false
+
+		const fail = (err: Error) => {
+			if (settled) {
+				return
+			}
+
+			settled = true
+			chunks.length = 0
+			reject(err)
+		}
+
 		req.on('data', (chunk: Buffer) => {
+			if (settled) {
+				return
+			}
+
 			total += chunk.length
 			if (total > maxBytes) {
-				reject(new Error('JSON-RPC payload too large'))
-				req.destroy()
+				req.pause()
+				fail(new McpHttpError(413, 'JSON-RPC payload too large'))
 				return
 			}
 
 			chunks.push(chunk)
 		})
 		req.on('end', () => {
+			if (settled) {
+				return
+			}
+
 			try {
 				const raw = Buffer.concat(chunks).toString('utf8')
+				settled = true
 				resolve(raw ? JSON.parse(raw) : null)
 			} catch {
-				reject(new Error('Invalid JSON'))
+				fail(new McpHttpError(400, 'Invalid JSON'))
 			}
 		})
-		req.on('error', reject)
+		req.on('error', err => fail(err instanceof Error ? err : new Error(String(err))))
 	})
 }
 
-const writeHttpJson = (res: ServerResponse, statusCode: number, body: unknown): void => {
+const writeHttpJson = (
+	res: ServerResponse,
+	statusCode: number,
+	body: unknown,
+	extraHeaders?: Record<string, string>
+): void => {
+	if (res.headersSent || res.writableEnded) {
+		return
+	}
+
 	const json = JSON.stringify(body)
 	res.writeHead(statusCode, {
 		'Content-Type': 'application/json; charset=utf-8',
-		'Content-Length': Buffer.byteLength(json)
+		'Content-Length': Buffer.byteLength(json),
+		...extraHeaders
 	})
 	res.end(json)
 }
@@ -164,7 +208,7 @@ export class WiersectMcpServer {
 	private readonly tools = new Map<string, { definition: McpToolDefinition; handler: McpToolHandler }>()
 	private readonly resources = new Map<string, { definition: McpResourceDefinition; reader: McpResourceReader }>()
 	private readonly prompts = new Map<string, { definition: McpPromptDefinition; builder: McpPromptBuilder }>()
-	private readonly sseClients = new Set<ServerResponse>()
+	private readonly sseSessions = new Map<string, ServerResponse>()
 	private httpServer?: Server
 
 	constructor(
@@ -282,11 +326,21 @@ export class WiersectMcpServer {
 					builder.footer(args.footer)
 				}
 
+				let validButtonCount = 0
 				for (const item of buttons) {
-					const btn = item as { id?: unknown; text?: unknown }
-					if (typeof btn.id === 'string' && typeof btn.text === 'string') {
-						builder.quickReply(btn.text, btn.id)
+					if (!item || typeof item !== 'object') {
+						continue
 					}
+
+					const btn = item as { id?: unknown; text?: unknown }
+					if (typeof btn.id === 'string' && btn.id.trim() && typeof btn.text === 'string' && btn.text.trim()) {
+						builder.quickReply(btn.text, btn.id)
+						validButtonCount++
+					}
+				}
+
+				if (validButtonCount === 0) {
+					throw new Error('At least one valid button with string "id" and "text" is required')
 				}
 
 				const sent = await this.client.sendMessage(jid, builder.build())
@@ -412,11 +466,17 @@ export class WiersectMcpServer {
 					throw new Error('groupParticipantsUpdate is not available on this client')
 				}
 
-				const groupJid = asString(args.groupJid)
+				const groupJid = asString(args.groupJid).trim()
 				const action = asString(args.action) as ParticipantAction
 				const participants = Array.isArray(args.participants)
-					? args.participants.filter((p): p is string => typeof p === 'string')
+					? args.participants.filter((p): p is string => typeof p === 'string' && p.trim().length > 0)
 					: []
+				if (!groupJid || participants.length === 0 || !ALLOWED_PARTICIPANT_ACTIONS.has(action)) {
+					throw new Error(
+						'Fields "groupJid", non-empty "participants", and valid "action" (add|remove|promote|demote) are required'
+					)
+				}
+
 				const result = await this.client.groupParticipantsUpdate(groupJid, participants, action)
 				return { ok: true, result }
 			}
@@ -575,34 +635,38 @@ export class WiersectMcpServer {
 	private async dispatchSingle(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
 		const isNotification = req.id === undefined
 		const id: JsonRpcId = req.id ?? null
-		const params = req.params ?? {}
+		const params = req.params && typeof req.params === 'object' && !Array.isArray(req.params) ? req.params : {}
 
 		if (req.method === 'notifications/initialized') {
 			return null
 		}
 
 		if (req.method === 'initialize') {
-			return {
-				jsonrpc: '2.0',
-				id,
-				result: {
-					protocolVersion: MCP_PROTOCOL_VERSION,
-					capabilities: { tools: {}, resources: {}, prompts: {} },
-					serverInfo: { name: this.serverName, version: this.serverVersion }
-				}
-			}
+			return isNotification
+				? null
+				: {
+						jsonrpc: '2.0',
+						id,
+						result: {
+							protocolVersion: MCP_PROTOCOL_VERSION,
+							capabilities: { tools: {}, resources: {}, prompts: {} },
+							serverInfo: { name: this.serverName, version: this.serverVersion }
+						}
+					}
 		}
 
 		if (req.method === 'ping') {
-			return { jsonrpc: '2.0', id, result: {} }
+			return isNotification ? null : { jsonrpc: '2.0', id, result: {} }
 		}
 
 		if (req.method === 'tools/list') {
-			return {
-				jsonrpc: '2.0',
-				id,
-				result: { tools: Array.from(this.tools.values()).map(t => t.definition) }
-			}
+			return isNotification
+				? null
+				: {
+						jsonrpc: '2.0',
+						id,
+						result: { tools: Array.from(this.tools.values()).map(t => t.definition) }
+					}
 		}
 
 		if (req.method === 'tools/call') {
@@ -616,7 +680,9 @@ export class WiersectMcpServer {
 
 			try {
 				const toolArgs =
-					params.arguments && typeof params.arguments === 'object' ? (params.arguments as Record<string, unknown>) : {}
+					params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+						? (params.arguments as Record<string, unknown>)
+						: {}
 				const output = await tool.handler(toolArgs)
 				return isNotification
 					? null
@@ -643,11 +709,13 @@ export class WiersectMcpServer {
 		}
 
 		if (req.method === 'resources/list') {
-			return {
-				jsonrpc: '2.0',
-				id,
-				result: { resources: Array.from(this.resources.values()).map(r => r.definition) }
-			}
+			return isNotification
+				? null
+				: {
+						jsonrpc: '2.0',
+						id,
+						result: { resources: Array.from(this.resources.values()).map(r => r.definition) }
+					}
 		}
 
 		if (req.method === 'resources/read') {
@@ -659,22 +727,36 @@ export class WiersectMcpServer {
 					: { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown MCP resource: ${uri}` } }
 			}
 
-			const text = await resource.reader()
-			return {
-				jsonrpc: '2.0',
-				id,
-				result: {
-					contents: [{ uri, mimeType: resource.definition.mimeType ?? 'text/plain', text }]
-				}
+			try {
+				const text = await resource.reader()
+				return isNotification
+					? null
+					: {
+							jsonrpc: '2.0',
+							id,
+							result: {
+								contents: [{ uri, mimeType: resource.definition.mimeType ?? 'text/plain', text }]
+							}
+						}
+			} catch (error) {
+				return isNotification
+					? null
+					: {
+							jsonrpc: '2.0',
+							id,
+							error: { code: -32603, message: error instanceof Error ? error.message : 'Internal error' }
+						}
 			}
 		}
 
 		if (req.method === 'prompts/list') {
-			return {
-				jsonrpc: '2.0',
-				id,
-				result: { prompts: Array.from(this.prompts.values()).map(p => p.definition) }
-			}
+			return isNotification
+				? null
+				: {
+						jsonrpc: '2.0',
+						id,
+						result: { prompts: Array.from(this.prompts.values()).map(p => p.definition) }
+					}
 		}
 
 		if (req.method === 'prompts/get') {
@@ -686,9 +768,22 @@ export class WiersectMcpServer {
 					: { jsonrpc: '2.0', id, error: { code: -32602, message: `Unknown MCP prompt: ${name}` } }
 			}
 
-			const promptArgs =
-				params.arguments && typeof params.arguments === 'object' ? (params.arguments as Record<string, unknown>) : {}
-			return { jsonrpc: '2.0', id, result: prompt.builder(promptArgs) }
+			try {
+				const promptArgs =
+					params.arguments && typeof params.arguments === 'object' && !Array.isArray(params.arguments)
+						? (params.arguments as Record<string, unknown>)
+						: {}
+				const result = prompt.builder(promptArgs)
+				return isNotification ? null : { jsonrpc: '2.0', id, result }
+			} catch (error) {
+				return isNotification
+					? null
+					: {
+							jsonrpc: '2.0',
+							id,
+							error: { code: -32603, message: error instanceof Error ? error.message : 'Internal error' }
+						}
+			}
 		}
 
 		return isNotification
@@ -698,13 +793,28 @@ export class WiersectMcpServer {
 
 	async handleJsonRpc(payload: unknown): Promise<JsonRpcResponse | JsonRpcResponse[] | null> {
 		if (Array.isArray(payload)) {
+			if (payload.length === 0) {
+				return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'Invalid JSON-RPC Request' } }
+			}
+
 			const responses: JsonRpcResponse[] = []
 			for (const item of payload) {
-				if (item && typeof item === 'object' && typeof (item as JsonRpcRequest).method === 'string') {
+				if (
+					item &&
+					typeof item === 'object' &&
+					!Array.isArray(item) &&
+					typeof (item as JsonRpcRequest).method === 'string'
+				) {
 					const res = await this.dispatchSingle(item as JsonRpcRequest)
 					if (res) {
 						responses.push(res)
 					}
+				} else {
+					responses.push({
+						jsonrpc: '2.0',
+						id: null,
+						error: { code: -32600, message: 'Invalid JSON-RPC Request' }
+					})
 				}
 			}
 
@@ -774,58 +884,126 @@ export class WiersectMcpServer {
 	async handleHttpRequest(
 		req: IncomingMessage,
 		res: ServerResponse,
-		opts: { apiKey?: string; basePath?: string } = {}
+		opts: { apiKey?: string; basePath?: string; skipAuth?: boolean } = {}
 	): Promise<void> {
-		if (!this.isHttpAuthorized(req, opts.apiKey)) {
-			writeHttpJson(res, 401, {
-				jsonrpc: '2.0',
-				id: null,
-				error: { code: -32001, message: 'Unauthorized' }
-			})
-			return
-		}
+		try {
+			if (!opts.skipAuth && !this.isHttpAuthorized(req, opts.apiKey)) {
+				writeHttpJson(res, 401, {
+					jsonrpc: '2.0',
+					id: null,
+					error: { code: -32001, message: 'Unauthorized' }
+				})
+				return
+			}
 
-		const basePath = (opts.basePath ?? '/mcp').replace(/\/+$/, '') || '/mcp'
-		const url = new URL(req.url || '/', 'http://localhost')
-		const method = req.method || 'GET'
+			const basePath = (opts.basePath ?? '/mcp').replace(/\/+$/, '') || '/mcp'
+			const url = new URL(req.url || '/', 'http://localhost')
+			const method = req.method || 'GET'
 
-		if (method === 'GET' && url.pathname === `${basePath}/sse`) {
-			res.writeHead(200, {
-				'Content-Type': 'text/event-stream',
-				'Cache-Control': 'no-cache',
-				Connection: 'keep-alive'
-			})
-			res.write(`event: endpoint\ndata: ${basePath}\n\n`)
-			this.sseClients.add(res)
-			req.on('close', () => {
-				this.sseClients.delete(res)
-			})
-			return
-		}
+			if (method === 'GET' && url.pathname === `${basePath}/sse`) {
+				const sessionId = randomUUID()
+				res.writeHead(200, {
+					'Content-Type': 'text/event-stream; charset=utf-8',
+					'Cache-Control': 'no-cache',
+					Connection: 'keep-alive'
+				})
+				res.write(`event: endpoint\ndata: ${basePath}?sessionId=${sessionId}\n\n`)
+				this.sseSessions.set(sessionId, res)
+				req.on('close', () => {
+					this.sseSessions.delete(sessionId)
+				})
+				return
+			}
 
-		if (method === 'POST' && url.pathname === basePath) {
-			try {
+			if (method === 'POST' && url.pathname === basePath) {
+				if (!hasJsonContentType(req)) {
+					writeHttpJson(res, 415, {
+						jsonrpc: '2.0',
+						id: null,
+						error: { code: -32600, message: 'Unsupported Media Type: Content-Type must be application/json' }
+					})
+					return
+				}
+
+				const sessionId = url.searchParams.get('sessionId')
+				let sseTarget: ServerResponse | undefined
+				if (sessionId !== null) {
+					sseTarget = this.sseSessions.get(sessionId)
+					if (!sseTarget || sseTarget.writableEnded || sseTarget.destroyed) {
+						this.sseSessions.delete(sessionId)
+						writeHttpJson(res, 404, {
+							jsonrpc: '2.0',
+							id: null,
+							error: { code: -32002, message: 'Unknown or closed MCP SSE session' }
+						})
+						return
+					}
+				}
+
 				const payload = await readHttpJson(req, this.maxBodyBytes)
 				const response = await this.handleJsonRpc(payload)
+				if (sseTarget) {
+					if (response !== null) {
+						sseTarget.write(`event: message\ndata: ${JSON.stringify(response)}\n\n`)
+					}
+
+					if (!res.headersSent && !res.writableEnded) {
+						res.writeHead(202)
+						res.end()
+					}
+
+					return
+				}
+
 				if (response === null) {
-					res.writeHead(202)
-					res.end()
+					if (!res.headersSent && !res.writableEnded) {
+						res.writeHead(202)
+						res.end()
+					}
+
 					return
 				}
 
 				writeHttpJson(res, 200, response)
-			} catch (error) {
-				writeHttpJson(res, 400, {
-					jsonrpc: '2.0',
-					id: null,
-					error: { code: -32700, message: error instanceof Error ? error.message : 'Parse error' }
-				})
+				return
 			}
 
-			return
+			writeHttpJson(res, 404, { ok: false, error: 'Not Found' })
+		} catch (error) {
+			if (!res.headersSent && !res.writableEnded) {
+				if (error instanceof McpHttpError && error.statusCode === 413) {
+					res.once('finish', () => req.destroy())
+					writeHttpJson(
+						res,
+						413,
+						{
+							jsonrpc: '2.0',
+							id: null,
+							error: { code: -32600, message: error.message }
+						},
+						{ Connection: 'close' }
+					)
+				} else if (error instanceof McpHttpError) {
+					writeHttpJson(res, error.statusCode, {
+						jsonrpc: '2.0',
+						id: null,
+						error: { code: -32700, message: error.message }
+					})
+				} else if ((error as { code?: string } | null)?.code === 'ERR_INVALID_URL') {
+					writeHttpJson(res, 400, {
+						jsonrpc: '2.0',
+						id: null,
+						error: { code: -32600, message: 'Bad Request: Invalid URL' }
+					})
+				} else {
+					writeHttpJson(res, 500, {
+						jsonrpc: '2.0',
+						id: null,
+						error: { code: -32603, message: error instanceof Error ? error.message : 'Internal error' }
+					})
+				}
+			}
 		}
-
-		writeHttpJson(res, 404, { ok: false, error: 'Not Found' })
 	}
 
 	startHttp(options: McpHttpStartOptions = {}): Promise<{ port: number; host: string; url: string }> {
@@ -840,10 +1018,11 @@ export class WiersectMcpServer {
 
 		return new Promise((resolve, reject) => {
 			const server = createServer((req, res) => {
-				void this.handleHttpRequest(req, res, { apiKey: options.apiKey, basePath })
+				void this.handleHttpRequest(req, res, { apiKey: options.apiKey, basePath }).catch(() => {})
 			})
 			server.once('error', reject)
 			server.listen(port, host, () => {
+				server.off('error', reject)
 				this.httpServer = server
 				const addr = server.address() as AddressInfo
 				resolve({ port: addr.port, host, url: `http://${host}:${addr.port}${basePath}` })
@@ -852,11 +1031,11 @@ export class WiersectMcpServer {
 	}
 
 	async stopHttp(): Promise<void> {
-		for (const clientRes of this.sseClients) {
+		for (const clientRes of this.sseSessions.values()) {
 			clientRes.end()
 		}
 
-		this.sseClients.clear()
+		this.sseSessions.clear()
 		const server = this.httpServer
 		this.httpServer = undefined
 		if (!server) {
@@ -865,6 +1044,7 @@ export class WiersectMcpServer {
 
 		await new Promise<void>(resolve => {
 			server.close(() => resolve())
+			server.closeAllConnections?.()
 		})
 	}
 }

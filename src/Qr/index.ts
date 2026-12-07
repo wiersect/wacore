@@ -255,21 +255,21 @@ const computeVersionBits = (version: number): number => {
 const drawFormatInfo = (grid: Uint8Array[], fnMask: Uint8Array[], size: number, maskId: number): void => {
 	const bits = computeFormatBits(maskId)
 	const coordsA: [number, number][] = [
-		[8, 0],
-		[8, 1],
-		[8, 2],
-		[8, 3],
-		[8, 4],
-		[8, 5],
-		[8, 7],
-		[8, 8],
-		[7, 8],
-		[5, 8],
-		[4, 8],
-		[3, 8],
-		[2, 8],
+		[0, 8],
 		[1, 8],
-		[0, 8]
+		[2, 8],
+		[3, 8],
+		[4, 8],
+		[5, 8],
+		[7, 8],
+		[8, 8],
+		[8, 7],
+		[8, 5],
+		[8, 4],
+		[8, 3],
+		[8, 2],
+		[8, 1],
+		[8, 0]
 	]
 	for (let i = 0; i < 15; i++) {
 		const bit = (bits >>> i) & 1
@@ -277,8 +277,8 @@ const drawFormatInfo = (grid: Uint8Array[], fnMask: Uint8Array[], size: number, 
 		grid[r1]![c1] = bit
 		fnMask[r1]![c1] = 1
 
-		const r2 = i < 8 ? size - 1 - i : 8
-		const c2 = i < 8 ? 8 : size - 15 + i
+		const r2 = i < 8 ? 8 : size - 15 + i
+		const c2 = i < 8 ? size - 1 - i : 8
 		grid[r2]![c2] = bit
 		fnMask[r2]![c2] = 1
 	}
@@ -493,6 +493,9 @@ export const renderQrTerminal = (text: string, opts: QrTerminalOptions = {}): st
 	return lines.join('\n')
 }
 
+const escapeXmlAttr = (value: string): string =>
+	value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+
 /**
  * Renders a crisp vector SVG QR code string ready for web dashboards or `GET /qr.svg`.
  */
@@ -500,8 +503,8 @@ export const renderQrSvg = (text: string, opts: QrSvgOptions = {}): string => {
 	const qr = encodeQrMatrix(text)
 	const scale = Math.max(1, Math.floor(opts.scale ?? 6))
 	const margin = Math.max(0, Math.floor(opts.margin ?? 4))
-	const darkColor = opts.darkColor ?? '#000000'
-	const lightColor = opts.lightColor ?? '#ffffff'
+	const darkColor = escapeXmlAttr(opts.darkColor ?? '#000000')
+	const lightColor = escapeXmlAttr(opts.lightColor ?? '#ffffff')
 	const dim = (qr.size + margin * 2) * scale
 
 	const rects: string[] = []

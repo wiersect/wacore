@@ -351,18 +351,17 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		content: WAMediaUpload,
 		dimensions?: { width: number; height: number }
 	) => {
-		let targetJid
 		if (!jid) {
 			throw new Boom(
 				'Illegal no-jid profile update. Please specify either your ID or the ID of the chat you wish to update'
 			)
 		}
 
-		if (jidNormalizedUser(jid) !== jidNormalizedUser(authState.creds.me!.id)) {
-			targetJid = jidNormalizedUser(jid) // in case it is someone other than us
-		} else {
-			targetJid = undefined
-		}
+		const normalizedJid = jidNormalizedUser(jid)
+		const me = authState.creds.me
+		const isSelf =
+			me && (normalizedJid === jidNormalizedUser(me.id) || (!!me.lid && normalizedJid === jidNormalizedUser(me.lid)))
+		const targetJid = isSelf ? undefined : normalizedJid
 
 		const { img } = await generateProfilePicture(content, dimensions)
 		await query({
@@ -385,18 +384,17 @@ export const makeChatsSocket = (config: SocketConfig) => {
 
 	/** remove the profile picture for yourself or a group */
 	const removeProfilePicture = async (jid: string) => {
-		let targetJid
 		if (!jid) {
 			throw new Boom(
 				'Illegal no-jid profile update. Please specify either your ID or the ID of the chat you wish to update'
 			)
 		}
 
-		if (jidNormalizedUser(jid) !== jidNormalizedUser(authState.creds.me!.id)) {
-			targetJid = jidNormalizedUser(jid) // in case it is someone other than us
-		} else {
-			targetJid = undefined
-		}
+		const normalizedJid = jidNormalizedUser(jid)
+		const me = authState.creds.me
+		const isSelf =
+			me && (normalizedJid === jidNormalizedUser(me.id) || (!!me.lid && normalizedJid === jidNormalizedUser(me.lid)))
+		const targetJid = isSelf ? undefined : normalizedJid
 
 		await query({
 			tag: 'iq',
@@ -560,7 +558,7 @@ export const makeChatsSocket = (config: SocketConfig) => {
 		}
 	}
 
-	const cleanDirtyBits = async (type: 'account_sync' | 'groups', fromTimestamp?: number | string) => {
+	const cleanDirtyBits = async (type: 'account_sync' | 'groups' | 'communities', fromTimestamp?: number | string) => {
 		logger.info({ fromTimestamp }, 'clean dirty bits ' + type)
 		await sendNode({
 			tag: 'iq',
@@ -781,14 +779,18 @@ export const makeChatsSocket = (config: SocketConfig) => {
 				}
 			})
 		} else {
-			const { server } = jidDecode(toJid)!
-			const isLid = server === 'lid'
+			const decoded = jidDecode(toJid)
+			if (!toJid || !decoded) {
+				throw new Boom('toJid is required for chatstate presence updates', { statusCode: 400 })
+			}
+
+			const isLid = decoded.server === 'lid'
 
 			await sendNode({
 				tag: 'chatstate',
 				attrs: {
-					from: isLid ? me.lid! : me.id,
-					to: toJid!
+					from: isLid && me.lid ? me.lid : me.id,
+					to: toJid
 				},
 				content: [
 					{
@@ -1265,7 +1267,12 @@ export const makeChatsSocket = (config: SocketConfig) => {
 	ws.on('CB:chatstate', handlePresenceUpdate)
 
 	ws.on('CB:ib,,dirty', async (node: BinaryNode) => {
-		const { attrs } = getBinaryNodeChild(node, 'dirty')!
+		const dirtyNode = getBinaryNodeChild(node, 'dirty')
+		if (!dirtyNode) {
+			return
+		}
+
+		const { attrs } = dirtyNode
 		const type = attrs.type
 		switch (type) {
 			case 'account_sync':
@@ -1281,7 +1288,8 @@ export const makeChatsSocket = (config: SocketConfig) => {
 
 				break
 			case 'groups':
-				// handled in groups.ts
+			case 'communities':
+				// handled in groups.ts / communities.ts
 				break
 			default:
 				logger.info({ node }, 'received unknown sync')
@@ -1399,11 +1407,34 @@ export const makeChatsSocket = (config: SocketConfig) => {
 			awaitingSyncTimeout = undefined
 		}
 
+		if (historySyncPausedTimeout) {
+			clearTimeout(historySyncPausedTimeout)
+			historySyncPausedTimeout = undefined
+		}
+
+		if (ev.isBuffering()) {
+			ev.flush()
+		}
+
 		syncState = SyncState.Connecting
 		privacySettings = undefined
 	})
 
 	registerSocketEndHandler(() => {
+		if (awaitingSyncTimeout) {
+			clearTimeout(awaitingSyncTimeout)
+			awaitingSyncTimeout = undefined
+		}
+
+		if (historySyncPausedTimeout) {
+			clearTimeout(historySyncPausedTimeout)
+			historySyncPausedTimeout = undefined
+		}
+
+		if (ev.isBuffering()) {
+			ev.flush()
+		}
+
 		if (!config.placeholderResendCache && placeholderResendCache.close) {
 			placeholderResendCache.close()
 		}

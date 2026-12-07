@@ -9,7 +9,7 @@ import { addTransactionCapability, initAuthCreds } from '../../Utils/auth-utils'
 import { Curve, generateSignalPubKey } from '../../Utils/crypto'
 import { MISSING_KEYS_ERROR_TEXT } from '../../Utils/decode-wa-message'
 import { BufferJSON } from '../../Utils/generics'
-import fixture from '../fixtures/legacy-session-rc9.json'
+import fixture from '../fixtures/legacy-session-rc9.json' with { type: 'json' }
 
 type Data = Record<string, Record<string, unknown>>
 type OldChain = { chainKey: { counter: number }; messageKeys: Record<string, Buffer> }

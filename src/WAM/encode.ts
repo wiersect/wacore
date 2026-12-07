@@ -34,7 +34,7 @@ function encodeWAMHeader(binaryInfo: BinaryInfo) {
 	headerBuffer.write('WAM', 0, 'utf8')
 	headerBuffer.writeUInt8(binaryInfo.protocolVersion, 3)
 	headerBuffer.writeUInt8(1, 4) //random flag
-	headerBuffer.writeUInt16BE(binaryInfo.sequence, 5)
+	headerBuffer.writeUInt16BE(binaryInfo.sequence & 0xffff, 5)
 	headerBuffer.writeUInt8(0, 7) // regular channel
 
 	binaryInfo.buffer.push(headerBuffer)
@@ -42,7 +42,12 @@ function encodeWAMHeader(binaryInfo: BinaryInfo) {
 
 function encodeGlobalAttributes(binaryInfo: BinaryInfo, globals: { [key: string]: Value }) {
 	for (const [key, _value] of Object.entries(globals)) {
-		const id = WEB_GLOBALS.find(a => a?.name === key)!.id
+		const globalDef = WEB_GLOBALS.find(a => a?.name === key)
+		if (!globalDef) {
+			continue
+		}
+
+		const id = globalDef.id
 		let value = _value
 		if (typeof value === 'boolean') {
 			value = value ? 1 : 0
@@ -53,32 +58,44 @@ function encodeGlobalAttributes(binaryInfo: BinaryInfo, globals: { [key: string]
 }
 
 function encodeEvents(binaryInfo: BinaryInfo) {
-	for (const [name, { props, globals }] of binaryInfo.events.map(a => Object.entries(a)[0]!)) {
-		encodeGlobalAttributes(binaryInfo, globals)
-		const event = WEB_EVENTS.find(a => a.name === name)!
-
-		const props_ = Object.entries(props)
-
-		let extended = false
-
-		for (const [, value] of props_) {
-			extended ||= value !== null
+	for (const eventEntry of binaryInfo.events) {
+		const firstEntry = Object.entries(eventEntry)[0]
+		if (!firstEntry) {
+			continue
 		}
+
+		const [name, { props, globals }] = firstEntry
+		encodeGlobalAttributes(binaryInfo, globals)
+		const event = WEB_EVENTS.find(a => a.name === name)
+		if (!event) {
+			continue
+		}
+
+		const props_ = Object.entries(props).filter(
+			([key, v]) => v !== null && v !== undefined && event.props[key] !== undefined
+		)
+
+		let extended = props_.length > 0
 
 		const eventFlag = extended ? FLAG_EVENT : FLAG_EVENT | FLAG_EXTENDED
 		binaryInfo.buffer.push(serializeData(event.id, -event.weight, eventFlag))
 
 		for (let i = 0; i < props_.length; i++) {
 			const [key, _value] = props_[i]!
-			const id = event.props[key]?.[0]
+			const propDef = event.props[key]
+			if (!propDef) {
+				continue
+			}
+
+			const id = propDef[0]
 			extended = i < props_.length - 1
 			let value = _value
 			if (typeof value === 'boolean') {
 				value = value ? 1 : 0
 			}
 
-			const fieldFlag = extended ? FLAG_EVENT : FLAG_FIELD | FLAG_EXTENDED
-			binaryInfo.buffer.push(serializeData(id!, value, fieldFlag))
+			const fieldFlag = extended ? FLAG_FIELD : FLAG_FIELD | FLAG_EXTENDED
+			binaryInfo.buffer.push(serializeData(id, value, fieldFlag))
 		}
 	}
 }
@@ -113,6 +130,11 @@ function serializeData(key: number, value: Value, flag: number): Buffer {
 			buffer = Buffer.alloc(bufferLength + 4)
 			offset = serializeHeader(buffer, offset, key, flag | (5 << 4))
 			buffer.writeInt32LE(value, offset)
+			return buffer
+		} else if (Number.isSafeInteger(value)) {
+			buffer = Buffer.alloc(bufferLength + 8)
+			offset = serializeHeader(buffer, offset, key, flag | (6 << 4))
+			buffer.writeBigInt64LE(BigInt(value), offset)
 			return buffer
 		} else {
 			buffer = Buffer.alloc(bufferLength + 8)

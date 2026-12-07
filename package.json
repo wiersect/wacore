@@ -1,7 +1,7 @@
 {
   "name": "@wiersect/wacore",
   "type": "module",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "description": "Wiersect WhatsApp Multi-Device Ultra Platform v4.0 — 44 ESM Subpaths: Zero-Dep QR/PNG, RBAC/VIP/Quotas, CRM Live-Agent Handoff, JSON Workflow DAG, Multi-Language i18n, Gamification Economy, Spintax Campaigns, AI Prompt-Injection Guard, Media Inspector/Transcode, Encrypted WBKP Backup, CLI, Web Dashboard, MCP Server & 9 Session Backends",
   "keywords": [
     "whatsapp",
@@ -227,7 +227,7 @@
     "example": "tsx ./Example/example-wiersect.ts",
     "example:buttons": "tsx ./Example/example-buttons.ts",
     "format": "prettier --write \"src/**/*.{ts,js,json,md}\"",
-    "lint": "tsc && eslint src --ext .js,.ts",
+    "lint": "eslint src --ext .js,.ts",
     "lint:fix": "npm run format && npm run lint -- --fix",
     "prepack": "npm run build",
     "preinstall": "node ./engine-requirements.js",
@@ -271,10 +271,7 @@
     "jest": "^30.5.2",
     "jimp": "^1.6.1",
     "jiti": "^2.4.2",
-    "json": "^11.0.0",
     "link-preview-js": "^4.0.4",
-    "lru-cache": "^11.1.0",
-    "open": "^8.4.2",
     "pino-pretty": "^13.1.1",
     "prettier": "^3.5.3",
     "release-it": "^20.0.1",
@@ -288,9 +285,9 @@
   },
   "peerDependencies": {
     "audio-decode": "^2.1.3",
-    "better-sqlite3": "^11.0.0 || ^12.11.1",
+    "better-sqlite3": "^11.0.0 || ^12.0.0",
     "jimp": "^1.6.1",
-    "link-preview-js": "^3.0.0 || ^4.0.4",
+    "link-preview-js": "^3.0.0 || ^4.0.0",
     "sharp": "*"
   },
   "peerDependenciesMeta": {

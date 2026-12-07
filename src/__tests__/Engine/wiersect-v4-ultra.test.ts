@@ -99,6 +99,7 @@ describe('@wiersect/wacore v4.0.0 ultra ecosystem (44 subpath platform)', () => 
 			const harness = createWiersectTestHarness({ bridge: { port: 0, apiKey: 'qr-key' } })
 			cleanups.push(() => harness.close())
 			const info = await harness.client.bridge!.start(0, '127.0.0.1')
+			cleanups.push(() => harness.client.bridge!.stop())
 
 			harness.client.ev.emit('connection.update', { qr: pairingPayload })
 			const svgRes = await fetch(`${info.url}/qr.svg?token=qr-key`)

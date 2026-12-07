@@ -52,7 +52,7 @@ export interface GroupMetadata {
 	isCommunityAnnounce?: boolean
 	/** number of group participants */
 	size?: number
-	// Baileys modified array
+	// Modified participants array
 	participants: GroupParticipant[]
 	ephemeralDuration?: number
 	inviteCode?: string
@@ -65,7 +65,7 @@ export interface GroupMetadata {
 export interface WAGroupCreateResponse {
 	status: number
 	gid?: string
-	participants?: [{ [key: string]: {} }]
+	participants?: { [key: string]: {} }[]
 }
 
 export interface GroupModificationResponse {

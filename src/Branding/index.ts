@@ -2,7 +2,7 @@ import P from 'pino'
 import type { ILogger } from '../Utils/logger'
 
 export const WIERSECT_NAME = '@wiersect/wacore'
-export const WIERSECT_VERSION = '4.0.0'
+export const WIERSECT_VERSION = '4.0.1'
 
 export type WiersectBannerOptions = {
 	title?: string
@@ -93,13 +93,16 @@ export const formatPairingBanner = (formattedCode: string, phoneNumber: string, 
  */
 export const createWiersectLogger = (options: P.LoggerOptions = {}): ILogger => {
 	return P({
+		...options,
 		level: options.level ?? 'info',
-		base: {
-			engine: WIERSECT_NAME,
-			version: WIERSECT_VERSION,
-			...(options.base ?? {})
-		},
-		timestamp: () => `,"time":"${new Date().toJSON()}"`,
-		...options
+		base:
+			options.base === null
+				? null
+				: {
+						engine: WIERSECT_NAME,
+						version: WIERSECT_VERSION,
+						...(options.base ?? {})
+					},
+		timestamp: options.timestamp ?? (() => `,"time":"${new Date().toJSON()}"`)
 	})
 }

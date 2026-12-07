@@ -109,7 +109,8 @@ describe('getUrlInfo address checks', () => {
 			await expect(getUrlInfo(`http://rebind.example.com:${port}/`)).rejects.toThrow('public address')
 			expect(requestsSeen).toBe(0)
 		} finally {
-			server.close()
+			server.closeAllConnections?.()
+			await new Promise<void>(resolve => server.close(() => resolve()))
 		}
 	})
 

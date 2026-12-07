@@ -128,8 +128,9 @@ const assertColor = async (color: any) => {
 		}
 
 		assertedColor = parseInt(hex, 16)
-		return assertedColor
 	}
+
+	return assertedColor
 }
 
 export const prepareWAMessageMedia = async (
@@ -178,11 +179,23 @@ export const prepareWAMessageMedia = async (
 			logger?.debug({ cacheableKey }, 'got media cache hit')
 
 			const obj = proto.Message.decode(mediaBuff)
-			const key = `${mediaType}Message`
+			const key = `${mediaType}Message` as keyof proto.Message
+			const cachedMedia = (obj[key] || (mediaType === 'video' ? obj.ptvMessage : undefined)) as
+				Record<string, unknown> | undefined
+			if (cachedMedia) {
+				delete cachedMedia.caption
+				delete cachedMedia.contextInfo
+				Object.assign(cachedMedia, { ...uploadData, media: undefined })
+				if (mediaType === 'video' && uploadData.ptv) {
+					obj.ptvMessage = cachedMedia
+					delete obj.videoMessage
+				} else if (mediaType === 'video') {
+					obj.videoMessage = cachedMedia
+					delete obj.ptvMessage
+				}
 
-			Object.assign(obj[key as keyof proto.Message]!, { ...uploadData, media: undefined })
-
-			return obj
+				return obj
+			}
 		}
 	}
 
@@ -252,7 +265,8 @@ export const prepareWAMessageMedia = async (
 	const requiresWaveformProcessing =
 		mediaType === 'audio' && uploadData.ptt === true && typeof uploadData.waveform === 'undefined'
 	const requiresAudioBackground = options.backgroundColor && mediaType === 'audio' && uploadData.ptt === true
-	const requiresOriginalForSomeProcessing = requiresDurationComputation || requiresThumbnailComputation
+	const requiresOriginalForSomeProcessing =
+		requiresDurationComputation || requiresThumbnailComputation || requiresWaveformProcessing
 	const { mediaKey, encFilePath, originalFilePath, fileEncSha256, fileSha256, fileLength } = await encryptedStream(
 		uploadData.media,
 		options.mediaTypeOverride || mediaType,
@@ -344,7 +358,21 @@ export const prepareWAMessageMedia = async (
 
 	if (cacheableKey) {
 		logger?.debug({ cacheableKey }, 'set cache')
-		await options.mediaCache!.set(cacheableKey, WAProto.Message.encode(obj).finish())
+		const cacheKey = (uploadData.ptv ? 'ptvMessage' : `${mediaType}Message`) as keyof proto.Message
+		const mediaPayload = obj[cacheKey] as Record<string, any> | undefined
+		const msgProto = MessageTypeProto[mediaType as keyof typeof MessageTypeProto]
+		const cacheObj = WAProto.Message.create(
+			mediaPayload && msgProto
+				? {
+						[`${mediaType}Message`]: msgProto.create({
+							...mediaPayload,
+							caption: undefined,
+							contextInfo: undefined
+						})
+					}
+				: obj
+		)
+		await options.mediaCache!.set(cacheableKey, WAProto.Message.encode(cacheObj).finish())
 	}
 
 	return obj
@@ -622,13 +650,17 @@ export const generateWAMessageContent = async (
 		//TODO: use built-in interface and get disappearing mode info etc.
 		//TODO: cache / use store!?
 		if (options.getProfilePicUrl) {
-			const pfpUrl = await options.getProfilePicUrl(message.groupInvite.jid, 'preview')
-			if (pfpUrl) {
-				const resp = await fetch(pfpUrl, { method: 'GET', dispatcher: options?.options?.dispatcher })
-				if (resp.ok) {
+			try {
+				const pfpUrl = await options.getProfilePicUrl(message.groupInvite.jid, 'preview')
+				const resp = pfpUrl
+					? await fetch(pfpUrl, { method: 'GET', dispatcher: options?.options?.dispatcher })
+					: undefined
+				if (resp?.ok) {
 					const buf = Buffer.from(await resp.arrayBuffer())
 					m.groupInviteMessage.jpegThumbnail = buf
 				}
+			} catch (err) {
+				options.logger?.warn({ err, jid: message.groupInvite.jid }, 'failed to fetch group invite profile picture')
 			}
 		}
 	} else if (hasNonNullishProperty(message, 'pin')) {
@@ -822,31 +854,44 @@ export const generateWAMessageContent = async (
 		}
 	}
 
-	if (hasOptionalProperty(message, 'viewOnce') && !!message.viewOnce) {
-		m = { viewOnceMessage: { message: m } }
-	}
-
 	if (
 		(hasOptionalProperty(message, 'mentions') && message.mentions?.length) ||
 		(hasOptionalProperty(message, 'mentionAll') && message.mentionAll)
 	) {
-		const messageType = Object.keys(m)[0]! as Extract<keyof proto.IMessage, MessageWithContextInfo>
-		const key = m[messageType]
-		if (key && 'contextInfo' in key) {
-			key.contextInfo = key.contextInfo || {}
-			if (message.mentions?.length) {
-				key.contextInfo.mentionedJid = message.mentions
-			}
+		const messageType = getContentType(m) as Extract<keyof proto.IMessage, MessageWithContextInfo> | undefined
+		const key = messageType ? m[messageType] : undefined
+		if (key && typeof key === 'object') {
+			if ('contextInfo' in key && key.contextInfo) {
+				if (message.mentions?.length) {
+					key.contextInfo.mentionedJid = message.mentions
+				}
 
-			if (message.mentionAll) {
-				key.contextInfo.nonJidMentions = 1
-			}
-		} else if (key!) {
-			key.contextInfo = {
-				mentionedJid: message.mentions,
-				nonJidMentions: message.mentionAll ? 1 : 0
+				if (message.mentionAll) {
+					key.contextInfo.nonJidMentions = 1
+				}
+			} else {
+				key.contextInfo = {
+					...(message.mentions?.length ? { mentionedJid: message.mentions } : {}),
+					...(message.mentionAll ? { nonJidMentions: 1 } : {})
+				}
 			}
 		}
+	}
+
+	if (hasOptionalProperty(message, 'contextInfo') && !!message.contextInfo) {
+		const messageType = getContentType(m) as Extract<keyof proto.IMessage, MessageWithContextInfo> | undefined
+		const key = messageType ? m[messageType] : undefined
+		if (key && typeof key === 'object') {
+			if ('contextInfo' in key && !!key.contextInfo) {
+				key.contextInfo = { ...key.contextInfo, ...message.contextInfo }
+			} else {
+				key.contextInfo = message.contextInfo
+			}
+		}
+	}
+
+	if (hasOptionalProperty(message, 'viewOnce') && !!message.viewOnce) {
+		m = { viewOnceMessage: { message: m } }
 	}
 
 	if (hasOptionalProperty(message, 'edit')) {
@@ -857,16 +902,6 @@ export const generateWAMessageContent = async (
 				timestampMs: Date.now(),
 				type: WAProto.Message.ProtocolMessage.Type.MESSAGE_EDIT
 			}
-		}
-	}
-
-	if (hasOptionalProperty(message, 'contextInfo') && !!message.contextInfo) {
-		const messageType = Object.keys(m)[0]! as Extract<keyof proto.IMessage, MessageWithContextInfo>
-		const key = m[messageType]
-		if ('contextInfo' in key! && !!key.contextInfo) {
-			key.contextInfo = { ...key.contextInfo, ...message.contextInfo }
-		} else if (key!) {
-			key.contextInfo = message.contextInfo
 		}
 	}
 
@@ -883,7 +918,12 @@ export const generateWAMessageContent = async (
 	if (
 		m.interactiveMessage ||
 		m.viewOnceMessage?.message?.interactiveMessage ||
-		m.templateMessage?.interactiveMessageTemplate
+		m.templateMessage ||
+		m.buttonsMessage ||
+		m.listMessage ||
+		m.viewOnceMessage?.message?.templateMessage ||
+		m.viewOnceMessage?.message?.buttonsMessage ||
+		m.viewOnceMessage?.message?.listMessage
 	) {
 		m.messageContextInfo = {
 			deviceListMetadata: {},
@@ -1036,7 +1076,11 @@ export const normalizeMessageContent = (content: WAMessageContent | null | undef
 			message?.associatedChildMessage ||
 			message?.pollCreationOptionImageMessage ||
 			message?.groupStatusMessage ||
-			message?.groupStatusMessageV2
+			message?.groupStatusMessageV2 ||
+			message?.statusMentionMessage ||
+			message?.groupStatusMentionMessage ||
+			message?.botInvokeMessage ||
+			message?.lottieStickerMessage
 		)
 	}
 }
@@ -1161,14 +1205,16 @@ export function getAggregateVotesInPollMessage(
 	{ message, pollUpdates }: Pick<WAMessage, 'pollUpdates' | 'message'>,
 	meId?: string
 ) {
+	const normalized = normalizeMessageContent(message)
 	const opts =
-		message?.pollCreationMessage?.options ||
-		message?.pollCreationMessageV2?.options ||
-		message?.pollCreationMessageV3?.options ||
+		normalized?.pollCreationMessage?.options ||
+		normalized?.pollCreationMessageV2?.options ||
+		normalized?.pollCreationMessageV3?.options ||
+		normalized?.pollCreationMessageV5?.options ||
 		[]
 	const voteHashMap = opts.reduce(
 		(acc, opt) => {
-			const hash = sha256(Buffer.from(opt.optionName || '')).toString()
+			const hash = sha256(Buffer.from(opt.optionName || '')).toString('hex')
 			acc[hash] = {
 				name: opt.optionName || '',
 				voters: []
@@ -1185,7 +1231,7 @@ export function getAggregateVotesInPollMessage(
 		}
 
 		for (const option of vote.selectedOptions || []) {
-			const hash = option.toString()
+			const hash = Buffer.from(option).toString('hex')
 			let data = voteHashMap[hash]
 			if (!data) {
 				voteHashMap[hash] = {
@@ -1205,6 +1251,12 @@ export function getAggregateVotesInPollMessage(
 type ResponseAggregation = {
 	response: string
 	responders: string[]
+}
+
+const EVENT_RESPONSE_TYPE_MAP: Record<number, string> = {
+	[proto.Message.EventResponseMessage.EventResponseType.GOING]: 'GOING',
+	[proto.Message.EventResponseMessage.EventResponseType.NOT_GOING]: 'NOT_GOING',
+	[proto.Message.EventResponseMessage.EventResponseType.MAYBE]: 'MAYBE'
 }
 
 /**
@@ -1228,7 +1280,10 @@ export function getAggregateResponsesInEventMessage(
 	}
 
 	for (const update of eventResponses || []) {
-		const responseType = (update as any).eventResponse || 'UNKNOWN'
+		const rawResponse =
+			update.eventResponseMessage?.response ?? (update as any).response?.response ?? (update as any).eventResponse
+		const responseType =
+			typeof rawResponse === 'number' ? (EVENT_RESPONSE_TYPE_MAP[rawResponse] ?? 'UNKNOWN') : rawResponse || 'UNKNOWN'
 		if (responseType !== 'UNKNOWN' && responseMap[responseType]) {
 			responseMap[responseType].responders.push(getKeyAuthor(update.eventResponseMessageKey, meId))
 		}
@@ -1275,10 +1330,11 @@ export const downloadMediaMessage = async <Type extends 'buffer' | 'stream'>(
 	ctx?: DownloadMediaMessageContext
 ) => {
 	const result = await downloadMsg().catch(async error => {
+		const statusCode = error?.output?.statusCode ?? error?.status
 		if (
 			ctx &&
-			typeof error?.status === 'number' && // treat errors with status as HTTP failures requiring reupload
-			REUPLOAD_REQUIRED_STATUS.includes(error.status as number)
+			typeof statusCode === 'number' && // treat errors with status as HTTP failures requiring reupload
+			REUPLOAD_REQUIRED_STATUS.includes(statusCode)
 		) {
 			ctx.logger.info({ key: message.key }, 'sending reupload media request...')
 			// request reupload
@@ -1320,8 +1376,12 @@ export const downloadMediaMessage = async <Type extends 'buffer' | 'stream'>(
 		const stream = await downloadContentFromMessage(download, mediaType, options)
 		if (type === 'buffer') {
 			const bufferArray: Buffer[] = []
-			for await (const chunk of stream) {
-				bufferArray.push(chunk)
+			try {
+				for await (const chunk of stream) {
+					bufferArray.push(chunk)
+				}
+			} finally {
+				stream.destroy()
 			}
 
 			return Buffer.concat(bufferArray)
@@ -1338,6 +1398,7 @@ export const assertMediaContent = (content: proto.IMessage | null | undefined) =
 		content?.documentMessage ||
 		content?.imageMessage ||
 		content?.videoMessage ||
+		content?.ptvMessage ||
 		content?.audioMessage ||
 		content?.stickerMessage
 	if (!mediaContent) {

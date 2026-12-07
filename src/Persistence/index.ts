@@ -37,6 +37,8 @@ export const createWriteBehindAuthState = (
 	let flushChain: Promise<void> = Promise.resolve()
 	let totalFlushes = 0
 	let dirtyKeyCount = 0
+	let clearGeneration = 0
+	let inFlightClears = 0
 	let closed = false
 
 	const getHotBucket = (type: string): Map<string, unknown> => {
@@ -76,25 +78,88 @@ export const createWriteBehindAuthState = (
 		return Object.keys(batch).length > 0 ? batch : undefined
 	}
 
+	const recomputeDirtyCount = (): void => {
+		let count = 0
+		for (const entries of dirtyBuffer.values()) {
+			count += entries.size
+		}
+
+		dirtyKeyCount = count
+	}
+
+	const restoreBatchToDirty = (batch: SignalDataSet): void => {
+		for (const category of Object.keys(batch) as (keyof SignalDataTypeMap)[]) {
+			const entries = batch[category]
+			if (!entries) {
+				continue
+			}
+
+			const dirty = getDirtyBucket(category)
+			for (const [id, value] of Object.entries(entries)) {
+				if (!dirty.has(id)) {
+					dirty.set(id, value)
+				}
+			}
+		}
+
+		recomputeDirtyCount()
+	}
+
+	const pruneNullTombstones = (batch: SignalDataSet): void => {
+		for (const category of Object.keys(batch) as (keyof SignalDataTypeMap)[]) {
+			const entries = batch[category]
+			if (!entries) {
+				continue
+			}
+
+			const hot = hotCache.get(category)
+			if (!hot) {
+				continue
+			}
+
+			const dirty = dirtyBuffer.get(category)
+			for (const [id, value] of Object.entries(entries)) {
+				if ((value === null || value === undefined) && !dirty?.has(id) && hot.get(id) === null) {
+					hot.delete(id)
+				}
+			}
+		}
+	}
+
 	const flush = async (): Promise<void> => {
 		if (flushTimer) {
 			clearTimeout(flushTimer)
 			flushTimer = undefined
 		}
 
-		const batch = drainDirtySnapshot()
-		if (!batch) {
-			await flushChain
-			return
-		}
-
+		const scheduledGen = clearGeneration
 		const run = async () => {
-			await backing.state.keys.set(batch)
+			if (scheduledGen !== clearGeneration) {
+				return
+			}
+
+			const batch = drainDirtySnapshot()
+			if (!batch) {
+				return
+			}
+
+			try {
+				await backing.state.keys.set(batch)
+			} catch (error) {
+				if (scheduledGen === clearGeneration) {
+					restoreBatchToDirty(batch)
+				}
+
+				throw error
+			}
+
+			pruneNullTombstones(batch)
 			totalFlushes++
 		}
 
-		flushChain = flushChain.then(run, run)
-		await flushChain
+		const next = flushChain.then(run, run)
+		flushChain = next.catch(() => {})
+		await next
 	}
 
 	const scheduleFlush = (): void => {
@@ -148,12 +213,21 @@ export const createWriteBehindAuthState = (
 			}
 
 			if (missing.length > 0) {
+				if (inFlightClears > 0) {
+					await flushChain
+				}
+
+				const genBeforeRead = clearGeneration
 				const loaded = await backing.state.keys.get(type, missing)
 				const cacheBucket = getHotBucket(type)
+				const currentDirty = dirtyBuffer.get(type)
 				for (const id of missing) {
 					const value = loaded[id]
 					if (value !== undefined) {
-						cacheBucket.set(id, value)
+						if (genBeforeRead === clearGeneration && inFlightClears === 0 && !currentDirty?.has(id)) {
+							cacheBucket.set(id, value)
+						}
+
 						result[id] = value
 					}
 				}
@@ -188,23 +262,116 @@ export const createWriteBehindAuthState = (
 			scheduleFlush()
 		},
 		async *list<T extends keyof SignalDataTypeMap>(type: T) {
-			await flush()
+			await flushChain
+			const initialDirty = new Map(dirtyBuffer.get(type) ?? [])
+			const seen = new Set<string>()
 			if (backing.state.keys.list) {
-				yield* backing.state.keys.list(type)
+				for await (const [id, backingValue] of backing.state.keys.list(type)) {
+					seen.add(id)
+					const liveDirty = dirtyBuffer.get(type)
+					if (liveDirty?.has(id)) {
+						const val = liveDirty.get(id)
+						if (val !== null && val !== undefined) {
+							yield [id, val as SignalDataTypeMap[T]] as const
+						}
+
+						continue
+					}
+
+					if (initialDirty.has(id)) {
+						const val = initialDirty.get(id)
+						if (val !== null && val !== undefined) {
+							yield [id, val as SignalDataTypeMap[T]] as const
+						}
+
+						continue
+					}
+
+					yield [id, backingValue] as const
+				}
+			}
+
+			const mergedDirty = new Map(initialDirty)
+			const liveDirty = dirtyBuffer.get(type)
+			if (liveDirty) {
+				for (const [id, val] of liveDirty.entries()) {
+					mergedDirty.set(id, val)
+				}
+			}
+
+			for (const [id, val] of mergedDirty.entries()) {
+				if (!seen.has(id) && val !== null && val !== undefined) {
+					yield [id, val as SignalDataTypeMap[T]] as const
+				}
 			}
 		},
 		async *listIds(type) {
-			await flush()
+			await flushChain
+			const initialDirty = new Map(dirtyBuffer.get(type) ?? [])
+			const seen = new Set<string>()
 			if (backing.state.keys.listIds) {
-				yield* backing.state.keys.listIds(type)
+				for await (const id of backing.state.keys.listIds(type)) {
+					seen.add(id)
+					const liveDirty = dirtyBuffer.get(type)
+					if (liveDirty?.has(id)) {
+						const val = liveDirty.get(id)
+						if (val !== null && val !== undefined) {
+							yield id
+						}
+
+						continue
+					}
+
+					if (initialDirty.has(id)) {
+						const val = initialDirty.get(id)
+						if (val !== null && val !== undefined) {
+							yield id
+						}
+
+						continue
+					}
+
+					yield id
+				}
+			}
+
+			const mergedDirty = new Map(initialDirty)
+			const liveDirty = dirtyBuffer.get(type)
+			if (liveDirty) {
+				for (const [id, val] of liveDirty.entries()) {
+					mergedDirty.set(id, val)
+				}
+			}
+
+			for (const [id, val] of mergedDirty.entries()) {
+				if (!seen.has(id) && val !== null && val !== undefined) {
+					yield id
+				}
 			}
 		},
 		clear: async () => {
+			if (flushTimer) {
+				clearTimeout(flushTimer)
+				flushTimer = undefined
+			}
+
+			clearGeneration++
 			hotCache.clear()
 			dirtyBuffer.clear()
 			dirtyKeyCount = 0
-			await flush()
-			await backing.state.keys.clear?.()
+			inFlightClears++
+
+			const runClear = async () => {
+				try {
+					await backing.state.keys.clear?.()
+				} finally {
+					inFlightClears--
+				}
+			}
+
+			const next = flushChain.then(runClear, runClear)
+			flushChain = next.catch(() => {})
+			await next
 		}
 	}
 

@@ -149,6 +149,7 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 
 		this.db.pragma('journal_mode = WAL')
 		this.db.pragma('synchronous = NORMAL')
+		this.db.pragma('busy_timeout = 5000')
 		this.db.exec(CREATE_STORE_SCHEMA)
 
 		this.stmts = {
@@ -216,15 +217,15 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 		)
 	}
 
-	upsertMessage(msg: WAMessage): void {
+	private upsertMessageInternal(msg: WAMessage, prune: boolean): string | undefined {
 		if (this.closed) {
-			return
+			return undefined
 		}
 
 		const rawJid = msg.key?.remoteJid
 		const id = msg.key?.id
 		if (!rawJid || !id) {
-			return
+			return undefined
 		}
 
 		const jid = jidNormalizedUser(rawJid) || rawJid
@@ -234,7 +235,15 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 		const text = extractMessageText(msg.message).toLowerCase()
 
 		this.stmts.upsertMessage.run(jid, id, sender, timestamp, text, JSON.stringify(msg, BufferJSON.replacer))
-		this.stmts.pruneChatMessages.run(jid, jid, this.maxMessagesPerChat)
+		if (prune) {
+			this.stmts.pruneChatMessages.run(jid, jid, this.maxMessagesPerChat)
+		}
+
+		return jid
+	}
+
+	upsertMessage(msg: WAMessage): void {
+		this.upsertMessageInternal(msg, true)
 	}
 
 	upsertGroupMetadata(meta: Partial<GroupMetadata> & { id?: string }): void {
@@ -301,8 +310,9 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 			return []
 		}
 
-		const clauses = ['text LIKE ?']
-		const params: unknown[] = [`%${trimmed}%`]
+		const escaped = trimmed.replace(/[\\%_]/g, '\\$&')
+		const clauses = ["text LIKE ? ESCAPE '\\'"]
+		const params: unknown[] = [`%${escaped}%`]
 
 		if (opts.jid) {
 			clauses.push('jid = ?')
@@ -339,10 +349,24 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 
 	bind(ev: Pick<BaileysEventEmitter, 'on' | 'off'>): () => void {
 		const onHistory = ({ chats, contacts, messages }: BaileysEventMap['messaging-history.set']) => {
+			if (this.closed) {
+				return
+			}
+
 			const tx = this.db.transaction(() => {
 				for (const chat of chats) this.upsertChat(chat)
 				for (const contact of contacts) this.upsertContact(contact)
-				for (const msg of messages) this.upsertMessage(msg)
+				const touchedJids = new Set<string>()
+				for (let i = messages.length - 1; i >= 0; i--) {
+					const msg = messages[i]
+					if (!msg) continue
+					const jid = this.upsertMessageInternal(msg, false)
+					if (jid) touchedJids.add(jid)
+				}
+
+				for (const jid of touchedJids) {
+					this.stmts.pruneChatMessages.run(jid, jid, this.maxMessagesPerChat)
+				}
 			})
 			tx()
 		}
@@ -356,6 +380,10 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 		}
 
 		const onChatsDelete = (jids: BaileysEventMap['chats.delete']) => {
+			if (this.closed) {
+				return
+			}
+
 			for (const jid of jids) {
 				const normalized = jidNormalizedUser(jid) || jid
 				this.stmts.deleteChat.run(normalized)
@@ -389,6 +417,10 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 		}
 
 		const onMessagesDelete = (item: BaileysEventMap['messages.delete']) => {
+			if (this.closed) {
+				return
+			}
+
 			if ('all' in item && item.all) {
 				this.stmts.deleteChatMessages.run(jidNormalizedUser(item.jid) || item.jid)
 				return
@@ -411,6 +443,44 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 			for (const update of updates) this.upsertGroupMetadata(update)
 		}
 
+		const onGroupParticipantsUpdate = ({ id, participants, action }: BaileysEventMap['group-participants.update']) => {
+			if (this.closed) {
+				return
+			}
+
+			const groupId = jidNormalizedUser(id) || id
+			const row = this.stmts.selectGroup.get(groupId) as { data: string } | undefined
+			if (!row) {
+				return
+			}
+
+			const meta = JSON.parse(row.data, BufferJSON.reviver) as GroupMetadata
+			const affectedIds = new Set(participants.map(p => jidNormalizedUser(p.id) || p.id))
+			let nextParticipants = (meta.participants ?? []).slice()
+			if (action === 'add') {
+				const existingIds = new Set(nextParticipants.map(p => jidNormalizedUser(p.id) || p.id))
+				for (const participant of participants) {
+					const normalizedId = jidNormalizedUser(participant.id) || participant.id
+					if (!existingIds.has(normalizedId)) {
+						existingIds.add(normalizedId)
+						nextParticipants.push({ ...participant })
+					}
+				}
+			} else if (action === 'remove') {
+				nextParticipants = nextParticipants.filter(p => !affectedIds.has(jidNormalizedUser(p.id) || p.id))
+			} else if (action === 'promote' || action === 'demote') {
+				const adminRole = action === 'promote' ? 'admin' : null
+				nextParticipants = nextParticipants.map(participant =>
+					affectedIds.has(jidNormalizedUser(participant.id) || participant.id)
+						? { ...participant, admin: adminRole }
+						: participant
+				)
+			}
+
+			const updated: GroupMetadata = { ...meta, id: groupId, participants: nextParticipants }
+			this.stmts.upsertGroup.run(groupId, JSON.stringify(updated, BufferJSON.replacer))
+		}
+
 		ev.on('messaging-history.set', onHistory)
 		ev.on('chats.upsert', onChatsUpsert)
 		ev.on('chats.update', onChatsUpdate)
@@ -422,6 +492,7 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 		ev.on('messages.delete', onMessagesDelete)
 		ev.on('groups.upsert', onGroupsUpsert)
 		ev.on('groups.update', onGroupsUpdate)
+		ev.on('group-participants.update', onGroupParticipantsUpdate)
 
 		return () => {
 			ev.off('messaging-history.set', onHistory)
@@ -435,6 +506,7 @@ export class WiersectSqliteStore implements WiersectStoreContract {
 			ev.off('messages.delete', onMessagesDelete)
 			ev.off('groups.upsert', onGroupsUpsert)
 			ev.off('groups.update', onGroupsUpdate)
+			ev.off('group-participants.update', onGroupParticipantsUpdate)
 		}
 	}
 

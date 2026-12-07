@@ -121,7 +121,16 @@ export const prepareInteractiveHeaderMedia = async (
 	options: MessageContentGenerationOptions,
 	prepareMedia: MediaPreparer
 ): Promise<Partial<proto.IMessage>> => {
-	const jpegThumbnail = typeof input.jpegThumbnail === 'string' ? input.jpegThumbnail : undefined
+	const jpegThumbnail =
+		typeof input.jpegThumbnail === 'string'
+			? input.jpegThumbnail
+			: input.jpegThumbnail instanceof Uint8Array
+				? Buffer.from(
+						input.jpegThumbnail.buffer,
+						input.jpegThumbnail.byteOffset,
+						input.jpegThumbnail.byteLength
+					).toString('base64')
+				: undefined
 	if (input.image) {
 		return prepareMedia(
 			{
@@ -268,13 +277,14 @@ export const buildInteractiveMessagePayload = async (
 	prepareMedia: MediaPreparer
 ): Promise<proto.Message.IInteractiveMessage> => {
 	const headerMedia = await prepareInteractiveHeaderMedia(input, options, prepareMedia)
-	const hasMediaAttachment = Boolean(
+	const hasMedia = Boolean(
 		headerMedia.imageMessage ||
 		headerMedia.videoMessage ||
 		headerMedia.documentMessage ||
 		headerMedia.locationMessage ||
 		headerMedia.productMessage
 	)
+	const hasMediaAttachment = hasMedia || input.jpegThumbnail instanceof Uint8Array
 
 	const interactiveMessage: proto.Message.IInteractiveMessage = {
 		nativeFlowMessage: prepareNativeFlowButtons(buttons, {
@@ -289,7 +299,7 @@ export const buildInteractiveMessagePayload = async (
 		interactiveMessage.body = { text: bodyText }
 	}
 
-	if (input.title || input.subtitle || hasMediaAttachment || input.jpegThumbnail instanceof Uint8Array) {
+	if (input.title || input.subtitle || hasMediaAttachment) {
 		interactiveMessage.header = {
 			...(input.title !== undefined ? { title: input.title } : {}),
 			...(input.subtitle !== undefined ? { subtitle: input.subtitle } : {}),
@@ -299,7 +309,7 @@ export const buildInteractiveMessagePayload = async (
 			...(headerMedia.documentMessage ? { documentMessage: headerMedia.documentMessage } : {}),
 			...(headerMedia.locationMessage ? { locationMessage: headerMedia.locationMessage } : {}),
 			...(headerMedia.productMessage ? { productMessage: headerMedia.productMessage } : {}),
-			...(input.jpegThumbnail instanceof Uint8Array ? { jpegThumbnail: input.jpegThumbnail } : {})
+			...(!hasMedia && input.jpegThumbnail instanceof Uint8Array ? { jpegThumbnail: input.jpegThumbnail } : {})
 		}
 	}
 

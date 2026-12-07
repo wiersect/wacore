@@ -75,8 +75,8 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 	}
 
 	sock.ws.on('CB:ib,,dirty', async (node: BinaryNode) => {
-		const { attrs } = getBinaryNodeChild(node, 'dirty')!
-		if (attrs.type !== 'groups') {
+		const dirtyNode = getBinaryNodeChild(node, 'dirty')
+		if (dirtyNode?.attrs.type !== 'groups') {
 			return
 		}
 
@@ -231,7 +231,7 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 						tag: 'accept',
 						attrs: {
 							code: inviteMessage.inviteCode!,
-							expiration: inviteMessage.inviteExpiration!.toString(),
+							expiration: (inviteMessage.inviteExpiration ?? 0).toString(),
 							admin: key.remoteJid!
 						}
 					}

@@ -1,3 +1,4 @@
+import { Boom } from '@hapi/boom'
 import type { RouterContext, RouterMiddleware } from '../Router'
 import { jidNormalizedUser } from '../WABinary'
 
@@ -22,6 +23,7 @@ export type QuotaTierLimits = {
 export type RbacUserRecord = {
 	jid: string
 	role: RbacRole
+	baseRole?: RbacRole
 	permissions: string[]
 	vipExpiresAt?: number
 	credits: number
@@ -46,6 +48,8 @@ const DEFAULT_ROLE_PERMS: Record<RbacRole, string[]> = {
 	owner: ['*']
 }
 
+const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key)
+
 const normJid = (jid: string): string => jidNormalizedUser(jid) || jid
 
 const utcDayKey = (now: number): string => new Date(now).toISOString().slice(0, 10)
@@ -57,10 +61,34 @@ const matchesPermission = (granted: string, required: string): boolean => {
 
 	if (granted.endsWith('.*')) {
 		const prefix = granted.slice(0, -1)
-		return required.startsWith(prefix)
+		if (required.startsWith(prefix)) {
+			return true
+		}
 	}
 
-	return false
+	if (!granted.includes('*')) {
+		return false
+	}
+
+	const grantedParts = granted.split('.')
+	const requiredParts = required.split('.')
+	for (let i = 0; i < grantedParts.length; i++) {
+		const g = grantedParts[i]
+		if (g === '*' && i === grantedParts.length - 1) {
+			return requiredParts.length >= grantedParts.length
+		}
+
+		const r = requiredParts[i]
+		if (r === undefined) {
+			return false
+		}
+
+		if (g !== '*' && g !== r) {
+			return false
+		}
+	}
+
+	return grantedParts.length === requiredParts.length
 }
 
 /**
@@ -92,9 +120,47 @@ export class WiersectRbac {
 		return rec
 	}
 
+	private normalizeVip(rec: RbacUserRecord, now: number): void {
+		if (rec.vipExpiresAt !== undefined && rec.vipExpiresAt <= now) {
+			rec.vipExpiresAt = undefined
+			if (rec.role === 'vip') {
+				rec.role = rec.baseRole && rec.baseRole !== 'vip' ? rec.baseRole : 'user'
+			}
+		}
+	}
+
+	private resolveContextJids(ctx: Pick<RouterContext, 'sender' | 'senderAlt'>): string[] {
+		const primary = normJid(ctx.sender)
+		const alt = ctx.senderAlt ? normJid(ctx.senderAlt) : undefined
+		if (!alt || alt === primary) {
+			return [primary]
+		}
+
+		const hasPrimary = this.users.has(primary)
+		const hasAlt = this.users.has(alt)
+		if (!hasPrimary && hasAlt) {
+			return [alt]
+		}
+
+		if (hasPrimary && !hasAlt) {
+			return [primary]
+		}
+
+		return hasPrimary && hasAlt ? [primary, alt] : [primary]
+	}
+
 	setRole(jid: string, role: RbacRole): RbacUserRecord {
 		const rec = this.getOrCreate(jid)
 		rec.role = role
+		if (role !== 'vip') {
+			rec.baseRole = role
+			if (role === 'banned') {
+				rec.vipExpiresAt = undefined
+			}
+		} else if (!rec.baseRole || rec.baseRole === 'vip') {
+			rec.baseRole = 'user'
+		}
+
 		return rec
 	}
 
@@ -104,19 +170,25 @@ export class WiersectRbac {
 			return 'user'
 		}
 
-		if (rec.role === 'vip' && rec.vipExpiresAt !== undefined && rec.vipExpiresAt <= now) {
-			rec.role = 'user'
-			rec.vipExpiresAt = undefined
-		}
-
+		this.normalizeVip(rec, now)
 		return rec.role
 	}
 
 	grantVip(jid: string, durationMs: number, now = Date.now()): RbacUserRecord {
+		if (!Number.isFinite(durationMs) || durationMs <= 0) {
+			throw new Boom('Invalid VIP duration: must be a finite positive number', { statusCode: 400 })
+		}
+
 		const rec = this.getOrCreate(jid)
+		this.normalizeVip(rec, now)
+		if (rec.role === 'banned') {
+			return rec
+		}
+
 		const base = rec.vipExpiresAt && rec.vipExpiresAt > now ? rec.vipExpiresAt : now
-		rec.vipExpiresAt = base + Math.max(1_000, durationMs)
+		rec.vipExpiresAt = base + durationMs
 		if (ROLE_WEIGHT[rec.role] < ROLE_WEIGHT.vip) {
+			rec.baseRole = rec.role
 			rec.role = 'vip'
 		}
 
@@ -125,6 +197,10 @@ export class WiersectRbac {
 
 	isVip(jid: string, now = Date.now()): boolean {
 		const role = this.getRole(jid, now)
+		if (role === 'banned') {
+			return false
+		}
+
 		if (ROLE_WEIGHT[role] >= ROLE_WEIGHT.vip) {
 			return true
 		}
@@ -165,12 +241,20 @@ export class WiersectRbac {
 	}
 
 	addCredits(jid: string, amount: number): number {
+		if (!Number.isFinite(amount) || amount < 0) {
+			throw new Boom('Invalid credit amount: must be a finite non-negative number', { statusCode: 400 })
+		}
+
 		const rec = this.getOrCreate(jid)
 		rec.credits = Math.max(0, rec.credits + amount)
 		return rec.credits
 	}
 
 	deductCredits(jid: string, amount: number): boolean {
+		if (!Number.isFinite(amount) || amount < 0) {
+			throw new Boom('Invalid credit amount: must be a finite non-negative number', { statusCode: 400 })
+		}
+
 		const rec = this.getOrCreate(jid)
 		if (rec.credits < amount) {
 			return false
@@ -190,11 +274,20 @@ export class WiersectRbac {
 		cost = 1,
 		now = Date.now()
 	): { allowed: boolean; remaining: number; limit: number } {
-		if (this.hasRole(jid, 'admin', now)) {
+		if (!Number.isFinite(cost) || cost < 0) {
+			throw new Boom('Invalid quota cost: must be a finite non-negative number', { statusCode: 400 })
+		}
+
+		const role = this.getRole(jid, now)
+		if (role === 'banned') {
+			return { allowed: false, remaining: 0, limit: 0 }
+		}
+
+		if (ROLE_WEIGHT[role] >= ROLE_WEIGHT.admin) {
 			return { allowed: true, remaining: Number.POSITIVE_INFINITY, limit: Number.POSITIVE_INFINITY }
 		}
 
-		const cfg = this.dailyQuotas[feature]
+		const cfg = hasOwn(this.dailyQuotas, feature) ? this.dailyQuotas[feature] : undefined
 		if (!cfg) {
 			return { allowed: true, remaining: Number.POSITIVE_INFINITY, limit: Number.POSITIVE_INFINITY }
 		}
@@ -207,21 +300,24 @@ export class WiersectRbac {
 			rec.quotaUsed = {}
 		}
 
-		const used = rec.quotaUsed[feature] ?? 0
+		const used = hasOwn(rec.quotaUsed, feature) ? (rec.quotaUsed[feature] ?? 0) : 0
 		if (used + cost > limit) {
 			return { allowed: false, remaining: Math.max(0, limit - used), limit }
 		}
 
 		rec.quotaUsed[feature] = used + cost
-		return { allowed: true, remaining: Math.max(0, limit - rec.quotaUsed[feature]), limit }
+		return { allowed: true, remaining: Math.max(0, limit - (rec.quotaUsed[feature] ?? 0)), limit }
 	}
 
-	exportSnapshot(): RbacUserRecord[] {
-		return Array.from(this.users.values()).map(u => ({
-			...u,
-			permissions: [...u.permissions],
-			quotaUsed: { ...u.quotaUsed }
-		}))
+	exportSnapshot(now = Date.now()): RbacUserRecord[] {
+		return Array.from(this.users.values()).map(u => {
+			this.normalizeVip(u, now)
+			return {
+				...u,
+				permissions: [...u.permissions],
+				quotaUsed: { ...u.quotaUsed }
+			}
+		})
 	}
 
 	importSnapshot(records: RbacUserRecord[]): void {
@@ -238,7 +334,10 @@ export class WiersectRbac {
 
 	requireRole(minRole: RbacRole, onDeny?: (ctx: RouterContext) => void | Promise<void>): RouterMiddleware {
 		return async (ctx, next) => {
-			if (!this.hasRole(ctx.sender, minRole)) {
+			const jids = this.resolveContextJids(ctx)
+			const isBanned = minRole !== 'banned' && jids.some(j => this.getRole(j) === 'banned')
+			const allowed = !isBanned && jids.some(j => this.hasRole(j, minRole))
+			if (!allowed) {
 				await (onDeny ? onDeny(ctx) : ctx.reply(`Akses ditolak. Membutuhkan role minimal: *${minRole}*.`))
 				return
 			}
@@ -249,7 +348,10 @@ export class WiersectRbac {
 
 	requirePermission(permission: string, onDeny?: (ctx: RouterContext) => void | Promise<void>): RouterMiddleware {
 		return async (ctx, next) => {
-			if (!this.can(ctx.sender, permission)) {
+			const jids = this.resolveContextJids(ctx)
+			const isBanned = jids.some(j => this.getRole(j) === 'banned')
+			const allowed = !isBanned && jids.some(j => this.can(j, permission))
+			if (!allowed) {
 				await (onDeny ? onDeny(ctx) : ctx.reply(`Izin diperlukan: \`${permission}\`.`))
 				return
 			}
@@ -260,7 +362,10 @@ export class WiersectRbac {
 
 	requireVip(onDeny?: (ctx: RouterContext) => void | Promise<void>): RouterMiddleware {
 		return async (ctx, next) => {
-			if (!this.isVip(ctx.sender)) {
+			const jids = this.resolveContextJids(ctx)
+			const isBanned = jids.some(j => this.getRole(j) === 'banned')
+			const allowed = !isBanned && jids.some(j => this.isVip(j))
+			if (!allowed) {
 				await (onDeny ? onDeny(ctx) : ctx.reply('Fitur ini khusus pengguna VIP.'))
 				return
 			}
@@ -275,7 +380,14 @@ export class WiersectRbac {
 		onDeny?: (ctx: RouterContext, limit: number) => void | Promise<void>
 	): RouterMiddleware {
 		return async (ctx, next) => {
-			const res = this.consumeQuota(ctx.sender, feature, cost)
+			const jids = this.resolveContextJids(ctx)
+			const targetJid =
+				jids.find(j => this.getRole(j) === 'banned') ??
+				jids.find(j => this.hasRole(j, 'admin')) ??
+				jids.find(j => this.isVip(j)) ??
+				jids[0] ??
+				ctx.sender
+			const res = this.consumeQuota(targetJid, feature, cost)
 			if (!res.allowed) {
 				await (onDeny ? onDeny(ctx, res.limit) : ctx.reply(`Kuota harian *${feature}* habis (${res.limit}/hari).`))
 				return

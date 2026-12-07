@@ -1,6 +1,6 @@
-import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { type AddressInfo, isIP } from 'node:net'
 import { WIERSECT_NAME, WIERSECT_VERSION } from '../Branding'
 import { createSseHub, renderWiersectDashboardHtml, type WiersectSseHub } from '../Dashboard'
 import type { WiersectInspector } from '../Inspector'
@@ -35,13 +35,9 @@ export type WiersectWebhookOptions = {
 }
 
 const constantTimeEqualStrings = (a: string, b: string): boolean => {
-	const bufA = Buffer.from(a, 'utf8')
-	const bufB = Buffer.from(b, 'utf8')
-	if (bufA.length !== bufB.length) {
-		return false
-	}
-
-	return timingSafeEqual(bufA, bufB)
+	const hashA = createHash('sha256').update(a, 'utf8').digest()
+	const hashB = createHash('sha256').update(b, 'utf8').digest()
+	return timingSafeEqual(hashA, hashB)
 }
 
 /**
@@ -110,13 +106,34 @@ export class WiersectWebhookDispatcher {
 		}
 
 		const timestampSec = Math.floor(Date.now() / 1000)
-		const rawBody = JSON.stringify({
-			engine: WIERSECT_NAME,
-			version: WIERSECT_VERSION,
-			event,
-			timestamp: timestampSec,
-			data
-		})
+		let rawBody: string
+		try {
+			rawBody = JSON.stringify(
+				{
+					engine: WIERSECT_NAME,
+					version: WIERSECT_VERSION,
+					event,
+					timestamp: timestampSec,
+					data
+				},
+				(_key, value: unknown) => (typeof value === 'bigint' ? value.toString() : value)
+			)
+		} catch (error) {
+			try {
+				await Promise.resolve(
+					this.onDeadLetter?.({
+						event,
+						payload: data,
+						error,
+						attempts: 0
+					})
+				)
+			} catch {
+				// isolate dead-letter callback errors
+			}
+
+			return false
+		}
 
 		const headers: Record<string, string> = {
 			'Content-Type': 'application/json',
@@ -143,11 +160,14 @@ export class WiersectWebhookDispatcher {
 						body: rawBody,
 						signal: controller.signal
 					})
-					if (response.ok) {
+					const ok = response.ok
+					const status = response.status
+					await response.body?.cancel().catch(() => {})
+					if (ok) {
 						return true
 					}
 
-					lastError = new Error(`Webhook target responded with HTTP ${response.status}`)
+					lastError = new Error(`Webhook target responded with HTTP ${status}`)
 				} finally {
 					clearTimeout(timer)
 				}
@@ -160,12 +180,19 @@ export class WiersectWebhookDispatcher {
 			}
 		}
 
-		this.onDeadLetter?.({
-			event,
-			payload: data,
-			error: lastError,
-			attempts: this.maxRetries + 1
-		})
+		try {
+			await Promise.resolve(
+				this.onDeadLetter?.({
+					event,
+					payload: data,
+					error: lastError,
+					attempts: this.maxRetries + 1
+				})
+			)
+		} catch {
+			// isolate dead-letter callback errors
+		}
+
 		return false
 	}
 
@@ -192,7 +219,7 @@ export class WiersectWebhookDispatcher {
 					button: m.button,
 					timestamp: m.timestamp
 				}
-				void this.emitEvent(m.button ? 'button.clicked' : 'message.received', summary)
+				void this.emitEvent(m.button ? 'button.clicked' : 'message.received', summary).catch(() => {})
 			}
 		}
 
@@ -201,11 +228,11 @@ export class WiersectWebhookDispatcher {
 				connection: update.connection,
 				isNewLogin: update.isNewLogin,
 				hasQr: Boolean(update.qr)
-			})
+			}).catch(() => {})
 		}
 
 		const onCall = (calls: BaileysEventMap['call']) => {
-			void this.emitEvent('call.received', calls)
+			void this.emitEvent('call.received', calls).catch(() => {})
 		}
 
 		sock.ev.on('messages.upsert', onUpsert)
@@ -247,38 +274,276 @@ export type WiersectBridgeOptions = {
 	host?: string
 }
 
-const sendJson = (res: ServerResponse, statusCode: number, body: unknown): void => {
+class BridgeHttpError extends Error {
+	constructor(
+		readonly statusCode: number,
+		message: string
+	) {
+		super(message)
+		this.name = 'BridgeHttpError'
+	}
+}
+
+const sendJson = (
+	res: ServerResponse,
+	statusCode: number,
+	body: unknown,
+	extraHeaders?: Record<string, string>
+): void => {
+	if (res.headersSent || res.writableEnded) {
+		return
+	}
+
 	const json = JSON.stringify(body)
 	res.writeHead(statusCode, {
 		'Content-Type': 'application/json; charset=utf-8',
-		'Content-Length': Buffer.byteLength(json)
+		'Content-Length': Buffer.byteLength(json),
+		...extraHeaders
 	})
 	res.end(json)
+}
+
+const hasJsonContentType = (req: IncomingMessage): boolean => {
+	const contentType = req.headers['content-type']
+	return typeof contentType === 'string' && contentType.toLowerCase().includes('application/json')
+}
+
+const getCookieValue = (req: IncomingMessage, name: string): string => {
+	const header = req.headers.cookie
+	if (typeof header !== 'string' || !header) {
+		return ''
+	}
+
+	for (const part of header.split(';')) {
+		const eqIdx = part.indexOf('=')
+		if (eqIdx === -1) {
+			continue
+		}
+
+		if (part.slice(0, eqIdx).trim() === name) {
+			const rawVal = part.slice(eqIdx + 1).trim()
+			try {
+				return decodeURIComponent(rawVal)
+			} catch {
+				return rawVal
+			}
+		}
+	}
+
+	return ''
+}
+
+const isPrivateIpv4 = (ip: string): boolean => {
+	const parts = ip.split('.').map(Number)
+	if (parts.length !== 4 || parts.some(n => !Number.isInteger(n) || n < 0 || n > 255)) {
+		return true
+	}
+
+	const a = parts[0]!
+	const b = parts[1]!
+	const c = parts[2]!
+	if (a === 0 || a === 10 || a === 127 || a >= 224) {
+		return true
+	}
+
+	if (a === 100 && b >= 64 && b <= 127) {
+		return true
+	}
+
+	if (a === 169 && b === 254) {
+		return true
+	}
+
+	if (a === 172 && b >= 16 && b <= 31) {
+		return true
+	}
+
+	if (a === 192 && (b === 168 || (b === 0 && c === 0))) {
+		return true
+	}
+
+	return a === 198 && (b === 18 || b === 19)
+}
+
+const isPrivateIpv6 = (ip: string): boolean => {
+	const lower = ip.toLowerCase()
+	if (lower === '::' || lower === '::1') {
+		return true
+	}
+
+	if (lower.startsWith('::ffff:')) {
+		const mapped = lower.slice(7)
+		if (isIP(mapped) === 4) {
+			return isPrivateIpv4(mapped)
+		}
+
+		const hexMatch = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(mapped)
+		if (hexMatch) {
+			const hi = Number.parseInt(hexMatch[1]!, 16)
+			const lo = Number.parseInt(hexMatch[2]!, 16)
+			return isPrivateIpv4(`${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`)
+		}
+
+		return true
+	}
+
+	if (/^(?:0+:){6,7}0*[01]$/.test(lower)) {
+		return true
+	}
+
+	if (lower.startsWith('fc') || lower.startsWith('fd') || /^fe[89ab]/.test(lower) || lower.startsWith('ff')) {
+		return true
+	}
+
+	return lower.startsWith('64:ff9b:')
+}
+
+const isPublicHttpsUrl = (value: unknown): boolean => {
+	if (typeof value !== 'string' && !(value instanceof URL)) {
+		return false
+	}
+
+	let parsed: URL
+	try {
+		parsed = value instanceof URL ? value : new URL(value)
+	} catch {
+		return false
+	}
+
+	if (parsed.protocol !== 'https:') {
+		return false
+	}
+
+	const host = parsed.hostname
+		.replace(/^\[|\]$/g, '')
+		.replace(/\.+$/, '')
+		.toLowerCase()
+	if (
+		!host ||
+		host === 'localhost' ||
+		host.endsWith('.localhost') ||
+		host.endsWith('.local') ||
+		host.endsWith('.internal')
+	) {
+		return false
+	}
+
+	const ipVersion = isIP(host)
+	if (ipVersion === 4) {
+		return !isPrivateIpv4(host)
+	}
+
+	if (ipVersion === 6) {
+		return !isPrivateIpv6(host)
+	}
+
+	return host.includes('.')
+}
+
+const findDisallowedPayloadUrl = (value: unknown, seen = new WeakSet<object>(), depth = 0): string | undefined => {
+	if (depth > 20) {
+		return 'Payload nesting depth exceeded'
+	}
+
+	if (!value || typeof value !== 'object') {
+		return undefined
+	}
+
+	if (value instanceof URL) {
+		return isPublicHttpsUrl(value) ? undefined : 'Payload URL must be a public https:// URL'
+	}
+
+	if (seen.has(value)) {
+		return undefined
+	}
+
+	seen.add(value)
+	if (Array.isArray(value)) {
+		for (const item of value) {
+			const err = findDisallowedPayloadUrl(item, seen, depth + 1)
+			if (err) {
+				return err
+			}
+		}
+
+		return undefined
+	}
+
+	const record = value as Record<string, unknown>
+	for (const [key, val] of Object.entries(record)) {
+		if (key === 'url' && val !== undefined) {
+			if (!isPublicHttpsUrl(val)) {
+				return 'Payload contains disallowed or non-public HTTPS url'
+			}
+
+			continue
+		}
+
+		const err = findDisallowedPayloadUrl(val, seen, depth + 1)
+		if (err) {
+			return err
+		}
+	}
+
+	return undefined
 }
 
 const readJsonBody = (req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> => {
 	return new Promise((resolve, reject) => {
 		const chunks: Buffer[] = []
 		let total = 0
+		let settled = false
+
+		const fail = (err: Error) => {
+			if (settled) {
+				return
+			}
+
+			settled = true
+			chunks.length = 0
+			reject(err)
+		}
+
 		req.on('data', (chunk: Buffer) => {
+			if (settled) {
+				return
+			}
+
 			total += chunk.length
 			if (total > maxBytes) {
-				reject(new Error('Request payload too large'))
-				req.destroy()
+				req.pause()
+				fail(new BridgeHttpError(413, 'Request payload too large'))
 				return
 			}
 
 			chunks.push(chunk)
 		})
 		req.on('end', () => {
+			if (settled) {
+				return
+			}
+
 			try {
-				const raw = Buffer.concat(chunks).toString('utf8')
-				resolve(raw ? (JSON.parse(raw) as Record<string, unknown>) : {})
+				const raw = Buffer.concat(chunks).toString('utf8').trim()
+				if (!raw) {
+					settled = true
+					resolve({})
+					return
+				}
+
+				const parsed: unknown = JSON.parse(raw)
+				if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+					fail(new BridgeHttpError(400, 'Invalid JSON request body: expected a JSON object'))
+					return
+				}
+
+				settled = true
+				resolve(parsed as Record<string, unknown>)
 			} catch {
-				reject(new Error('Invalid JSON request body'))
+				fail(new BridgeHttpError(400, 'Invalid JSON request body'))
 			}
 		})
-		req.on('error', reject)
+		req.on('error', err => fail(err instanceof Error ? err : new Error(String(err))))
 	})
 }
 
@@ -309,8 +574,19 @@ export class WiersectHttpBridge {
 		this.defaultPort = options.port ?? 3000
 		this.defaultHost = options.host ?? '127.0.0.1'
 		this.sse = createSseHub()
-		if (client.ev) {
-			this.unbindSse = this.sse.bind(client.ev)
+		this.bindClientEvents()
+	}
+
+	private bindClientEvents(): void {
+		if (!this.client.ev) {
+			return
+		}
+
+		if (!this.unbindSse) {
+			this.unbindSse = this.sse.bind(this.client.ev)
+		}
+
+		if (!this.unbindQr) {
 			const onConn = (update: BaileysEventMap['connection.update']) => {
 				if (update.qr) {
 					this.latestQr = update.qr
@@ -319,8 +595,8 @@ export class WiersectHttpBridge {
 				}
 			}
 
-			client.ev.on('connection.update', onConn)
-			this.unbindQr = () => client.ev?.off('connection.update', onConn)
+			this.client.ev.on('connection.update', onConn)
+			this.unbindQr = () => this.client.ev?.off('connection.update', onConn)
 		}
 	}
 
@@ -340,6 +616,7 @@ export class WiersectHttpBridge {
 		const authHeader = req.headers.authorization
 		const apiKeyHeader = req.headers['x-api-key']
 		const queryToken = url.searchParams.get('token')
+		const cookieToken = getCookieValue(req, 'wacore_session')
 		const provided =
 			typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
 				? authHeader.slice(7).trim()
@@ -347,22 +624,22 @@ export class WiersectHttpBridge {
 					? apiKeyHeader.trim()
 					: typeof queryToken === 'string'
 						? queryToken.trim()
-						: ''
+						: cookieToken.trim()
 
 		return Boolean(provided && constantTimeEqualStrings(provided, this.apiKey))
 	}
 
 	async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-		const url = new URL(req.url || '/', 'http://localhost')
-		const pathname = url.pathname
-		const method = req.method || 'GET'
-
-		if (!this.isAuthorized(req, url)) {
-			sendJson(res, 401, { ok: false, error: 'Unauthorized' })
-			return
-		}
-
 		try {
+			const url = new URL(req.url || '/', 'http://localhost')
+			const pathname = url.pathname
+			const method = req.method || 'GET'
+
+			if (!this.isAuthorized(req, url)) {
+				sendJson(res, 401, { ok: false, error: 'Unauthorized' })
+				return
+			}
+
 			if (method === 'GET' && pathname === '/health') {
 				sendJson(res, 200, {
 					ok: true,
@@ -429,10 +706,20 @@ export class WiersectHttpBridge {
 					apiTokenQuery: url.searchParams.get('token') ?? undefined,
 					qrSvg: this.latestQr ? renderQrSvg(this.latestQr, { scale: 4, margin: 2 }) : undefined
 				})
-				res.writeHead(200, {
+				const hasHeaderAuth =
+					(typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')) ||
+					typeof req.headers['x-api-key'] === 'string'
+				const headers: Record<string, string | number> = {
 					'Content-Type': 'text/html; charset=utf-8',
-					'Content-Length': Buffer.byteLength(html)
-				})
+					'Content-Length': Buffer.byteLength(html),
+					'Cache-Control': 'no-store',
+					'Referrer-Policy': 'no-referrer'
+				}
+				if (this.apiKey && hasHeaderAuth && !url.searchParams.has('token')) {
+					headers['Set-Cookie'] = `wacore_session=${encodeURIComponent(this.apiKey)}; HttpOnly; SameSite=Strict; Path=/`
+				}
+
+				res.writeHead(200, headers)
 				res.end(html)
 				return
 			}
@@ -487,6 +774,11 @@ export class WiersectHttpBridge {
 			}
 
 			if (method === 'POST' && pathname === '/outbox/retry') {
+				if (!hasJsonContentType(req)) {
+					sendJson(res, 415, { ok: false, error: 'Unsupported Media Type: Content-Type must be application/json' })
+					return
+				}
+
 				if (!this.client.outbox) {
 					sendJson(res, 400, { ok: false, error: 'Durable outbox is not enabled' })
 					return
@@ -526,11 +818,19 @@ export class WiersectHttpBridge {
 			}
 
 			if ((pathname === '/mcp' || pathname === '/mcp/sse') && this.client.mcp) {
-				await this.client.mcp.handleHttpRequest(req, res, { basePath: '/mcp' })
+				await this.client.mcp.handleHttpRequest(req, res, {
+					basePath: '/mcp',
+					...(this.apiKey ? { skipAuth: true } : {})
+				})
 				return
 			}
 
 			if (method === 'POST' && pathname === '/send/text') {
+				if (!hasJsonContentType(req)) {
+					sendJson(res, 415, { ok: false, error: 'Unsupported Media Type: Content-Type must be application/json' })
+					return
+				}
+
 				const body = await readJsonBody(req, this.maxBodyBytes)
 				const jid = typeof body.jid === 'string' ? body.jid : ''
 				const text = typeof body.text === 'string' ? body.text : ''
@@ -552,11 +852,22 @@ export class WiersectHttpBridge {
 			}
 
 			if (method === 'POST' && pathname === '/send/interactive') {
+				if (!hasJsonContentType(req)) {
+					sendJson(res, 415, { ok: false, error: 'Unsupported Media Type: Content-Type must be application/json' })
+					return
+				}
+
 				const body = await readJsonBody(req, this.maxBodyBytes)
 				const jid = typeof body.jid === 'string' ? body.jid : ''
 				const payload = body.payload as AnyMessageContent | undefined
-				if (!jid || !payload || typeof payload !== 'object') {
+				if (!jid || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
 					sendJson(res, 400, { ok: false, error: 'Fields "jid" and "payload" are required' })
+					return
+				}
+
+				const urlErr = findDisallowedPayloadUrl(payload)
+				if (urlErr) {
+					sendJson(res, 400, { ok: false, error: urlErr })
 					return
 				}
 
@@ -573,6 +884,11 @@ export class WiersectHttpBridge {
 			}
 
 			if (method === 'POST' && pathname === '/send/sticker') {
+				if (!hasJsonContentType(req)) {
+					sendJson(res, 415, { ok: false, error: 'Unsupported Media Type: Content-Type must be application/json' })
+					return
+				}
+
 				const body = await readJsonBody(req, this.maxBodyBytes)
 				const jid = typeof body.jid === 'string' ? body.jid : ''
 				const base64 = typeof body.base64 === 'string' ? body.base64 : ''
@@ -592,10 +908,23 @@ export class WiersectHttpBridge {
 
 			sendJson(res, 404, { ok: false, error: 'Not Found' })
 		} catch (error) {
-			sendJson(res, 500, {
-				ok: false,
-				error: error instanceof Error ? error.message : 'Internal Server Error'
-			})
+			if (!res.headersSent && !res.writableEnded) {
+				if (error instanceof BridgeHttpError) {
+					if (error.statusCode === 413) {
+						res.once('finish', () => req.destroy())
+						sendJson(res, 413, { ok: false, error: error.message }, { Connection: 'close' })
+					} else {
+						sendJson(res, error.statusCode, { ok: false, error: error.message })
+					}
+				} else if ((error as { code?: string } | null)?.code === 'ERR_INVALID_URL') {
+					sendJson(res, 400, { ok: false, error: 'Bad Request: Invalid URL' })
+				} else {
+					sendJson(res, 500, {
+						ok: false,
+						error: error instanceof Error ? error.message : 'Internal Server Error'
+					})
+				}
+			}
 		}
 	}
 
@@ -609,9 +938,10 @@ export class WiersectHttpBridge {
 			})
 		}
 
+		this.bindClientEvents()
 		return new Promise((resolve, reject) => {
 			const server = createServer((req, res) => {
-				void this.handleRequest(req, res)
+				void this.handleRequest(req, res).catch(() => {})
 			})
 
 			server.once('error', reject)
@@ -648,6 +978,7 @@ export class WiersectHttpBridge {
 					resolve()
 				}
 			})
+			server.closeAllConnections?.()
 		})
 	}
 }

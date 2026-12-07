@@ -1,5 +1,11 @@
 import type { USyncQueryProtocol } from '../../Types/USync'
-import { type BinaryNode, getBinaryNodeChild, getBinaryNodeChildren, getBinaryNodeChildString } from '../../WABinary'
+import {
+	assertNodeErrorFree,
+	type BinaryNode,
+	getBinaryNodeChild,
+	getBinaryNodeChildren,
+	getBinaryNodeChildString
+} from '../../WABinary'
 import { USyncUser } from '../USyncUser'
 
 export type BotProfileCommand = {
@@ -39,9 +45,17 @@ export class USyncBotProfileProtocol implements USyncQueryProtocol {
 		}
 	}
 
-	parser(node: BinaryNode): BotProfileInfo {
-		const botNode = getBinaryNodeChild(node, 'bot')
+	parser(node: BinaryNode): BotProfileInfo | null {
+		const botNode = node.tag === 'bot' ? node : getBinaryNodeChild(node, 'bot')
+		if (!botNode) {
+			return null
+		}
+
+		assertNodeErrorFree(botNode)
 		const profile = getBinaryNodeChild(botNode, 'profile')
+		if (!profile) {
+			return null
+		}
 
 		const commandsNode = getBinaryNodeChild(profile, 'commands')
 		const promptsNode = getBinaryNodeChild(profile, 'prompts')
@@ -57,7 +71,9 @@ export class USyncBotProfileProtocol implements USyncQueryProtocol {
 		}
 
 		for (const prompt of getBinaryNodeChildren(promptsNode, 'prompt')) {
-			prompts.push(`${getBinaryNodeChildString(prompt, 'emoji')!} ${getBinaryNodeChildString(prompt, 'text')!}`)
+			const emoji = getBinaryNodeChildString(prompt, 'emoji')
+			const text = getBinaryNodeChildString(prompt, 'text')
+			prompts.push(emoji ? `${emoji} ${text ?? ''}` : (text ?? ''))
 		}
 
 		return {
@@ -67,7 +83,7 @@ export class USyncBotProfileProtocol implements USyncQueryProtocol {
 			attributes: getBinaryNodeChildString(profile, 'attributes')!,
 			description: getBinaryNodeChildString(profile, 'description')!,
 			category: getBinaryNodeChildString(profile, 'category')!,
-			personaId: profile!.attrs['persona_id']!,
+			personaId: profile.attrs['persona_id'] ?? '',
 			commandsDescription: getBinaryNodeChildString(commandsNode, 'description')!,
 			commands,
 			prompts

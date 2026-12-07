@@ -12,7 +12,7 @@ export class WebSocketClient extends AbstractSocketClient {
 		return this.socket === null || this.socket?.readyState === WebSocket.CLOSED
 	}
 	get isClosing(): boolean {
-		return this.socket === null || this.socket?.readyState === WebSocket.CLOSING
+		return this.socket?.readyState === WebSocket.CLOSING
 	}
 	get isConnecting(): boolean {
 		return this.socket?.readyState === WebSocket.CONNECTING
@@ -47,28 +47,64 @@ export class WebSocketClient extends AbstractSocketClient {
 	}
 
 	async close() {
-		if (!this.socket) {
+		const sock = this.socket
+		if (!sock) {
 			return
 		}
 
-		if (this.socket.readyState === WebSocket.CLOSED) {
-			this.socket = null
+		if (sock.readyState === WebSocket.CLOSED) {
+			if (this.socket === sock) {
+				this.socket = null
+			}
+
 			return
 		}
 
+		if (sock.listenerCount('error') === 0) {
+			sock.on('error', () => {})
+		}
+
+		let timer: NodeJS.Timeout | undefined
+		let onClose: (() => void) | undefined
 		const closePromise = new Promise<void>(resolve => {
-			this.socket?.once('close', resolve)
+			onClose = () => resolve()
+			sock.once('close', onClose)
+			timer = setTimeout(() => {
+				try {
+					sock.terminate()
+				} catch {
+					// ignore terminate errors on closing socket
+				}
+
+				resolve()
+			}, 1500)
+			timer.unref?.()
 		})
 
-		this.socket.close()
+		try {
+			sock.close()
+			await closePromise
+		} finally {
+			if (timer) {
+				clearTimeout(timer)
+			}
 
-		await closePromise
+			if (onClose) {
+				sock.off('close', onClose)
+			}
 
-		this.socket = null
+			if (this.socket === sock) {
+				this.socket = null
+			}
+		}
 	}
 	send(str: string | Uint8Array, cb?: (err?: Error) => void): boolean {
-		this.socket?.send(str, cb)
+		if (!this.isOpen || !this.socket) {
+			cb?.(new Error('WebSocket is not open'))
+			return false
+		}
 
-		return Boolean(this.socket)
+		this.socket.send(str, cb)
+		return true
 	}
 }

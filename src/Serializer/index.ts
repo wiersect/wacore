@@ -193,6 +193,11 @@ export const unwrapMessageContent = (content: proto.IMessage | null | undefined)
 			continue
 		}
 
+		if (current.groupStatusMessage?.message) {
+			current = current.groupStatusMessage.message
+			continue
+		}
+
 		if (current.groupStatusMessageV2?.message) {
 			current = current.groupStatusMessageV2.message
 			continue
@@ -310,6 +315,7 @@ export const serializeMessage = (sock: SerializerSocketContext, raw: WAMessage):
 	const fromMe = Boolean(key.fromMe)
 
 	const meId = normalizeJidSafe(sock.authState?.creds?.me?.id)
+	const meLid = normalizeJidSafe(sock.authState?.creds?.me?.lid)
 	const sender = fromMe ? meId : normalizeJidSafe(isGroup || isStatus ? key.participant || rawChat : rawChat)
 	const senderAlt = key.participantAlt || key.remoteJidAlt || undefined
 
@@ -336,12 +342,12 @@ export const serializeMessage = (sock: SerializerSocketContext, raw: WAMessage):
 		const quotedType = getContentType(quotedUnwrapped.content)
 		const quotedChat = normalizeJidSafe(contextInfo.remoteJid || chat)
 		const quotedSender = normalizeJidSafe(contextInfo.participant || '')
-		const quotedFromMe = Boolean(meId && quotedSender && quotedSender === meId)
+		const quotedFromMe = Boolean(quotedSender && ((meId && quotedSender === meId) || (meLid && quotedSender === meLid)))
 		const quotedKey: WAMessageKey = {
 			remoteJid: quotedChat,
 			fromMe: quotedFromMe,
 			id: contextInfo.stanzaId || '',
-			...(isGroup && quotedSender ? { participant: quotedSender } : {})
+			...((isJidGroup(quotedChat) || quotedChat === STORIES_JID) && quotedSender ? { participant: quotedSender } : {})
 		}
 		const fakeObj: WAMessage = {
 			key: quotedKey,
@@ -416,6 +422,12 @@ export const serializeMessage = (sock: SerializerSocketContext, raw: WAMessage):
 			sock.sendMessage(chat, { pin: key, type: proto.PinInChat.Type.PIN_FOR_ALL, time }),
 		unpin: () => sock.sendMessage(chat, { pin: key, type: proto.PinInChat.Type.UNPIN_FOR_ALL }),
 		markRead: () => (sock.readMessages ? sock.readMessages([key]) : Promise.resolve()),
-		download: () => downloadMediaMessage(isViewOnce ? { ...raw, message: content } : raw, 'buffer', {}, downloadContext)
+		download: () =>
+			downloadMediaMessage(
+				content && content !== raw.message ? { ...raw, message: content } : raw,
+				'buffer',
+				{},
+				downloadContext
+			)
 	}
 }

@@ -315,6 +315,7 @@ describe('@wiersect/wacore v3.1.0 developer & bot ecosystem', () => {
 			await harness.client.outbox!.processDue(Date.now())
 
 			const info = await harness.client.bridge!.start(0, '127.0.0.1')
+			cleanups.push(() => harness.client.bridge!.stop())
 
 			const unauth = await fetch(`${info.url}/dashboard`)
 			expect(unauth.status).toBe(401)
@@ -347,6 +348,7 @@ describe('@wiersect/wacore v3.1.0 developer & bot ecosystem', () => {
 			const reader = sseRes.body!.getReader()
 			const firstChunk = await reader.read()
 			const sseText = Buffer.from(firstChunk.value ?? new Uint8Array()).toString('utf8')
+			await reader.cancel().catch(() => {})
 			ctrl.abort()
 			expect(sseText).toContain('event: ready')
 			expect(sseText).toContain(WIERSECT_VERSION)

@@ -137,15 +137,21 @@ export class WiersectMessageCollector extends EventEmitter {
 			return false
 		}
 
-		const remoteJid = msg.key.remoteJid ? jidNormalizedUser(msg.key.remoteJid) : undefined
-		if (this.targetJid !== '*' && remoteJid !== this.targetJid) {
-			return false
+		if (this.targetJid !== '*') {
+			const remoteJid = msg.key.remoteJid ? jidNormalizedUser(msg.key.remoteJid) : undefined
+			const remoteJidAlt = msg.key.remoteJidAlt ? jidNormalizedUser(msg.key.remoteJidAlt) : undefined
+			if (remoteJid !== this.targetJid && remoteJidAlt !== this.targetJid) {
+				return false
+			}
 		}
 
 		if (this.senderJid) {
 			const rawSender = msg.key.participant || msg.participant || msg.key.remoteJid
 			const sender = rawSender ? jidNormalizedUser(rawSender) : undefined
-			if (sender !== this.senderJid) {
+			const rawSenderAlt =
+				msg.key.participantAlt || (!msg.key.participant && !msg.participant ? msg.key.remoteJidAlt : undefined)
+			const senderAlt = rawSenderAlt ? jidNormalizedUser(rawSenderAlt) : undefined
+			if (sender !== this.senderJid && senderAlt !== this.senderJid) {
 				return false
 			}
 		}
@@ -348,8 +354,12 @@ export const awaitPollVote = (
 					continue
 				}
 
-				if (targetChat && entry.key.remoteJid && jidNormalizedUser(entry.key.remoteJid) !== targetChat) {
-					continue
+				if (targetChat && entry.key.remoteJid) {
+					const entryChat = jidNormalizedUser(entry.key.remoteJid)
+					const entryChatAlt = entry.key.remoteJidAlt ? jidNormalizedUser(entry.key.remoteJidAlt) : undefined
+					if (entryChat !== targetChat && entryChatAlt !== targetChat) {
+						continue
+					}
 				}
 
 				const pollUpdates = entry.update.pollUpdates
@@ -357,9 +367,19 @@ export const awaitPollVote = (
 					continue
 				}
 
-				const latest = pollUpdates[pollUpdates.length - 1]!
-				const voterJid = jidNormalizedUser(getKeyAuthor(latest.pollUpdateMessageKey))
-				if (options.voterJid && !areJidsSameUser(voterJid, options.voterJid)) {
+				let matchedUpdate: proto.IPollUpdate | undefined
+				let matchedVoterJid = ''
+				for (let i = pollUpdates.length - 1; i >= 0; i--) {
+					const candidate = pollUpdates[i]!
+					const voterJid = jidNormalizedUser(getKeyAuthor(candidate.pollUpdateMessageKey))
+					if (!options.voterJid || areJidsSameUser(voterJid, options.voterJid)) {
+						matchedUpdate = candidate
+						matchedVoterJid = voterJid
+						break
+					}
+				}
+
+				if (!matchedUpdate) {
 					continue
 				}
 
@@ -368,8 +388,8 @@ export const awaitPollVote = (
 				resolve({
 					key: entry.key,
 					pollUpdates,
-					voterJid,
-					selectedOptions: latest.vote?.selectedOptions ?? []
+					voterJid: matchedVoterJid,
+					selectedOptions: matchedUpdate.vote?.selectedOptions ?? []
 				})
 				return
 			}

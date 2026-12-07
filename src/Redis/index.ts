@@ -1,7 +1,7 @@
 import { Boom } from '@hapi/boom'
 import { createConnection, type Socket } from 'node:net'
 import { connect as tlsConnect, type TLSSocket } from 'node:tls'
-import type { proto } from 'protococktail'
+import { proto } from 'protococktail'
 import type { WiersectStoreContract } from '../Store/sqlite-store'
 import type {
 	AuthenticationCreds,
@@ -54,7 +54,7 @@ export const parseRedisUrl = (urlString: string): RespRedisConnectionOptions => 
 	}
 
 	return {
-		host: parsed.hostname || '127.0.0.1',
+		host: parsed.hostname.replace(/^\[|\]$/g, '') || '127.0.0.1',
 		port: parsed.port ? Number(parsed.port) : 6379,
 		username: parsed.username ? decodeURIComponent(parsed.username) : undefined,
 		password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
@@ -121,12 +121,29 @@ export const tryParseRespFrame = (buf: Buffer, offset = 0): ParseResult | undefi
 
 	// : Integer
 	if (prefix === 0x3a) {
-		return { value: Number(line), nextOffset: lineEnd + 2 }
+		if (!/^-?\d+$/.test(line)) {
+			throw new Boom(`Invalid RESP2 integer frame: "${line}"`, { statusCode: 500 })
+		}
+
+		const num = Number(line)
+		if (!Number.isSafeInteger(num)) {
+			throw new Boom(`RESP2 integer out of safe range: "${line}"`, { statusCode: 500 })
+		}
+
+		return { value: num, nextOffset: lineEnd + 2 }
 	}
 
 	// $ Bulk String
 	if (prefix === 0x24) {
+		if (!/^-?\d+$/.test(line)) {
+			throw new Boom(`Invalid RESP2 bulk string length: "${line}"`, { statusCode: 500 })
+		}
+
 		const byteLen = Number(line)
+		if (!Number.isSafeInteger(byteLen) || byteLen < -1) {
+			throw new Boom(`Invalid RESP2 bulk string length: ${line}`, { statusCode: 500 })
+		}
+
 		if (byteLen === -1) {
 			return { value: null, nextOffset: lineEnd + 2 }
 		}
@@ -137,6 +154,10 @@ export const tryParseRespFrame = (buf: Buffer, offset = 0): ParseResult | undefi
 			return undefined
 		}
 
+		if (buf[dataEnd] !== 0x0d || buf[dataEnd + 1] !== 0x0a) {
+			throw new Boom('Malformed RESP2 bulk string: missing trailing CRLF', { statusCode: 500 })
+		}
+
 		return {
 			value: buf.subarray(dataStart, dataEnd).toString('utf8'),
 			nextOffset: dataEnd + 2
@@ -145,12 +166,22 @@ export const tryParseRespFrame = (buf: Buffer, offset = 0): ParseResult | undefi
 
 	// * Array
 	if (prefix === 0x2a) {
+		if (!/^-?\d+$/.test(line)) {
+			throw new Boom(`Invalid RESP2 array length: "${line}"`, { statusCode: 500 })
+		}
+
 		const count = Number(line)
+		if (!Number.isSafeInteger(count) || count < -1) {
+			throw new Boom(`Invalid RESP2 array length: ${line}`, { statusCode: 500 })
+		}
+
 		if (count === -1) {
 			return { value: null, nextOffset: lineEnd + 2 }
 		}
 
 		const items: RespValue[] = []
+		let firstError: RespValue | undefined
+		let hasError = false
 		let cursor = lineEnd + 2
 		for (let i = 0; i < count; i++) {
 			const elem = tryParseRespFrame(buf, cursor)
@@ -158,12 +189,19 @@ export const tryParseRespFrame = (buf: Buffer, offset = 0): ParseResult | undefi
 				return undefined
 			}
 
-			if (elem.isError) {
-				return { value: elem.value, isError: true, nextOffset: elem.nextOffset }
-			}
-
-			items.push(elem.value)
 			cursor = elem.nextOffset
+			if (elem.isError) {
+				if (!hasError) {
+					hasError = true
+					firstError = elem.value
+				}
+			} else {
+				items.push(elem.value)
+			}
+		}
+
+		if (hasError) {
+			return { value: firstError ?? 'ERR', isError: true, nextOffset: cursor }
 		}
 
 		return { value: items, nextOffset: cursor }
@@ -188,6 +226,7 @@ export class WiersectRespClient implements RedisCommandExecutor {
 		Pick<RespRedisConnectionOptions, 'username' | 'password' | 'rejectUnauthorized'>
 
 	private socket?: Socket | TLSSocket
+	private connectingSocket?: Socket | TLSSocket
 	private connectPromise?: Promise<void>
 	private readBuffer: Buffer = Buffer.alloc(0)
 	private readonly inFlight: PendingCommand[] = []
@@ -224,7 +263,7 @@ export class WiersectRespClient implements RedisCommandExecutor {
 			} catch (error) {
 				this.readBuffer = Buffer.alloc(0)
 				this.failAllPending(error)
-				this.socket?.destroy()
+				;(this.socket ?? this.connectingSocket)?.destroy()
 				return
 			}
 
@@ -267,12 +306,12 @@ export class WiersectRespClient implements RedisCommandExecutor {
 			return Promise.reject(new Boom('Redis client is closed', { statusCode: 499 }))
 		}
 
-		if (this.socket && !this.socket.destroyed) {
-			return Promise.resolve()
-		}
-
 		if (this.connectPromise) {
 			return this.connectPromise
+		}
+
+		if (this.socket && !this.socket.destroyed) {
+			return Promise.resolve()
 		}
 
 		this.connectPromise = new Promise<void>((resolve, reject) => {
@@ -287,40 +326,74 @@ export class WiersectRespClient implements RedisCommandExecutor {
 						port: this.opts.port
 					})
 
+			this.connectingSocket = socket
 			socket.setNoDelay(true)
 
-			const timeout = setTimeout(() => {
-				socket.destroy(new Boom('Redis connection timed out', { statusCode: 408 }))
-			}, this.opts.connectTimeoutMs)
-			timeout.unref?.()
-
-			const cleanupInit = () => {
+			let settled = false
+			const finishResolve = () => {
+				if (settled) return
+				settled = true
 				clearTimeout(timeout)
+				if (this.connectingSocket === socket) {
+					this.connectingSocket = undefined
+				}
+
+				this.connectPromise = undefined
+				resolve()
 			}
 
-			socket.on('data', chunk => this.onData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
-			socket.on('close', () => {
-				this.socket = undefined
-				this.connectPromise = undefined
-				this.readBuffer = Buffer.alloc(0)
-				this.failAllPending(new Boom('Redis connection closed', { statusCode: 503 }))
-			})
+			const finishReject = (err: unknown) => {
+				if (settled) return
+				settled = true
+				clearTimeout(timeout)
+				if (this.connectingSocket === socket) {
+					this.connectingSocket = undefined
+				}
 
-			const onInitError = (err: Error) => {
-				cleanupInit()
 				this.connectPromise = undefined
 				reject(err)
 			}
 
-			socket.once('error', onInitError)
+			const timeout = setTimeout(() => {
+				const err = new Boom('Redis connection timed out', { statusCode: 408 })
+				socket.destroy(err)
+				finishReject(err)
+			}, this.opts.connectTimeoutMs)
+			timeout.unref?.()
+
+			socket.on('data', chunk => this.onData(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)))
+			socket.on('close', () => {
+				if (this.socket === socket) {
+					this.socket = undefined
+				}
+
+				if (this.connectingSocket === socket) {
+					this.connectingSocket = undefined
+				}
+
+				this.readBuffer = Buffer.alloc(0)
+				const closeErr = new Boom('Redis connection closed', { statusCode: 503 })
+				this.failAllPending(closeErr)
+				finishReject(closeErr)
+			})
+
+			socket.on('error', err => {
+				this.readBuffer = Buffer.alloc(0)
+				this.failAllPending(err)
+				if (!socket.destroyed) {
+					socket.destroy()
+				}
+
+				finishReject(err)
+			})
 
 			const onConnected = () => {
-				cleanupInit()
-				socket.off('error', onInitError)
-				socket.on('error', err => {
-					this.failAllPending(err)
-				})
-				this.socket = socket
+				if (this.closed) {
+					const closedErr = new Boom('Redis client is closed', { statusCode: 499 })
+					socket.destroy()
+					finishReject(closedErr)
+					return
+				}
 
 				void (async () => {
 					if (this.opts.password) {
@@ -336,13 +409,25 @@ export class WiersectRespClient implements RedisCommandExecutor {
 					}
 				})()
 					.then(() => {
-						this.connectPromise = undefined
-						resolve()
+						if (this.closed || socket.destroyed) {
+							const closedErr = new Boom('Redis client is closed', { statusCode: 499 })
+							if (!socket.destroyed) {
+								socket.destroy()
+							}
+
+							finishReject(closedErr)
+							return
+						}
+
+						this.socket = socket
+						finishResolve()
 					})
 					.catch(err => {
-						this.connectPromise = undefined
-						socket.destroy()
-						reject(err)
+						if (!socket.destroyed) {
+							socket.destroy()
+						}
+
+						finishReject(err)
 					})
 			}
 
@@ -393,23 +478,37 @@ export class WiersectRespClient implements RedisCommandExecutor {
 
 	async close(): Promise<void> {
 		this.closed = true
+		const connecting = this.connectingSocket
+		this.connectingSocket = undefined
 		const socket = this.socket
 		this.socket = undefined
 		this.connectPromise = undefined
+
+		if (connecting && connecting !== socket && !connecting.destroyed) {
+			connecting.destroy()
+		}
+
 		if (!socket || socket.destroyed) {
+			this.readBuffer = Buffer.alloc(0)
+			this.failAllPending(new Boom('Redis client closed', { statusCode: 499 }))
 			return
 		}
 
 		await new Promise<void>(resolve => {
-			socket.once('close', () => resolve())
-			socket.end()
-			setTimeout(() => {
+			const timer = setTimeout(() => {
 				if (!socket.destroyed) {
 					socket.destroy()
 				}
 
 				resolve()
-			}, 250).unref?.()
+			}, 250)
+			timer.unref?.()
+
+			socket.once('close', () => {
+				clearTimeout(timer)
+				resolve()
+			})
+			socket.end()
 		})
 	}
 }
@@ -426,6 +525,15 @@ export type RedisAuthStateOptions = {
 	prefix?: string
 	/** Optional TTL in seconds applied to Redis keys on writes */
 	ttlSec?: number
+}
+
+const parseSignalValue = <T extends keyof SignalDataTypeMap>(type: T, raw: string): SignalDataTypeMap[T] => {
+	let value: unknown = JSON.parse(raw, BufferJSON.reviver)
+	if (type === 'app-state-sync-key' && value !== null && value !== undefined) {
+		value = proto.Message.AppStateSyncKeyData.fromObject(value)
+	}
+
+	return value as SignalDataTypeMap[T]
 }
 
 const ALL_KEY_CATEGORIES: (keyof SignalDataTypeMap)[] = [
@@ -487,7 +595,7 @@ export const useRedisAuthState = async (
 				for (let i = 0; i < ids.length; i++) {
 					const val = rawValues[i]
 					if (typeof val === 'string') {
-						data[ids[i]!] = JSON.parse(val, BufferJSON.reviver) as SignalDataTypeMap[T]
+						data[ids[i]!] = parseSignalValue(type, val)
 					}
 				}
 			}
@@ -495,6 +603,7 @@ export const useRedisAuthState = async (
 			return data
 		},
 		set: async (data: SignalDataSet) => {
+			let touched = false
 			for (const category of Object.keys(data) as (keyof SignalDataTypeMap)[]) {
 				const entries = data[category]
 				if (!entries) {
@@ -514,6 +623,7 @@ export const useRedisAuthState = async (
 				}
 
 				if (toSet.length > 0) {
+					touched = true
 					await client.exec(['HSET', keyName, ...toSet])
 					if (ttlSec) {
 						await client.exec(['EXPIRE', keyName, ttlSec])
@@ -521,33 +631,111 @@ export const useRedisAuthState = async (
 				}
 
 				if (toDel.length > 0) {
+					touched = true
 					await client.exec(['HDEL', keyName, ...toDel])
 				}
 			}
+
+			if (ttlSec && touched) {
+				await client.exec(['EXPIRE', credsKey, ttlSec])
+			}
 		},
 		async *list<T extends keyof SignalDataTypeMap>(type: T) {
-			const flat = await client.exec(['HGETALL', hashKey(type)])
-			if (!Array.isArray(flat)) {
-				return
-			}
+			const key = hashKey(type)
+			const yielded = new Set<string>()
+			let cursor = '0'
+			let useFallback = false
 
-			for (let i = 0; i + 1 < flat.length; i += 2) {
-				const id = String(flat[i])
-				const raw = flat[i + 1]
-				if (typeof raw === 'string') {
-					yield [id, JSON.parse(raw, BufferJSON.reviver) as SignalDataTypeMap[T]] as const
+			do {
+				let res: RespValue
+				try {
+					res = await client.exec(['HSCAN', key, cursor, 'COUNT', 200])
+				} catch (error) {
+					const msg = error instanceof Error ? error.message : String(error)
+					if (cursor === '0' && /unknown command/i.test(msg)) {
+						useFallback = true
+						break
+					}
+
+					throw error
+				}
+
+				if (!Array.isArray(res) || res.length < 2 || !Array.isArray(res[1])) {
+					break
+				}
+
+				cursor = String(res[0] ?? '0')
+				const entries = res[1]
+				for (let i = 0; i + 1 < entries.length; i += 2) {
+					const id = String(entries[i])
+					const raw = entries[i + 1]
+					if (!yielded.has(id) && typeof raw === 'string') {
+						yielded.add(id)
+						yield [id, parseSignalValue(type, raw)] as const
+					}
+				}
+			} while (cursor !== '0')
+
+			if (useFallback) {
+				const flat = await client.exec(['HGETALL', key])
+				if (!Array.isArray(flat)) {
+					return
+				}
+
+				for (let i = 0; i + 1 < flat.length; i += 2) {
+					const id = String(flat[i])
+					const raw = flat[i + 1]
+					if (typeof raw === 'string') {
+						yield [id, parseSignalValue(type, raw)] as const
+					}
 				}
 			}
 		},
 		async *listIds(type) {
-			const ids = await client.exec(['HKEYS', hashKey(type)])
-			if (!Array.isArray(ids)) {
-				return
-			}
+			const key = hashKey(type)
+			const yielded = new Set<string>()
+			let cursor = '0'
+			let useFallback = false
 
-			for (const id of ids) {
-				if (typeof id === 'string') {
-					yield id
+			do {
+				let res: RespValue
+				try {
+					res = await client.exec(['HSCAN', key, cursor, 'COUNT', 200])
+				} catch (error) {
+					const msg = error instanceof Error ? error.message : String(error)
+					if (cursor === '0' && /unknown command/i.test(msg)) {
+						useFallback = true
+						break
+					}
+
+					throw error
+				}
+
+				if (!Array.isArray(res) || res.length < 2 || !Array.isArray(res[1])) {
+					break
+				}
+
+				cursor = String(res[0] ?? '0')
+				const entries = res[1]
+				for (let i = 0; i + 1 < entries.length; i += 2) {
+					const id = entries[i]
+					if (typeof id === 'string' && !yielded.has(id)) {
+						yielded.add(id)
+						yield id
+					}
+				}
+			} while (cursor !== '0')
+
+			if (useFallback) {
+				const ids = await client.exec(['HKEYS', key])
+				if (!Array.isArray(ids)) {
+					return
+				}
+
+				for (const id of ids) {
+					if (typeof id === 'string') {
+						yield id
+					}
 				}
 			}
 		},
@@ -623,6 +811,22 @@ export class WiersectRedisStore implements WiersectStoreContract {
 		}
 	}
 
+	private putL1Group(key: string, meta: GroupMetadata): void {
+		if (this.l1Groups.has(key)) {
+			this.l1Groups.delete(key)
+		}
+
+		this.l1Groups.set(key, meta)
+		while (this.l1Groups.size > this.l1CacheSize) {
+			const oldest = this.l1Groups.keys().next().value
+			if (oldest === undefined) {
+				break
+			}
+
+			this.l1Groups.delete(oldest)
+		}
+	}
+
 	async upsertMessage(msg: WAMessage): Promise<void> {
 		const jid = msg.key?.remoteJid
 		const id = msg.key?.id
@@ -641,8 +845,100 @@ export class WiersectRedisStore implements WiersectStoreContract {
 		}
 
 		const key = this.groupKey(meta.id)
-		this.l1Groups.set(key, meta)
+		this.putL1Group(key, meta)
 		await this.client.exec(['SET', key, JSON.stringify(meta, BufferJSON.replacer), 'EX', this.ttlSec])
+	}
+
+	async deleteMessage(jid: string, id: string): Promise<void> {
+		const key = this.msgKey(jid, id)
+		this.l1Messages.delete(key)
+		await this.client.exec(['DEL', key])
+	}
+
+	async deleteChatMessages(jid: string): Promise<void> {
+		const chatPrefix = `${this.prefix}:msg:${jidNormalizedUser(jid) || jid}:`
+		for (const key of Array.from(this.l1Messages.keys())) {
+			if (key.startsWith(chatPrefix)) {
+				this.l1Messages.delete(key)
+			}
+		}
+
+		let cursor = '0'
+		do {
+			let res: RespValue
+			try {
+				res = await this.client.exec(['SCAN', cursor, 'MATCH', `${chatPrefix}*`, 'COUNT', 200])
+			} catch {
+				break
+			}
+
+			if (!Array.isArray(res) || res.length < 2 || !Array.isArray(res[1])) {
+				break
+			}
+
+			cursor = String(res[0] ?? '0')
+			const matchedKeys = res[1].filter((k): k is string => typeof k === 'string')
+			if (matchedKeys.length > 0) {
+				await this.client.exec(['DEL', ...matchedKeys])
+			}
+		} while (cursor !== '0')
+	}
+
+	private async updateMessage(key: WAMessageKey, update: Partial<WAMessage>): Promise<void> {
+		if (!key.remoteJid || !key.id) {
+			return
+		}
+
+		const existing = await this.loadMessageAsync(key.remoteJid, key.id)
+		if (existing) {
+			await this.upsertMessage({ ...existing, ...update, key: { ...existing.key, ...key } })
+		}
+	}
+
+	private async updateGroupMetadata(update: Partial<GroupMetadata>): Promise<void> {
+		if (!update.id) {
+			return
+		}
+
+		const existing = await this.cachedGroupMetadata(update.id)
+		if (existing) {
+			await this.upsertGroupMetadata({ ...existing, ...update, id: existing.id })
+		}
+	}
+
+	private async updateGroupParticipants({
+		id,
+		participants,
+		action
+	}: BaileysEventMap['group-participants.update']): Promise<void> {
+		const existing = await this.cachedGroupMetadata(id)
+		if (!existing) {
+			return
+		}
+
+		const affectedIds = new Set(participants.map(p => jidNormalizedUser(p.id) || p.id))
+		let nextParticipants = (existing.participants ?? []).slice()
+		if (action === 'add') {
+			const existingIds = new Set(nextParticipants.map(p => jidNormalizedUser(p.id) || p.id))
+			for (const participant of participants) {
+				const normalizedId = jidNormalizedUser(participant.id) || participant.id
+				if (!existingIds.has(normalizedId)) {
+					existingIds.add(normalizedId)
+					nextParticipants.push({ ...participant })
+				}
+			}
+		} else if (action === 'remove') {
+			nextParticipants = nextParticipants.filter(p => !affectedIds.has(jidNormalizedUser(p.id) || p.id))
+		} else if (action === 'promote' || action === 'demote') {
+			const adminRole = action === 'promote' ? 'admin' : null
+			nextParticipants = nextParticipants.map(participant =>
+				affectedIds.has(jidNormalizedUser(participant.id) || participant.id)
+					? { ...participant, admin: adminRole }
+					: participant
+			)
+		}
+
+		await this.upsertGroupMetadata({ ...existing, participants: nextParticipants })
 	}
 
 	loadMessage(jid: string, id: string): WAMessage | undefined {
@@ -688,7 +984,7 @@ export class WiersectRedisStore implements WiersectStoreContract {
 		}
 
 		const parsed = JSON.parse(raw, BufferJSON.reviver) as GroupMetadata
-		this.l1Groups.set(key, parsed)
+		this.putL1Group(key, parsed)
 		return parsed
 	}
 
@@ -700,8 +996,38 @@ export class WiersectRedisStore implements WiersectStoreContract {
 		}
 
 		const onHistory = ({ messages }: BaileysEventMap['messaging-history.set']) => {
-			for (const msg of messages) {
-				void this.upsertMessage(msg).catch(() => {})
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const msg = messages[i]
+				if (msg) {
+					void this.upsertMessage(msg).catch(() => {})
+				}
+			}
+		}
+
+		const onMessagesUpdate = (updates: BaileysEventMap['messages.update']) => {
+			for (const { key, update } of updates) {
+				void this.updateMessage(key, update).catch(() => {})
+			}
+		}
+
+		const onMessagesDelete = (item: BaileysEventMap['messages.delete']) => {
+			if ('all' in item && item.all) {
+				void this.deleteChatMessages(item.jid).catch(() => {})
+				return
+			}
+
+			if ('keys' in item) {
+				for (const key of item.keys) {
+					if (key.remoteJid && key.id) {
+						void this.deleteMessage(key.remoteJid, key.id).catch(() => {})
+					}
+				}
+			}
+		}
+
+		const onChatsDelete = (jids: BaileysEventMap['chats.delete']) => {
+			for (const jid of jids) {
+				void this.deleteChatMessages(jid).catch(() => {})
 			}
 		}
 
@@ -711,14 +1037,34 @@ export class WiersectRedisStore implements WiersectStoreContract {
 			}
 		}
 
+		const onGroupsUpdate = (updates: BaileysEventMap['groups.update']) => {
+			for (const update of updates) {
+				void this.updateGroupMetadata(update).catch(() => {})
+			}
+		}
+
+		const onGroupParticipantsUpdate = (event: BaileysEventMap['group-participants.update']) => {
+			void this.updateGroupParticipants(event).catch(() => {})
+		}
+
 		ev.on('messages.upsert', onUpsert)
 		ev.on('messaging-history.set', onHistory)
+		ev.on('messages.update', onMessagesUpdate)
+		ev.on('messages.delete', onMessagesDelete)
+		ev.on('chats.delete', onChatsDelete)
 		ev.on('groups.upsert', onGroupsUpsert)
+		ev.on('groups.update', onGroupsUpdate)
+		ev.on('group-participants.update', onGroupParticipantsUpdate)
 
 		return () => {
 			ev.off('messages.upsert', onUpsert)
 			ev.off('messaging-history.set', onHistory)
+			ev.off('messages.update', onMessagesUpdate)
+			ev.off('messages.delete', onMessagesDelete)
+			ev.off('chats.delete', onChatsDelete)
 			ev.off('groups.upsert', onGroupsUpsert)
+			ev.off('groups.update', onGroupsUpdate)
+			ev.off('group-participants.update', onGroupParticipantsUpdate)
 		}
 	}
 

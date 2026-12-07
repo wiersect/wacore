@@ -135,14 +135,24 @@ export const extractE2ESessionFromRetryReceipt = (receipt: BinaryNode) => {
 }
 
 export const parseAndInjectE2ESessions = async (node: BinaryNode, repository: SignalRepositoryWithLIDStore) => {
-	const extractKey = (key: BinaryNode) =>
-		key
-			? {
-					keyId: getBinaryNodeChildUInt(key, 'id', 3)!,
-					publicKey: generateSignalPubKey(getBinaryNodeChildBuffer(key, 'value')!),
-					signature: getBinaryNodeChildBuffer(key, 'signature')!
-				}
-			: undefined
+	const extractKey = (key: BinaryNode | undefined) => {
+		if (!key) {
+			return undefined
+		}
+
+		const keyId = getBinaryNodeChildUInt(key, 'id', 3)
+		const rawPubKey = getBinaryNodeChildBuffer(key, 'value')
+		if (!isValidUInt(keyId) || !rawPubKey) {
+			return undefined
+		}
+
+		return {
+			keyId,
+			publicKey: generateSignalPubKey(rawPubKey),
+			signature: getBinaryNodeChildBuffer(key, 'signature')!
+		}
+	}
+
 	const nodes = getBinaryNodeChildren(getBinaryNodeChild(node, 'list'), 'user')
 	for (const node of nodes) {
 		assertNodeErrorFree(node)
@@ -156,24 +166,33 @@ export const parseAndInjectE2ESessions = async (node: BinaryNode, repository: Si
 	const chunkSize = 100
 	const chunks = chunk(nodes, chunkSize)
 
-	for (const nodesChunk of chunks) {
+	for (let i = 0; i < chunks.length; i++) {
+		const nodesChunk = chunks[i]!
 		for (const node of nodesChunk) {
-			const signedKey = getBinaryNodeChild(node, 'skey')!
-			const key = getBinaryNodeChild(node, 'key')!
-			const identity = getBinaryNodeChildBuffer(node, 'identity')!
-			const jid = node.attrs.jid!
+			const signedKey = getBinaryNodeChild(node, 'skey')
+			const key = getBinaryNodeChild(node, 'key')
+			const identity = getBinaryNodeChildBuffer(node, 'identity')
+			const jid = node.attrs.jid
 
 			const registrationId = getBinaryNodeChildUInt(node, 'registration', 4)
+			const signedPreKey = extractKey(signedKey)
+			if (!jid || !identity || !isValidUInt(registrationId) || !signedPreKey?.signature) {
+				continue
+			}
 
 			await repository.injectE2ESession({
 				jid,
 				session: {
-					registrationId: registrationId!,
+					registrationId,
 					identityKey: generateSignalPubKey(identity),
-					signedPreKey: extractKey(signedKey)!,
-					preKey: extractKey(key)!
+					signedPreKey,
+					preKey: extractKey(key)
 				}
 			})
+		}
+
+		if (i < chunks.length - 1) {
+			await new Promise<void>(resolve => setImmediate(resolve))
 		}
 	}
 }
@@ -184,21 +203,32 @@ export const extractDeviceJids = (
 	myLid: string,
 	excludeZeroDevices: boolean
 ) => {
-	const { user: myUser, device: myDevice } = jidDecode(myJid)!
+	const myJidDecoded = jidDecode(myJid)
+	const myUser = myJidDecoded?.user
+	const myDevice = myJidDecoded?.device
+	const myLidDecoded = myLid ? jidDecode(myLid) : undefined
+	const myLidUser = myLidDecoded?.user
+	const myLidDevice = myLidDecoded?.device ?? myDevice
 
 	const extracted: FullJid[] = []
 
 	for (const userResult of result) {
 		const { devices, id } = userResult as { devices: ParsedDeviceInfo; id: string }
-		const decoded = jidDecode(id)!,
-			{ user, server } = decoded
-		const { domainType: userDomainType } = decoded
+		const decoded = jidDecode(id)
+		if (!decoded) {
+			continue
+		}
+
+		const { user, server, domainType: userDomainType } = decoded
 		const deviceList = devices?.deviceList as DeviceListData[]
 		if (!Array.isArray(deviceList)) continue
 		for (const { id: device, keyIndex, isHosted } of deviceList) {
+			const isMePnDevice = myUser === user && myDevice === device
+			const isMeLidDevice = myLidUser === user && myLidDevice === device
 			if (
 				(!excludeZeroDevices || device !== 0) && // if zero devices are not-excluded, or device is non zero
-				((myUser !== user && myLid !== user) || myDevice !== device) && // either different user or if me user, not this device
+				!isMePnDevice &&
+				!isMeLidDevice && // either different user or if me user, not this device
 				(device === 0 || !!keyIndex) // ensure that "key-index" is specified for "non-zero" devices, produces a bad req otherwise
 			) {
 				// Per device on purpose: one shared variable let a hosted device

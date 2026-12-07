@@ -47,8 +47,23 @@ type ManagedBotEntry = {
 	botId: string
 	client: ConnectedWiersectClient
 	weight: number
+	currentWeight: number
 	tags: string[]
 	unbind: () => void
+}
+
+const getBotHealthRank = (entry: ManagedBotEntry): number => {
+	const status = entry.client.status
+	const paused = entry.client.sendQueue.isPaused
+	if (status === 'open' && !paused) {
+		return 0
+	}
+
+	if (status === 'idle' && !paused) {
+		return 1
+	}
+
+	return 2
 }
 
 const fnv1aHash = (input: string): number => {
@@ -69,8 +84,8 @@ const fnv1aHash = (input: string): number => {
  */
 export class WiersectFleet extends EventEmitter {
 	private readonly bots = new Map<string, ManagedBotEntry>()
+	private readonly spawning = new Set<string>()
 	private rrCursor = 0
-	private weightedCursor = 0
 
 	get size(): number {
 		return this.bots.size
@@ -111,11 +126,18 @@ export class WiersectFleet extends EventEmitter {
 	 * onto the unified fleet bus (`'message'`, `'connection.update'`, `'call'`).
 	 */
 	attach(botId: string, client: ConnectedWiersectClient, opts: FleetBotAttachOptions = {}): this {
-		if (this.bots.has(botId)) {
+		if (this.bots.has(botId) || this.spawning.has(botId)) {
 			throw new Boom(`Fleet already contains a bot with id "${botId}"`, { statusCode: 409 })
 		}
 
-		const weight = Math.max(1, Math.floor(opts.weight ?? 1))
+		const rawWeight = opts.weight ?? 1
+		if (!Number.isFinite(rawWeight) || rawWeight <= 0) {
+			throw new Boom(`Invalid fleet bot weight "${String(opts.weight)}": expected a finite positive number`, {
+				statusCode: 400
+			})
+		}
+
+		const weight = Math.max(1, Math.floor(rawWeight))
 		const tags = opts.tags ? [...opts.tags] : []
 
 		const offMessage = client.onMessage((message: SerializedMessage) => {
@@ -139,7 +161,7 @@ export class WiersectFleet extends EventEmitter {
 			client.ev.off('call', onCall)
 		}
 
-		this.bots.set(botId, { botId, client, weight, tags, unbind })
+		this.bots.set(botId, { botId, client, weight, currentWeight: 0, tags, unbind })
 		this.emit('bot.added', { botId, client })
 		return this
 	}
@@ -152,13 +174,26 @@ export class WiersectFleet extends EventEmitter {
 		config: WiersectConnectConfig = {},
 		opts?: FleetBotAttachOptions
 	): Promise<ConnectedWiersectClient> {
-		if (this.bots.has(botId)) {
+		if (this.bots.has(botId) || this.spawning.has(botId)) {
 			throw new Boom(`Fleet already contains a bot with id "${botId}"`, { statusCode: 409 })
 		}
 
-		const client = await connectWiersect(config)
-		this.attach(botId, client, opts)
-		return client
+		this.spawning.add(botId)
+		let client: ConnectedWiersectClient | undefined
+		try {
+			client = await connectWiersect(config)
+			this.spawning.delete(botId)
+			this.attach(botId, client, opts)
+			return client
+		} catch (error) {
+			if (client) {
+				await Promise.allSettled([client.end(undefined), client.closeSession()])
+			}
+
+			throw error
+		} finally {
+			this.spawning.delete(botId)
+		}
 	}
 
 	async stop(botId: string): Promise<boolean> {
@@ -180,6 +215,84 @@ export class WiersectFleet extends EventEmitter {
 		await Promise.all(ids.map(id => this.stop(id)))
 	}
 
+	private orderTier(
+		tier: ManagedBotEntry[],
+		jid: string,
+		strategy: FleetDispatchStrategy,
+		isPrimaryTier: boolean
+	): ManagedBotEntry[] {
+		if (tier.length <= 1) {
+			return [...tier]
+		}
+
+		if (strategy === 'least-busy') {
+			return [...tier].sort(
+				(a, b) =>
+					a.client.sendQueue.size + a.client.sendQueue.pending - (b.client.sendQueue.size + b.client.sendQueue.pending)
+			)
+		}
+
+		if (strategy === 'sticky-jid') {
+			const normalized = jidNormalizedUser(jid) || jid
+			return [...tier].sort((a, b) => {
+				const hashDiff = fnv1aHash(`${b.botId}:${normalized}`) - fnv1aHash(`${a.botId}:${normalized}`)
+				return hashDiff !== 0 ? hashDiff : a.botId.localeCompare(b.botId)
+			})
+		}
+
+		if (strategy === 'weighted') {
+			if (!isPrimaryTier) {
+				return [...tier].sort((a, b) => b.weight - a.weight)
+			}
+
+			let totalWeight = 0
+			let pick = tier[0]!
+			for (const entry of tier) {
+				totalWeight += entry.weight
+				entry.currentWeight += entry.weight
+				if (entry.currentWeight > pick.currentWeight) {
+					pick = entry
+				}
+			}
+
+			pick.currentWeight -= totalWeight
+			return [pick, ...tier.filter(e => e.botId !== pick.botId)]
+		}
+
+		if (!isPrimaryTier) {
+			return [...tier]
+		}
+
+		const start = this.rrCursor % tier.length
+		this.rrCursor = (this.rrCursor + 1) % tier.length
+		return [...tier.slice(start), ...tier.slice(0, start)]
+	}
+
+	private orderByHealthAndStrategy(
+		entries: ManagedBotEntry[],
+		jid: string,
+		strategy: FleetDispatchStrategy
+	): ManagedBotEntry[] {
+		const tiers: [ManagedBotEntry[], ManagedBotEntry[], ManagedBotEntry[]] = [[], [], []]
+		for (const entry of entries) {
+			const rank = getBotHealthRank(entry)
+			tiers[rank]!.push(entry)
+		}
+
+		const result: ManagedBotEntry[] = []
+		let primaryAssigned = false
+		for (const tier of tiers) {
+			if (tier.length === 0) {
+				continue
+			}
+
+			result.push(...this.orderTier(tier, jid, strategy, !primaryAssigned))
+			primaryAssigned = true
+		}
+
+		return result
+	}
+
 	private getOrderedCandidates(jid: string, options: FleetDispatchOptions): ManagedBotEntry[] {
 		const all = Array.from(this.bots.values())
 		const entries = options.tag ? all.filter(e => e.tags.includes(options.tag!)) : all
@@ -187,41 +300,16 @@ export class WiersectFleet extends EventEmitter {
 			return []
 		}
 
+		const strategy = options.strategy ?? 'round-robin'
 		if (options.preferredBotId) {
 			const preferred = entries.find(e => e.botId === options.preferredBotId)
 			if (preferred) {
 				const others = entries.filter(e => e.botId !== options.preferredBotId)
-				return [preferred, ...others]
+				return [preferred, ...this.orderByHealthAndStrategy(others, jid, strategy)]
 			}
 		}
 
-		const strategy = options.strategy ?? 'round-robin'
-		if (strategy === 'least-busy') {
-			return [...entries].sort((a, b) => a.client.sendQueue.size - b.client.sendQueue.size)
-		}
-
-		if (strategy === 'sticky-jid') {
-			const normalized = jidNormalizedUser(jid) || jid
-			const start = fnv1aHash(normalized) % entries.length
-			return [...entries.slice(start), ...entries.slice(0, start)]
-		}
-
-		if (strategy === 'weighted') {
-			const weightedRing: ManagedBotEntry[] = []
-			for (const entry of entries) {
-				for (let w = 0; w < entry.weight; w++) {
-					weightedRing.push(entry)
-				}
-			}
-
-			const pick = weightedRing[this.weightedCursor % weightedRing.length]!
-			this.weightedCursor = (this.weightedCursor + 1) % weightedRing.length
-			return [pick, ...entries.filter(e => e.botId !== pick.botId)]
-		}
-
-		const start = this.rrCursor % entries.length
-		this.rrCursor = (this.rrCursor + 1) % entries.length
-		return [...entries.slice(start), ...entries.slice(0, start)]
+		return this.orderByHealthAndStrategy(entries, jid, strategy)
 	}
 
 	/**

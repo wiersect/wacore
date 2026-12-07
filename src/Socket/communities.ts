@@ -1,9 +1,11 @@
+import { Boom } from '@hapi/boom'
 import { proto } from 'protococktail'
 import {
 	type GroupMetadata,
 	type GroupParticipant,
 	type ParticipantAction,
 	type SocketConfig,
+	WAMessageAddressingMode,
 	type WAMessageKey,
 	WAMessageStubType
 } from '../Types'
@@ -86,7 +88,7 @@ export const makeCommunitiesSocket = (config: SocketConfig) => {
 				const metadata = await sock.groupMetadata(`${groupNode.attrs.id}@g.us`)
 				return metadata ? metadata : Optional.empty()
 			} catch (error) {
-				console.error('Error parsing group metadata:', error)
+				logger.error({ error }, 'Error parsing group metadata')
 				return Optional.empty()
 			}
 		}
@@ -100,13 +102,13 @@ export const makeCommunitiesSocket = (config: SocketConfig) => {
 	}
 
 	sock.ws.on('CB:ib,,dirty', async (node: BinaryNode) => {
-		const { attrs } = getBinaryNodeChild(node, 'dirty')!
-		if (attrs.type !== 'communities') {
+		const dirtyNode = getBinaryNodeChild(node, 'dirty')
+		if (dirtyNode?.attrs.type !== 'communities') {
 			return
 		}
 
 		await communityFetchAllParticipating()
-		await sock.cleanDirtyBits('groups')
+		await sock.cleanDirtyBits('communities')
 	})
 
 	return {
@@ -358,7 +360,7 @@ export const makeCommunitiesSocket = (config: SocketConfig) => {
 						tag: 'accept',
 						attrs: {
 							code: inviteMessage.inviteCode!,
-							expiration: inviteMessage.inviteExpiration!.toString(),
+							expiration: (inviteMessage.inviteExpiration ?? 0).toString(),
 							admin: key.remoteJid!
 						}
 					}
@@ -432,7 +434,18 @@ export const makeCommunitiesSocket = (config: SocketConfig) => {
 }
 
 export const extractCommunityMetadata = (result: BinaryNode) => {
-	const community = getBinaryNodeChild(result, 'community')!
+	const community = getBinaryNodeChild(result, 'community') ?? getBinaryNodeChild(result, 'group')
+	if (!community) {
+		const errorNode = getBinaryNodeChild(result, 'error')
+		if (errorNode) {
+			const code = errorNode.attrs.code ? +errorNode.attrs.code : 500
+			const text = errorNode.attrs.text || 'community metadata query failed'
+			throw new Boom(text, { statusCode: code, data: errorNode })
+		}
+
+		throw new Boom('Invalid community metadata response: missing <community> or <group> node', { data: result })
+	}
+
 	const descChild = getBinaryNodeChild(community, 'description')
 	let desc: string | undefined
 	let descId: string | undefined
@@ -471,7 +484,7 @@ export const extractCommunityMetadata = (result: BinaryNode) => {
 			}
 		}),
 		ephemeralDuration: eph ? +eph : undefined,
-		addressingMode: getBinaryNodeChildString(community, 'addressing_mode')! as GroupMetadata['addressingMode']
+		addressingMode: community.attrs.addressing_mode === 'lid' ? WAMessageAddressingMode.LID : WAMessageAddressingMode.PN
 	}
 	return metadata
 }

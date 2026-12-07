@@ -50,9 +50,13 @@ describe('Identity Change Handling', () => {
 		jest.clearAllMocks()
 		mockValidateSession = jest.fn()
 		mockAssertSessions = jest.fn()
-		identityAssertDebounce = new NodeCache<boolean>({ stdTTL: 5, useClones: false })
+		identityAssertDebounce = new NodeCache<boolean>({ stdTTL: 5, useClones: false, checkperiod: 0 })
 		mockMeId = 'myuser@s.whatsapp.net'
 		mockMeLid = 'mylid@lid'
+	})
+
+	afterEach(() => {
+		identityAssertDebounce?.close()
 	})
 
 	describe('Core Checks', () => {

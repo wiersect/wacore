@@ -43,18 +43,57 @@ export const jidEncode = (user: string | number | null, server: JidServer, devic
 	return `${user || ''}${!!agent ? `_${agent}` : ''}${!!device ? `:${device}` : ''}@${server}`
 }
 
+const VALID_JID_SERVERS = new Set<string>([
+	's.whatsapp.net',
+	'c.us',
+	'g.us',
+	'broadcast',
+	'call',
+	'lid',
+	'newsletter',
+	'bot',
+	'hosted',
+	'hosted.lid',
+	'msgr',
+	'interop'
+])
+
 export const jidDecode = (jid: string | undefined): FullJid | undefined => {
 	// todo: investigate how to implement hosted ids in this case
-	const sepIdx = typeof jid === 'string' ? jid.indexOf('@') : -1
-	if (sepIdx < 0) {
+	if (typeof jid !== 'string' || /\s/.test(jid)) {
 		return undefined
 	}
 
-	const server = jid!.slice(sepIdx + 1)
-	const userCombined = jid!.slice(0, sepIdx)
+	const sepIdx = jid.indexOf('@')
+	if (sepIdx <= 0) {
+		return undefined
+	}
 
-	const [userAgent, device] = userCombined.split(':')
-	const [user, agent] = userAgent!.split('_')
+	const server = jid.slice(sepIdx + 1)
+	if (!VALID_JID_SERVERS.has(server)) {
+		return undefined
+	}
+
+	const userCombined = jid.slice(0, sepIdx)
+	const deviceParts = userCombined.split(':')
+	if (deviceParts.length > 2) {
+		return undefined
+	}
+
+	const [userAgent, device] = deviceParts
+	if (device !== undefined && !/^\d+$/.test(device)) {
+		return undefined
+	}
+
+	const agentParts = userAgent!.split('_')
+	if (agentParts.length > 2) {
+		return undefined
+	}
+
+	const [user, agent] = agentParts
+	if (!user || (agent !== undefined && !/^\d+$/.test(agent))) {
+		return undefined
+	}
 
 	let domainType = WAJIDDomains.WHATSAPP
 	if (server === 'lid') {
@@ -69,15 +108,19 @@ export const jidDecode = (jid: string | undefined): FullJid | undefined => {
 
 	return {
 		server: server as JidServer,
-		user: user!,
+		user,
 		domainType,
 		device: device ? +device : undefined
 	}
 }
 
 /** is the jid a user */
-export const areJidsSameUser = (jid1: string | undefined, jid2: string | undefined) =>
-	jidDecode(jid1)?.user === jidDecode(jid2)?.user
+export const areJidsSameUser = (jid1: string | undefined, jid2: string | undefined) => {
+	const u1 = jidDecode(jid1)?.user
+	const u2 = jidDecode(jid2)?.user
+	return Boolean(u1 && u2 && u1 === u2)
+}
+
 /** is the jid Meta AI */
 export const isJidMetaAI = (jid: string | undefined) => jid?.endsWith('@bot')
 /** is the jid a PN user */
@@ -114,6 +157,11 @@ export const jidNormalizedUser = (jid: string | undefined) => {
 export const transferDevice = (fromJid: string, toJid: string) => {
 	const fromDecoded = jidDecode(fromJid)
 	const deviceId = fromDecoded?.device || 0
-	const { server, user } = jidDecode(toJid)!
+	const toDecoded = jidDecode(toJid)
+	if (!toDecoded) {
+		return toJid
+	}
+
+	const { server, user } = toDecoded
 	return jidEncode(user, server, deviceId)
 }

@@ -1,6 +1,8 @@
 // Type-only import so we don't pull better-sqlite3 into the bundle
 // unconditionally. The runtime `import('better-sqlite3')` below remains lazy.
 import type BetterSqlite3Module from 'better-sqlite3'
+import { mkdirSync } from 'node:fs'
+import { dirname } from 'node:path'
 import { proto } from 'protococktail'
 import type { AuthenticationCreds, AuthenticationState, SignalDataSet, SignalDataTypeMap } from '../Types'
 import { initAuthCreds } from './auth-utils'
@@ -98,6 +100,10 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 		if (opts.database) {
 			db = opts.database
 		} else {
+			if (opts.dbPath && opts.dbPath !== ':memory:' && !opts.dbPath.startsWith('file:')) {
+				mkdirSync(dirname(opts.dbPath), { recursive: true })
+			}
+
 			const Database = await loadBetterSqlite3()
 			db = new Database(opts.dbPath)
 		}
@@ -106,6 +112,7 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 		// what SQLite recommends for read-heavy workloads with sporadic writes.
 		db.pragma('journal_mode = WAL')
 		db.pragma('synchronous = NORMAL')
+		db.pragma('busy_timeout = 5000')
 
 		db.exec(CREATE_SCHEMA_SQL)
 
@@ -119,8 +126,10 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 				'INSERT INTO signal_keys (type, id, value) VALUES (?, ?, ?) ON CONFLICT(type, id) DO UPDATE SET value = excluded.value'
 			),
 			keyDelete: db.prepare('DELETE FROM signal_keys WHERE type = ? AND id = ?'),
-			keyListIds: db.prepare('SELECT id FROM signal_keys WHERE type = ?'),
-			keyList: db.prepare('SELECT id, value FROM signal_keys WHERE type = ?'),
+			keyListIdsFirst: db.prepare('SELECT id FROM signal_keys WHERE type = ? ORDER BY id ASC LIMIT ?'),
+			keyListIdsPage: db.prepare('SELECT id FROM signal_keys WHERE type = ? AND id > ? ORDER BY id ASC LIMIT ?'),
+			keyListFirst: db.prepare('SELECT id, value FROM signal_keys WHERE type = ? ORDER BY id ASC LIMIT ?'),
+			keyListPage: db.prepare('SELECT id, value FROM signal_keys WHERE type = ? AND id > ? ORDER BY id ASC LIMIT ?'),
 			clearKeys: db.prepare('DELETE FROM signal_keys')
 		}
 
@@ -151,7 +160,7 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 				if (!bucket) continue
 				for (const id in bucket) {
 					const value = bucket[id]
-					if (value === null) {
+					if (value === null || value === undefined) {
 						stmts.keyDelete.run(type, id)
 					} else {
 						stmts.keyUpsert.run(type, id, JSON.stringify(value, BufferJSON.replacer))
@@ -172,7 +181,7 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 						for (const id of ids) {
 							const row = stmts.keySelect.get(type, id) as { value: string } | undefined
 							if (!row) continue
-							let value: any = JSON.parse(row.value, BufferJSON.reviver)
+							let value: unknown = JSON.parse(row.value, BufferJSON.reviver)
 							if (type === 'app-state-sync-key' && value) {
 								value = proto.Message.AppStateSyncKeyData.fromObject(value)
 							}
@@ -191,18 +200,56 @@ export async function useSqliteAuthState(opts: SqliteAuthStateOptions): Promise<
 					list: async function* <T extends keyof SignalDataTypeMap>(
 						type: T
 					): AsyncIterable<readonly [string, SignalDataTypeMap[T]]> {
-						for (const row of stmts.keyList.iterate(type) as Iterable<{ id: string; value: string }>) {
-							let value: any = JSON.parse(row.value, BufferJSON.reviver)
-							if (type === 'app-state-sync-key' && value) {
-								value = proto.Message.AppStateSyncKeyData.fromObject(value)
+						const pageSize = 250
+						let lastId: string | undefined
+						while (true) {
+							const rows = (
+								lastId === undefined
+									? stmts.keyListFirst.all(type, pageSize)
+									: stmts.keyListPage.all(type, lastId, pageSize)
+							) as { id: string; value: string }[]
+							if (rows.length === 0) {
+								break
 							}
 
-							yield [row.id, value as SignalDataTypeMap[T]] as const
+							for (const row of rows) {
+								let value: unknown = JSON.parse(row.value, BufferJSON.reviver)
+								if (type === 'app-state-sync-key' && value) {
+									value = proto.Message.AppStateSyncKeyData.fromObject(value)
+								}
+
+								yield [row.id, value as SignalDataTypeMap[T]] as const
+							}
+
+							if (rows.length < pageSize) {
+								break
+							}
+
+							lastId = rows[rows.length - 1]!.id
 						}
 					},
 					listIds: async function* <T extends keyof SignalDataTypeMap>(type: T): AsyncIterable<string> {
-						for (const row of stmts.keyListIds.iterate(type) as Iterable<{ id: string }>) {
-							yield row.id
+						const pageSize = 250
+						let lastId: string | undefined
+						while (true) {
+							const rows = (
+								lastId === undefined
+									? stmts.keyListIdsFirst.all(type, pageSize)
+									: stmts.keyListIdsPage.all(type, lastId, pageSize)
+							) as { id: string }[]
+							if (rows.length === 0) {
+								break
+							}
+
+							for (const row of rows) {
+								yield row.id
+							}
+
+							if (rows.length < pageSize) {
+								break
+							}
+
+							lastId = rows[rows.length - 1]!.id
 						}
 					}
 				}

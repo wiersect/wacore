@@ -82,12 +82,16 @@ export class USyncQuery {
 										const protocol = content.tag
 										const parser = protocolMap[protocol]
 										if (parser) {
-											return [protocol, parser(content)]
+											try {
+												return [protocol, parser(content)]
+											} catch {
+												return [protocol, null]
+											}
 										} else {
 											return [protocol, null]
 										}
 									})
-									.filter(([, b]) => b !== null) as [string, unknown][]
+									.filter(([, b]) => b !== null && b !== undefined) as [string, unknown][]
 							)
 						: {}
 					acc.push({ ...data, id })

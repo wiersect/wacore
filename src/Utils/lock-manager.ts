@@ -62,25 +62,50 @@ export const makeLockManager = (): LockManager => {
 		})
 	}
 
+	const acquireSingleLock = (key: string): Promise<() => void> => {
+		return new Promise<() => void>(resolveAcquired => {
+			void km.mutex(key, () => {
+				noteHeld(key)
+				return new Promise<void>(resolveRelease => {
+					let released = false
+					resolveAcquired(() => {
+						if (!released) {
+							released = true
+							noteReleased(key)
+							resolveRelease()
+						}
+					})
+				})
+			})
+		})
+	}
+
 	return {
 		withLock: (ref, work) => withSingleLock(refKey(ref), work),
-		withLocks<T>(refs: readonly LockRef[], work: () => Promise<T> | T): Promise<T> {
-			if (refs.length === 0) return Promise.resolve().then(work)
+		async withLocks<T>(refs: readonly LockRef[], work: () => Promise<T> | T): Promise<T> {
+			if (refs.length === 0) return work()
 
 			// De-duplicate and sort to enforce a global acquisition order across
 			// all callers — this is what prevents `withLocks([a, b])` from
 			// deadlocking against `withLocks([b, a])`.
 			const keys = [...new Set(refs.map(refKey))].sort()
-
-			// Acquire by recursive nesting — each level holds its own lock for the
-			// duration of the inner acquisitions and the final `work()` call. This
-			// is the natural shape over `runExclusive`-style mutexes.
-			const acquire = (i: number): Promise<T> => {
-				const key = keys[i]!
-				return withSingleLock(key, i === keys.length - 1 ? work : () => acquire(i + 1))
+			if (keys.length === 1) {
+				return withSingleLock(keys[0]!, work)
 			}
 
-			return acquire(0)
+			// Iterative acquisition keeps call stack O(1) even for large batch sizes.
+			const releases: Array<() => void> = []
+			try {
+				for (const key of keys) {
+					releases.push(await acquireSingleLock(key))
+				}
+
+				return await work()
+			} finally {
+				for (let i = releases.length - 1; i >= 0; i--) {
+					releases[i]!()
+				}
+			}
 		},
 		isLocked(ref: LockRef): boolean {
 			return heldCounts.has(refKey(ref))

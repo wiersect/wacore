@@ -13,6 +13,10 @@ const IV_LENGTH = 12
 
 /** Retained for consumers of the existing test helper export. */
 export const __testOnly_ivForCounter = (counter: number): Uint8Array => {
+	if (!Number.isInteger(counter) || counter < 0 || counter > 0xffffffff) {
+		throw new RangeError(`Noise IV counter out of uint32 range: ${counter}`)
+	}
+
 	const iv = new Uint8Array(IV_LENGTH)
 	new DataView(iv.buffer).setUint32(8, counter)
 	return iv

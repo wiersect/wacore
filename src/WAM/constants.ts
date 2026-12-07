@@ -22886,4 +22886,4 @@ export type EventInputType = {
 	}
 } & {}
 
-export type Value = number | null | string
+export type Value = number | boolean | null | string

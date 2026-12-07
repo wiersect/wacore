@@ -24,33 +24,113 @@ export type MediaInspectionResult = {
 
 const parseJpegDimensions = (buf: Buffer): { width: number; height: number } | undefined => {
 	let offset = 2
-	while (offset + 9 < buf.length) {
+	while (offset < buf.length) {
 		if (buf[offset] !== 0xff) {
 			break
 		}
 
-		const marker = buf[offset + 1]!
-		if (marker === 0xd9 || marker === 0xda) {
+		while (offset < buf.length && buf[offset] === 0xff) {
+			offset++
+		}
+
+		if (offset >= buf.length) {
 			break
 		}
 
-		const segmentLen = buf.readUInt16BE(offset + 2)
+		const marker = buf[offset]!
+		offset++
+
+		if (marker === 0xd9 || marker === 0xda || marker === 0x00) {
+			break
+		}
+
+		if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+			continue
+		}
+
+		if (offset + 2 > buf.length) {
+			break
+		}
+
+		const segmentLen = buf.readUInt16BE(offset)
 		if (segmentLen < 2) {
 			break
 		}
 
-		const isSof = marker >= 0xc0 && marker <= 0xc3 && marker !== 0xc4
-		if (isSof && offset + 9 <= buf.length) {
+		const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc
+		if (isSof && segmentLen >= 7 && offset + 7 <= buf.length) {
 			return {
-				height: buf.readUInt16BE(offset + 5),
-				width: buf.readUInt16BE(offset + 7)
+				height: buf.readUInt16BE(offset + 3),
+				width: buf.readUInt16BE(offset + 5)
 			}
 		}
 
-		offset += 2 + segmentLen
+		offset += segmentLen
 	}
 
 	return undefined
+}
+
+const isAnimatedPng = (buf: Buffer): boolean => {
+	let offset = 8
+	while (offset + 8 <= buf.length) {
+		const chunkLen = buf.readUInt32BE(offset)
+		const chunkType = buf.toString('ascii', offset + 4, offset + 8)
+		if (chunkType === 'acTL') {
+			return true
+		}
+
+		if (chunkType === 'IDAT' || chunkType === 'IEND') {
+			return false
+		}
+
+		const nextOffset = offset + 12 + chunkLen
+		if (nextOffset <= offset || nextOffset > buf.length) {
+			break
+		}
+
+		offset = nextOffset
+	}
+
+	return false
+}
+
+const inspectFtypBox = (buf: Buffer): MediaInspectionResult => {
+	const byteLength = buf.length
+	const majorBrand = buf.toString('ascii', 8, 12)
+	const boxSize = Math.min(byteLength, buf.readUInt32BE(0))
+	const compatBrands = new Set<string>()
+	for (let off = 16; off + 4 <= boxSize; off += 4) {
+		compatBrands.add(buf.toString('ascii', off, off + 4))
+	}
+
+	if (
+		majorBrand === 'avif' ||
+		majorBrand === 'avis' ||
+		(majorBrand === 'mif1' && (compatBrands.has('avif') || compatBrands.has('avis')))
+	) {
+		return { mimeType: 'image/avif', ext: 'avif', kind: 'image', byteLength }
+	}
+
+	if (majorBrand === 'heic' || majorBrand === 'heix' || majorBrand === 'mif1') {
+		return { mimeType: 'image/heic', ext: 'heic', kind: 'image', byteLength }
+	}
+
+	if (majorBrand === 'M4A ') {
+		return { mimeType: 'audio/mp4', ext: 'm4a', kind: 'audio', byteLength }
+	}
+
+	return { mimeType: 'video/mp4', ext: 'mp4', kind: 'video', byteLength }
+}
+
+const isMpegAudioSync = (buf: Buffer): boolean => {
+	if (buf.length < 3 || buf[0] !== 0xff || (buf[1]! & 0xe0) !== 0xe0) {
+		return false
+	}
+
+	const version = (buf[1]! >>> 3) & 0x03
+	const layer = (buf[1]! >>> 1) & 0x03
+	return version !== 1 && layer !== 0
 }
 
 const parseWebpInfo = (buf: Buffer): { width?: number; height?: number; isAnimated: boolean } => {
@@ -103,7 +183,7 @@ export const inspectMediaBuffer = (input: Buffer | Uint8Array): MediaInspectionR
 			byteLength,
 			width: buf.readUInt32BE(16),
 			height: buf.readUInt32BE(20),
-			isAnimated: buf.includes(Buffer.from('acTL', 'ascii'))
+			isAnimated: isAnimatedPng(buf)
 		}
 	}
 
@@ -151,13 +231,13 @@ export const inspectMediaBuffer = (input: Buffer | Uint8Array): MediaInspectionR
 		return { mimeType: 'audio/ogg', ext: 'ogg', kind: 'audio', byteLength }
 	}
 
-	// MP4 / ISO BMFF
+	// MP4 / ISO BMFF (HEIC, AVIF, M4A, MP4)
 	if (byteLength >= 12 && buf.toString('ascii', 4, 8) === 'ftyp') {
-		return { mimeType: 'video/mp4', ext: 'mp4', kind: 'video', byteLength }
+		return inspectFtypBox(buf)
 	}
 
 	// MP3
-	if (byteLength >= 3 && (buf.toString('ascii', 0, 3) === 'ID3' || (buf[0] === 0xff && (buf[1]! & 0xe0) === 0xe0))) {
+	if (byteLength >= 3 && (buf.toString('ascii', 0, 3) === 'ID3' || isMpegAudioSync(buf))) {
 		return { mimeType: 'audio/mpeg', ext: 'mp3', kind: 'audio', byteLength }
 	}
 

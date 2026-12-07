@@ -106,6 +106,18 @@ function updateIndex(version: [number, number, number]): boolean {
 	}
 }
 
+async function main(): Promise<void> {
+	console.log('Fetching latest WhatsApp Web version...')
+	const result = await requestWaWebVersion()
+
+	if (!result.version) {
+		throw new Error(
+			`Failed to fetch latest WhatsApp Web version (HTTP ${result.response.status} ${result.response.statusText})`
+		)
+	}
+
+	console.log(`Latest WhatsApp Web version: [${result.version.join(', ')}]\n`)
+
 	const updates = [
 		updateVersionJson('src/Defaults/wiersect-version.json', result.version),
 		updateVersionJson('src/Defaults/baileys-version.json', result.version),

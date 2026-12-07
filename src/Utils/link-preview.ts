@@ -14,6 +14,8 @@ const THUMBNAIL_WIDTH_PX = 192
 const MAX_PREVIEW_REDIRECTS = 5
 /** only the <head> matters for a preview; stop reading pages after this many bytes */
 const MAX_PREVIEW_HTML_BYTES = 2 * 1024 * 1024
+/** default cap on link preview thumbnail image size when fetchOpts.maxContentLength is omitted */
+const DEFAULT_MAX_PREVIEW_IMAGE_BYTES = 5 * 1024 * 1024
 
 /** Addresses a link preview must never reach: loopback, private, link-local and other non-public ranges */
 const NON_PUBLIC_ADDRESSES = new BlockList()
@@ -45,6 +47,8 @@ for (const [network, prefix] of [
 	['64:ff9b::', 96],
 	['64:ff9b:1::', 48],
 	['100::', 64],
+	// Teredo tunneling (embeds arbitrary IPv4 addresses)
+	['2001::', 32],
 	['2001:db8::', 32],
 	['3fff::', 20],
 	['2002::', 16],
@@ -213,6 +217,10 @@ const decodeBody = (res: http.IncomingMessage): Readable => {
 		.map(coding => coding.trim().toLowerCase())
 		.filter(coding => coding && coding !== 'identity')
 		.reverse()
+
+	if (codings.length > 2) {
+		throw new Boom('Too many content-encoding layers in link preview response', { statusCode: 415 })
+	}
 
 	let body: Readable = res
 	for (const coding of codings) {
@@ -411,7 +419,7 @@ const getCompressedJpegThumbnail = async (
 	credentialOrigin: string
 ) => {
 	const { body: unlimited } = await fetchPreviewResource(url, fetchOpts, credentialOrigin)
-	const body = limitBytes(unlimited, fetchOpts.maxContentLength)
+	const body = limitBytes(unlimited, fetchOpts.maxContentLength ?? DEFAULT_MAX_PREVIEW_IMAGE_BYTES)
 	const result = await extractImageThumb(body, thumbnailWidth)
 	return result
 }
@@ -483,7 +491,7 @@ export const getUrlInfo = async (
 				if (image && opts.uploadImage) {
 					const { body } = await fetchPreviewResource(image, opts.fetchOpts, pageOrigin)
 					const { imageMessage } = await prepareWAMessageMedia(
-						{ image: { stream: limitBytes(body, opts.fetchOpts.maxContentLength) } },
+						{ image: { stream: limitBytes(body, opts.fetchOpts.maxContentLength ?? DEFAULT_MAX_PREVIEW_IMAGE_BYTES) } },
 						{
 							upload: opts.uploadImage,
 							mediaTypeOverride: 'thumbnail-link',
@@ -505,7 +513,7 @@ export const getUrlInfo = async (
 			return urlInfo
 		}
 	} catch (error: any) {
-		if (!error.message.includes('receive a valid')) {
+		if (!error?.message?.includes('receive a valid')) {
 			throw error
 		}
 	}

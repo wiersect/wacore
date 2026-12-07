@@ -8,5 +8,5 @@ hooks:
     - "npm run changelog:update"
 
 npm:
-  publish: true
+  publish: false
   access: "public"

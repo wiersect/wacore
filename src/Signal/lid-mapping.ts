@@ -1,12 +1,21 @@
 import { LRUCache } from 'lru-cache'
 import type { LIDMapping, SignalKeyStoreWithTransaction } from '../Types'
 import type { ILogger } from '../Utils/logger'
-import { isHostedPnUser, isLidUser, isPnUser, jidDecode, jidNormalizedUser, WAJIDDomains } from '../WABinary'
+import {
+	isHostedLidUser,
+	isHostedPnUser,
+	isLidUser,
+	isPnUser,
+	jidDecode,
+	jidNormalizedUser,
+	WAJIDDomains
+} from '../WABinary'
 
 export class LIDMappingStore {
 	private readonly mappingCache = new LRUCache<string, string>({
-		ttl: 3 * 24 * 60 * 60 * 1000, // 7 days
-		ttlAutopurge: true,
+		max: 50_000,
+		ttl: 3 * 24 * 60 * 60 * 1000, // 3 days
+		ttlAutopurge: false,
 		updateAgeOnGet: true
 	})
 	private readonly keys: SignalKeyStoreWithTransaction
@@ -30,16 +39,26 @@ export class LIDMappingStore {
 	async storeLIDPNMappings(pairs: LIDMapping[]): Promise<void> {
 		if (pairs.length === 0) return
 
+		const isAnyLid = (jid: string) => isLidUser(jid) || isHostedLidUser(jid)
+		const isAnyPn = (jid: string) => isPnUser(jid) || isHostedPnUser(jid)
+
 		const validatedPairs: Array<{ pnUser: string; lidUser: string }> = []
 		for (const { lid, pn } of pairs) {
-			if (!((isLidUser(lid) && isPnUser(pn)) || (isPnUser(lid) && isLidUser(pn)))) {
+			let actualLid = lid
+			let actualPn = pn
+			if (isAnyLid(lid) && isAnyPn(pn)) {
+				// expected orientation
+			} else if (isAnyPn(lid) && isAnyLid(pn)) {
+				actualLid = pn
+				actualPn = lid
+			} else {
 				this.logger.warn(`Invalid LID-PN mapping: ${lid}, ${pn}`)
 				continue
 			}
 
-			const lidDecoded = jidDecode(lid)
-			const pnDecoded = jidDecode(pn)
-			if (!lidDecoded || !pnDecoded) continue
+			const lidDecoded = jidDecode(actualLid)
+			const pnDecoded = jidDecode(actualPn)
+			if (!lidDecoded?.user || !pnDecoded?.user) continue
 
 			validatedPairs.push({ pnUser: pnDecoded.user, lidUser: lidDecoded.user })
 		}
@@ -88,7 +107,16 @@ export class LIDMappingStore {
 
 		this.logger.trace({ pairMap }, `Storing ${Object.keys(pairMap).length} pn mappings`)
 
-		const batchData: { [key: string]: string } = {}
+		const batchData: { [key: string]: string | null } = {}
+		const staleReverseLids: string[] = []
+		for (const [pnUser, lidUser] of Object.entries(pairMap)) {
+			const previousLidUser = existingMappings.get(pnUser)
+			if (previousLidUser && previousLidUser !== lidUser) {
+				batchData[`${previousLidUser}_reverse`] = null
+				staleReverseLids.push(previousLidUser)
+			}
+		}
+
 		for (const [pnUser, lidUser] of Object.entries(pairMap)) {
 			batchData[pnUser] = lidUser
 			batchData[`${lidUser}_reverse`] = pnUser
@@ -99,6 +127,10 @@ export class LIDMappingStore {
 		}, 'lid-mapping')
 
 		// Update cache after successful DB write
+		for (const oldLidUser of staleReverseLids) {
+			this.mappingCache.delete(`lid:${oldLidUser}`)
+		}
+
 		for (const [pnUser, lidUser] of Object.entries(pairMap)) {
 			this.mappingCache.set(`pn:${pnUser}`, lidUser)
 			this.mappingCache.set(`lid:${lidUser}`, pnUser)
@@ -220,7 +252,15 @@ export class LIDMappingStore {
 					const lidUser = jidDecode(pair.lid)?.user
 					if (!lidUser) continue
 
-					for (const device of usyncFetch[pair.pn]!) {
+					let normalizedPairPn = jidNormalizedUser(pair.pn)
+					if (isHostedPnUser(normalizedPairPn)) {
+						normalizedPairPn = `${pnUser}@s.whatsapp.net`
+					}
+
+					const devices = usyncFetch[normalizedPairPn] ?? usyncFetch[pair.pn]
+					if (!devices) continue
+
+					for (const device of devices) {
 						const deviceSpecificLid = `${lidUser}${!!device ? `:${device}` : ``}@${device === 99 ? 'hosted.lid' : 'lid'}`
 
 						this.logger.trace(
@@ -268,16 +308,16 @@ export class LIDMappingStore {
 
 	private async _getPNsForLIDsImpl(lids: string[]): Promise<LIDMapping[] | null> {
 		const successfulPairs: { [_: string]: LIDMapping } = {}
-		const pending: Array<{ lid: string; lidUser: string; decoded: ReturnType<typeof jidDecode> }> = []
+		const pending: Array<{ lid: string; lidUser: string; decoded: NonNullable<ReturnType<typeof jidDecode>> }> = []
 
-		const addResolvedPair = (lid: string, decoded: ReturnType<typeof jidDecode>, pnUser: string) => {
+		const addResolvedPair = (lid: string, decoded: NonNullable<ReturnType<typeof jidDecode>>, pnUser: string) => {
 			if (!pnUser || typeof pnUser !== 'string') {
 				return false
 			}
 
-			const lidDevice = decoded!.device !== undefined ? decoded!.device : 0
-			const pnJid = `${pnUser}:${lidDevice}@${
-				decoded!.domainType === WAJIDDomains.HOSTED_LID ? 'hosted' : 's.whatsapp.net'
+			const deviceSuffix = decoded.device !== undefined ? `:${decoded.device}` : ''
+			const pnJid = `${pnUser}${deviceSuffix}@${
+				decoded.domainType === WAJIDDomains.HOSTED_LID ? 'hosted' : 's.whatsapp.net'
 			}`
 
 			this.logger.trace(`Found reverse mapping: ${lid} → ${pnJid}`)
@@ -286,7 +326,7 @@ export class LIDMappingStore {
 		}
 
 		for (const lid of lids) {
-			if (!isLidUser(lid)) continue
+			if (!isLidUser(lid) && !isHostedLidUser(lid)) continue
 
 			const decoded = jidDecode(lid)
 			if (!decoded) continue

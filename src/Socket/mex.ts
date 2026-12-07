@@ -36,12 +36,25 @@ export const executeWMexQuery = async <T>(
 	const result = await wMexQuery(variables, queryId, query, generateMessageTag)
 	const child = getBinaryNodeChild(result, 'result')
 	if (child?.content) {
-		const data = JSON.parse(child.content.toString())
+		let data: {
+			data?: Record<string, unknown>
+			errors?: Array<{ message?: string; extensions?: { error_code?: number | string } }>
+		}
+		try {
+			data = JSON.parse(child.content.toString())
+		} catch (error) {
+			throw new Boom('Failed to parse GraphQL server response', {
+				statusCode: 502,
+				data: { error, result }
+			})
+		}
 
-		if (data.errors && data.errors.length > 0) {
-			const errorMessages = data.errors.map((err: Error) => err.message || 'Unknown error').join(', ')
+		if (data?.errors && data.errors.length > 0) {
+			const errorMessages = data.errors.map(err => err.message || 'Unknown error').join(', ')
 			const firstError = data.errors[0]
-			const errorCode = firstError.extensions?.error_code || 400
+			const rawCode = Number(firstError?.extensions?.error_code)
+			const errorCode =
+				Number.isFinite(rawCode) && rawCode > 0 ? Math.min(599, Math.max(400, Math.trunc(rawCode))) : 400
 			throw new Boom(`GraphQL server error: ${errorMessages}`, { statusCode: errorCode, data: firstError })
 		}
 

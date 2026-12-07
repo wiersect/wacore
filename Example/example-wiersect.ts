@@ -9,6 +9,7 @@ import {
 	createWizardScene,
 	Filters,
 	moderationPlugin,
+	WIERSECT_VERSION,
 	type WizardContext
 } from '../src'
 
@@ -126,7 +127,7 @@ async function main() {
 			await client.presence.simulateTyping(ctx.chat, 300)
 
 			const sections = createSections()
-				.section('v3.0.0 Highlights', s =>
+				.section(`v${WIERSECT_VERSION} Highlights`, s =>
 					s
 						.row('Carousel Card', 'demo_carousel', 'Kartu geser interaktif')
 						.row('Daftar Command', 'demo_help', 'Auto-generated help menu')
@@ -134,7 +135,7 @@ async function main() {
 				.build()
 
 			const menu = createInteractive()
-				.title('@wiersect/wacore v3.0.0')
+				.title(`@wiersect/wacore v${WIERSECT_VERSION}`)
 				.body('Halo! Pilih fitur dari tombol interaktif di bawah ini:')
 				.footer('Powered by Wiersect Engine')
 				.quickReply('Ping ⚡', 'btn_ping')
@@ -151,16 +152,19 @@ async function main() {
 	})
 
 	client.router.action('demo_help', async ctx => {
-		await ctx.reply(client.router.generateHelpText('@wiersect/wacore v2 Commands'))
+		await ctx.reply(client.router.generateHelpText(`@wiersect/wacore v${WIERSECT_VERSION} Commands`))
 	})
 
 	client.router.action('demo_carousel', async ctx => {
 		const carousel = createCarousel()
-			.text('Katalog Platform @wiersect/wacore v2.1.0')
+			.text(`Katalog Platform @wiersect/wacore v${WIERSECT_VERSION}`)
 			.footer('Geser kartu ke samping')
 			.card(c => c.title('AES-256-GCM Vault').body('Sesi terenkripsi scrypt + AAD').quickReply('Ping', 'btn_ping'))
 			.card(c =>
-				c.title('Coordinators & Redis').body('Domain API + RESP2 Redis + Composite Auth').copy('Salin', '@wiersect/wacore')
+				c
+					.title('Coordinators & Redis')
+					.body('Domain API + RESP2 Redis + Composite Auth')
+					.copy('Salin', '@wiersect/wacore')
 			)
 
 		await client.messages.sendCarousel(ctx.chat, carousel, { quoted: ctx.raw })
@@ -190,7 +194,11 @@ async function main() {
 		{
 			description: 'Ubah gambar jadi stiker dengan EXIF Wiersect',
 			category: 'Media',
-			middlewares: [Filters.cooldown(3_000, ctx => ctx.reply('Tunggu sebentar sebelum buat stiker lagi.'))]
+			middlewares: [
+				Filters.cooldown(3_000, async ctx => {
+					await ctx.reply('Tunggu sebentar sebelum buat stiker lagi.')
+				})
+			]
 		}
 	)
 

@@ -1,3 +1,4 @@
+import { isIP } from 'node:net'
 import type { InboundFirewallGuard, OutboundFirewallGuard } from '../Inspector'
 import type { RouterContext, RouterMiddleware } from '../Router'
 import { extractMessageText } from '../Serializer'
@@ -119,19 +120,27 @@ export const maskPiiText = (text: string): PiiMaskResult => {
 		return '[REDACTED_JWT]'
 	})
 
-	// Luhn-validated credit/debit card numbers
-	masked = masked.replace(/\b(?:\d[ -]*?){13,19}\b/g, match => {
-		const digits = match.replace(/[^\d]/g, '')
-		if (passesLuhn(digits)) {
-			detections.push('payment_card')
-			return `[REDACTED_CARD_${digits.slice(-4)}]`
+	// Luhn-validated credit/debit card numbers (avoid matching WhatsApp JIDs or +phone numbers)
+	masked = masked.replace(
+		/(?<![+@\w])(?:\d{13,19}|(?:\d{4}[ -]){3}\d{1,4}|\d{4}[ -]\d{6}[ -]\d{5})(?![@\w])/g,
+		match => {
+			const digits = match.replace(/[^\d]/g, '')
+			if (passesLuhn(digits)) {
+				detections.push('payment_card')
+				return `[REDACTED_CARD_${digits.slice(-4)}]`
+			}
+
+			return match
+		}
+	)
+
+	// Emails (skip WhatsApp JID domains)
+	masked = masked.replace(/\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})\b/g, (match, domain: string) => {
+		const lowerDomain = domain.toLowerCase()
+		if (lowerDomain === 's.whatsapp.net' || lowerDomain === 'g.us' || lowerDomain === 'c.us') {
+			return match
 		}
 
-		return match
-	})
-
-	// Emails
-	masked = masked.replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, () => {
 		detections.push('email')
 		return '[REDACTED_EMAIL]'
 	})
@@ -141,24 +150,72 @@ export const maskPiiText = (text: string): PiiMaskResult => {
 
 const URL_REGEX = /https?:\/\/[^\s<>"']+/gi
 
+const countChar = (str: string, ch: string): number => {
+	let count = 0
+	for (let i = 0; i < str.length; i++) {
+		if (str[i] === ch) {
+			count++
+		}
+	}
+
+	return count
+}
+
+const trimUrlPunctuation = (raw: string): string => {
+	let url = raw
+	while (url.length > 0) {
+		const last = url[url.length - 1]
+		if (last && /[.,!?;:]/.test(last)) {
+			url = url.slice(0, -1)
+			continue
+		}
+
+		if (last === ')' && countChar(url, ')') > countChar(url, '(')) {
+			url = url.slice(0, -1)
+			continue
+		}
+
+		if (last === ']' && countChar(url, ']') > countChar(url, '[')) {
+			url = url.slice(0, -1)
+			continue
+		}
+
+		if (last === '}' && countChar(url, '}') > countChar(url, '{')) {
+			url = url.slice(0, -1)
+			continue
+		}
+
+		break
+	}
+
+	return url
+}
+
 /**
  * Inspects URLs inside WhatsApp messages for raw IP links, punycode homograph attacks (`xn--`),
- * `.apk` malware drops, and blocked domains.
+ * `.apk` malware drops, userinfo spoofing, and blocked domains.
  */
 export const analyzeUrls = (
 	text: string,
 	opts: { blockedDomains?: string[]; blockRawIp?: boolean; blockApkLinks?: boolean; blockPunycode?: boolean } = {}
 ): UrlAnalysisResult => {
-	const urls = text.match(URL_REGEX) ?? []
+	const urls = (text.match(URL_REGEX) ?? []).map(trimUrlPunctuation).filter(Boolean)
 	const threats: string[] = []
-	const blocked = new Set((opts.blockedDomains ?? []).map(d => d.toLowerCase()))
+	const blocked = new Set(
+		(opts.blockedDomains ?? []).map(d => d.trim().toLowerCase().replace(/\.+$/, '')).filter(Boolean)
+	)
 
 	for (const rawUrl of urls) {
 		try {
 			const parsed = new URL(rawUrl)
-			const host = parsed.hostname.toLowerCase()
+			const host = parsed.hostname.toLowerCase().replace(/\.+$/, '')
+			const unwrappedHost = host.replace(/^\[|\]$/g, '')
 
-			if (opts.blockRawIp !== false && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+			if (parsed.username || parsed.password) {
+				threats.push(`userinfo_spoof:${host}`)
+			}
+
+			if (opts.blockRawIp !== false && isIP(unwrappedHost) !== 0) {
 				threats.push(`raw_ip:${host}`)
 			}
 
@@ -166,7 +223,14 @@ export const analyzeUrls = (
 				threats.push(`punycode:${host}`)
 			}
 
-			if (opts.blockApkLinks !== false && parsed.pathname.toLowerCase().endsWith('.apk')) {
+			let decodedPath = parsed.pathname
+			try {
+				decodedPath = decodeURIComponent(parsed.pathname)
+			} catch {
+				// Keep raw pathname when percent-encoding is malformed
+			}
+
+			if (opts.blockApkLinks !== false && decodedPath.toLowerCase().endsWith('.apk')) {
 				threats.push(`apk_download:${host}`)
 			}
 
@@ -238,7 +302,14 @@ export class WiersectContentGuard {
 		}
 
 		for (const kw of this.opts.blockedKeywords ?? []) {
-			const matched = typeof kw === 'string' ? text.toLowerCase().includes(kw.toLowerCase()) : kw.test(text)
+			let matched: boolean
+			if (typeof kw === 'string') {
+				matched = text.toLowerCase().includes(kw.toLowerCase())
+			} else {
+				kw.lastIndex = 0
+				matched = kw.test(text)
+			}
+
 			if (matched) {
 				reasons.push(`blocked_keyword:${String(kw)}`)
 			}
@@ -265,6 +336,10 @@ export class WiersectContentGuard {
 				return
 			}
 
+			if (this.opts.maskPii) {
+				ctx.text = report.sanitizedText
+			}
+
 			await next()
 		}
 	}
@@ -283,12 +358,20 @@ export class WiersectContentGuard {
 
 	toOutboundFirewall(): OutboundFirewallGuard {
 		return ({ content }) => {
-			const text = 'text' in content && typeof content.text === 'string' ? content.text : ''
-			if (!text) {
+			const record = content as Record<string, unknown>
+			const parts: string[] = []
+			for (const field of ['text', 'caption', 'title', 'footer']) {
+				const val = record[field]
+				if (typeof val === 'string' && val.length > 0) {
+					parts.push(val)
+				}
+			}
+
+			if (parts.length === 0) {
 				return true
 			}
 
-			const report = this.inspect(text)
+			const report = this.inspect(parts.join('\n'))
 			return report.safe ? true : { allowed: false, reason: report.reasons.join('; ') }
 		}
 	}

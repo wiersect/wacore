@@ -25,10 +25,12 @@ export type SmartReconnectOptions = {
 
 /**
  * Smart reconnect policy for `@wiersect/wacore`:
- * - Reconnects immediately (`0ms`) on `515` (`restartRequired`, e.g. right after pairing).
  * - Stops permanently on local disconnect (`disconnect()`/`logout()`), fatal codes (`401`, `403`, `440`, `411`),
- *   unpaired sessions, or after exceeding `maxAttempts`.
- * - Uses capped exponential backoff + random jitter for transient drops.
+ *   or after exceeding `maxAttempts`.
+ * - Reconnects immediately (`0ms`) on the first `515` (`restartRequired`, e.g. right after pairing),
+ *   and falls back to capped exponential backoff on repeated `515` restarts.
+ * - Uses capped exponential backoff + random jitter (clamped to `maxDelayMs`) for transient drops,
+ *   including unpaired sessions up to `maxAttempts`.
  */
 export const createSmartReconnectPolicy = (options: SmartReconnectOptions = {}): ReconnectPolicy => {
 	const maxAttempts = Math.max(1, options.maxAttempts ?? 15)
@@ -37,14 +39,8 @@ export const createSmartReconnectPolicy = (options: SmartReconnectOptions = {}):
 	const jitterMs = Math.max(0, options.jitterMs ?? 300)
 
 	return (context: ReconnectContext): number | false => {
-		if (context.statusCode === DisconnectReason.restartRequired) {
-			options.onReconnectAttempt?.({ ...context, delayMs: 0 })
-			return 0
-		}
-
 		if (
 			context.initiatedBy === 'local' ||
-			!context.isLoggedIn ||
 			(context.statusCode !== undefined && FATAL_CODES.has(context.statusCode)) ||
 			context.attempt > maxAttempts
 		) {
@@ -52,10 +48,15 @@ export const createSmartReconnectPolicy = (options: SmartReconnectOptions = {}):
 			return false
 		}
 
+		if (context.statusCode === DisconnectReason.restartRequired && context.attempt <= 1) {
+			options.onReconnectAttempt?.({ ...context, delayMs: 0 })
+			return 0
+		}
+
 		const exponent = Math.min(Math.max(context.attempt - 1, 0), 8)
 		const backoff = Math.min(maxDelayMs, baseDelayMs * 2 ** exponent)
 		const jitter = jitterMs > 0 ? Math.floor(Math.random() * (jitterMs + 1)) : 0
-		const delayMs = backoff + jitter
+		const delayMs = Math.min(maxDelayMs, backoff + jitter)
 
 		options.onReconnectAttempt?.({ ...context, delayMs })
 		return delayMs

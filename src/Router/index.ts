@@ -14,7 +14,7 @@ export type RouterContext = SerializedMessage & {
 
 export type RouterNext = () => Promise<void>
 export type RouterMiddleware = (ctx: RouterContext, next: RouterNext) => void | Promise<void>
-export type RouterHandler = (ctx: RouterContext) => void | Promise<void>
+export type RouterHandler = (ctx: RouterContext) => unknown
 export type RouterErrorHandler = (error: unknown, ctx: RouterContext) => void | Promise<void>
 
 export type CommandMetadata = {
@@ -111,12 +111,18 @@ export const Filters = {
 
 	cooldown: (
 		durationMs: number,
-		onCooldown?: (ctx: RouterContext, remainingMs: number) => void | Promise<void>
+		onCooldown?: (ctx: RouterContext, remainingMs: number) => unknown
 	): RouterMiddleware => {
 		const timestamps = new Map<string, number>()
 		return async (ctx, next) => {
-			const key = `${ctx.sender}:${ctx.command ?? ctx.buttonId ?? 'msg'}`
 			const now = Date.now()
+			for (const [k, ts] of timestamps) {
+				if (now - ts >= durationMs) {
+					timestamps.delete(k)
+				}
+			}
+
+			const key = `${ctx.sender}:${ctx.command ?? ctx.buttonId ?? 'msg'}`
 			const last = timestamps.get(key)
 			if (last !== undefined && now - last < durationMs) {
 				await onCooldown?.(ctx, durationMs - (now - last))
@@ -336,8 +342,14 @@ export class WiersectRouter {
 		}
 
 		const trimmedText = serialized.text.trim()
+		const compareText = this.caseSensitive ? trimmedText : trimmedText.toLowerCase()
 		for (const prefix of this.prefixes) {
-			if (prefix && trimmedText.startsWith(prefix)) {
+			if (!prefix) {
+				continue
+			}
+
+			const comparePrefix = this.caseSensitive ? prefix : prefix.toLowerCase()
+			if (compareText.startsWith(comparePrefix)) {
 				const withoutPrefix = trimmedText.slice(prefix.length).trim()
 				if (withoutPrefix) {
 					const parts = withoutPrefix.split(/\s+/)
@@ -364,6 +376,7 @@ export class WiersectRouter {
 							return
 						}
 					} else {
+						route.matcher.lastIndex = 0
 						const match = route.matcher.exec(ctx.buttonId)
 						if (match) {
 							ctx.match = match
@@ -380,8 +393,8 @@ export class WiersectRouter {
 				const lookup = this.caseSensitive ? ctx.command : ctx.command.toLowerCase()
 				for (const entry of this.commands) {
 					if (entry.names.has(lookup)) {
-						handled = true
 						await runPipeline(entry.middlewares, ctx, async () => {
+							handled = true
 							await entry.handler(ctx)
 						})
 						return
@@ -402,6 +415,7 @@ export class WiersectRouter {
 							return
 						}
 					} else {
+						route.matcher.lastIndex = 0
 						const match = route.matcher.exec(trimmedText)
 						if (match) {
 							ctx.match = match

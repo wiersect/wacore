@@ -59,12 +59,12 @@ export const renderWiersectDashboardHtml = (snap: DashboardSnapshot): string => 
 		.slice(0, 10)
 		.map(
 			job =>
-				`<tr><td><code>${escapeHtml(job.id)}</code></td><td>${escapeHtml(job.jid)}</td><td>${escapeHtml(job.lastError ?? '-')}</td><td><button class="btn-sm" onclick="retryJob('${escapeHtml(job.id)}')">Retry</button></td></tr>`
+				`<tr><td><code>${escapeHtml(job.id)}</code></td><td>${escapeHtml(job.jid)}</td><td>${escapeHtml(job.lastError ?? '-')}</td><td><button class="btn-sm js-retry-btn" data-job-id="${escapeHtml(job.id)}">Retry</button></td></tr>`
 		)
 		.join('')
 
 	const qrCardHtml = snap.qrSvg
-		? `<div class="card" style="margin-bottom:16px;text-align:center"><h3 style="margin-top:0">Scan Pairing QR</h3><div style="display:inline-block;background:#fff;padding:12px;border-radius:10px">${snap.qrSvg}</div><div style="font-size:12px;color:var(--muted);margin-top:8px">Endpoints: <code>/qr.svg</code> · <code>/qr.png</code></div></div>`
+		? `<div class="card" style="margin-bottom:16px;text-align:center"><h3 style="margin-top:0">Scan Pairing QR</h3><div style="display:inline-block;background:#fff;padding:12px;border-radius:10px"><img src="/qr.svg${escapeHtml(tokenParam)}" alt="Pairing QR" style="display:block;max-width:260px;height:auto" /></div><div style="font-size:12px;color:var(--muted);margin-top:8px">Endpoints: <code>/qr.svg</code> · <code>/qr.png</code></div></div>`
 		: ''
 
 	return `<!doctype html>
@@ -123,7 +123,7 @@ th{color:var(--muted);font-weight:600;}
       <input id="jid" placeholder="6281234567890@s.whatsapp.net" />
       <label class="kpi-label">Text</label>
       <textarea id="txt" rows="3" placeholder="Hello from @wiersect/wacore dashboard!"></textarea>
-      <button onclick="sendQuick()">Send Text</button>
+      <button id="send-btn" type="button">Send Text</button>
       <span id="send-res" style="margin-left:10px;font-size:13px;color:var(--muted)"></span>
     </div>
     <div class="card">
@@ -145,16 +145,23 @@ th{color:var(--muted);font-weight:600;}
   </div>
 </div>
 <script>
-const tokenQuery = ${JSON.stringify(tokenParam)};
+const tokenQuery = ${JSON.stringify(tokenParam).replace(/</g, '\\u003c')};
 const logEl = document.getElementById('sse-log');
+function appendLog(kind, data) {
+  if (!logEl) return;
+  const row = document.createElement('div');
+  row.textContent = new Date().toISOString() + (kind ? ' [' + kind + '] ' : ' ') + data;
+  logEl.prepend(row);
+  while (logEl.children.length > 200) {
+    logEl.lastElementChild.remove();
+  }
+}
 try {
   const es = new EventSource('/events' + tokenQuery);
-  es.onmessage = (ev) => {
-    const row = document.createElement('div');
-    row.textContent = new Date().toISOString() + ' ' + ev.data;
-    logEl.prepend(row);
-  };
-  es.addEventListener('ready', () => { logEl.textContent = 'Connected to live SSE stream.\\n'; });
+  es.addEventListener('message', (ev) => appendLog('message', ev.data));
+  es.addEventListener('connection.update', (ev) => appendLog('connection.update', ev.data));
+  es.addEventListener('call', (ev) => appendLog('call', ev.data));
+  es.addEventListener('ready', () => { if (logEl) logEl.textContent = 'Connected to live SSE stream.\\n'; });
 } catch {}
 async function sendQuick() {
   const jid = document.getElementById('jid').value.trim();
@@ -174,6 +181,17 @@ async function retryJob(id) {
   });
   location.reload();
 }
+const sendBtn = document.getElementById('send-btn');
+if (sendBtn) {
+  sendBtn.addEventListener('click', () => { void sendQuick(); });
+}
+document.addEventListener('click', (ev) => {
+  const target = ev.target;
+  const btn = target && target.closest ? target.closest('.js-retry-btn') : null;
+  if (btn && btn.dataset && btn.dataset.jobId) {
+    void retryJob(btn.dataset.jobId);
+  }
+});
 </script>
 </body>
 </html>`
@@ -207,7 +225,11 @@ export class WiersectSseHub {
 			return
 		}
 
-		const frame = `event: ${event}\ndata: ${JSON.stringify({ event, timestamp: Date.now(), data })}\n\n`
+		const safeEvent = event.replace(/[\r\n]+/g, ' ').trim() || 'message'
+		const frame = `event: ${safeEvent}\ndata: ${JSON.stringify(
+			{ event: safeEvent, timestamp: Date.now(), data },
+			(_key, value: unknown) => (typeof value === 'bigint' ? value.toString() : value)
+		)}\n\n`
 		for (const client of this.clients) {
 			try {
 				client.write(frame)

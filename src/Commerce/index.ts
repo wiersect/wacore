@@ -2,6 +2,7 @@ import { Boom } from '@hapi/boom'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createCarousel, createInteractive } from '../Interactive'
 import type { AnyRegularMessageContent } from '../Types'
+import { jidNormalizedUser } from '../WABinary'
 
 export type CommerceProduct = {
 	id: string
@@ -59,6 +60,41 @@ type StoredCart = {
 	expiresAt: number
 }
 
+const ZERO_DECIMAL_CURRENCIES = new Set([
+	'BIF',
+	'CLP',
+	'DJF',
+	'GNF',
+	'IDR',
+	'JPY',
+	'KMF',
+	'KRW',
+	'MGA',
+	'PYG',
+	'RWF',
+	'UGX',
+	'VND',
+	'VUV',
+	'XAF',
+	'XOF',
+	'XPF'
+])
+
+const normJid = (jid: string): string => jidNormalizedUser(jid) || jid
+
+const getCurrencyFactor = (currency: string): number => (ZERO_DECIMAL_CURRENCIES.has(currency.toUpperCase()) ? 1 : 100)
+
+const roundMoney = (amount: number, currency: string): number => {
+	const factor = getCurrencyFactor(currency)
+	return Math.round((amount + Number.EPSILON) * factor) / factor
+}
+
+const assertNonNegativeFinite = (value: number, label: string): void => {
+	if (!Number.isFinite(value) || value < 0) {
+		throw new Boom(`Invalid ${label}: must be a finite non-negative number`, { statusCode: 400 })
+	}
+}
+
 /**
  * Formats a numeric price cleanly for WhatsApp receipts and catalogs.
  */
@@ -67,7 +103,7 @@ export const formatCurrency = (amount: number, currency = 'IDR', locale = 'id-ID
 		return new Intl.NumberFormat(locale, {
 			style: 'currency',
 			currency,
-			maximumFractionDigits: currency === 'IDR' ? 0 : 2
+			maximumFractionDigits: ZERO_DECIMAL_CURRENCIES.has(currency.toUpperCase()) ? 0 : 2
 		}).format(amount)
 	} catch {
 		return `${currency} ${amount.toLocaleString('en-US')}`
@@ -87,12 +123,25 @@ export class WiersectCartManager {
 	private readonly ttlMs: number
 
 	constructor(options: CartManagerOptions = {}) {
+		if (options.taxRate !== undefined) {
+			assertNonNegativeFinite(options.taxRate, 'taxRate')
+		}
+
+		if (options.ttlMs !== undefined) {
+			assertNonNegativeFinite(options.ttlMs, 'ttlMs')
+		}
+
 		this.currency = options.currency ?? 'IDR'
-		this.taxRate = Math.max(0, options.taxRate ?? 0)
+		this.taxRate = options.taxRate ?? 0
 		this.ttlMs = Math.max(5_000, options.ttlMs ?? 3_600_000)
 	}
 
 	registerProduct(product: CommerceProduct): this {
+		assertNonNegativeFinite(product.price, 'product price')
+		if (product.stock !== undefined) {
+			assertNonNegativeFinite(product.stock, 'product stock')
+		}
+
 		this.products.set(product.id, { ...product, currency: product.currency ?? this.currency })
 		return this
 	}
@@ -107,65 +156,94 @@ export class WiersectCartManager {
 	}
 
 	registerDiscount(rule: DiscountRule): this {
+		assertNonNegativeFinite(rule.value, 'discount value')
+		if (rule.minSubtotal !== undefined) {
+			assertNonNegativeFinite(rule.minSubtotal, 'discount minSubtotal')
+		}
+
 		this.discounts.set(rule.code.trim().toUpperCase(), { ...rule, code: rule.code.trim().toUpperCase() })
 		return this
 	}
 
 	private getOrCreateCart(jid: string, now = Date.now()): StoredCart {
-		const existing = this.carts.get(jid)
+		const key = normJid(jid)
+		const existing = this.carts.get(key)
 		if (existing && existing.expiresAt > now) {
 			existing.expiresAt = now + this.ttlMs
 			return existing
 		}
 
 		const fresh: StoredCart = { items: new Map(), expiresAt: now + this.ttlMs }
-		this.carts.set(jid, fresh)
+		this.carts.set(key, fresh)
 		return fresh
 	}
 
 	addItem(jid: string, productOrId: string | CommerceProduct, quantity = 1): CartSummary {
+		if (!Number.isFinite(quantity) || Math.floor(quantity) < 1) {
+			throw new Boom('Invalid quantity: must be a finite integer >= 1', { statusCode: 400 })
+		}
+
 		const product = typeof productOrId === 'string' ? this.products.get(productOrId) : productOrId
 		if (!product) {
 			throw new Boom(`Product not found: ${String(productOrId)}`, { statusCode: 404 })
 		}
 
-		const qty = Math.max(1, Math.floor(quantity))
-		const cart = this.getOrCreateCart(jid)
+		assertNonNegativeFinite(product.price, 'product price')
+		const liveProduct = this.products.get(product.id) ?? product
+		if (liveProduct.stock !== undefined) {
+			assertNonNegativeFinite(liveProduct.stock, 'product stock')
+		}
+
+		const key = normJid(jid)
+		const qty = Math.floor(quantity)
+		const cart = this.getOrCreateCart(key)
 		const prev = cart.items.get(product.id)
 		const nextQty = (prev?.quantity ?? 0) + qty
 
-		if (product.stock !== undefined && nextQty > product.stock) {
-			throw new Boom(`Insufficient stock for "${product.name}" (available: ${product.stock})`, { statusCode: 400 })
+		if (liveProduct.stock !== undefined && nextQty > liveProduct.stock) {
+			throw new Boom(`Insufficient stock for "${product.name}" (available: ${liveProduct.stock})`, { statusCode: 400 })
 		}
 
-		cart.items.set(product.id, { product, quantity: nextQty })
-		return this.getSummary(jid)
+		cart.items.set(product.id, { product: liveProduct, quantity: nextQty })
+		return this.getSummary(key)
 	}
 
 	setQuantity(jid: string, productId: string, quantity: number): CartSummary {
-		const cart = this.getOrCreateCart(jid)
+		if (!Number.isFinite(quantity)) {
+			throw new Boom('Invalid quantity: must be a finite number', { statusCode: 400 })
+		}
+
+		const key = normJid(jid)
+		const cart = this.getOrCreateCart(key)
 		const entry = cart.items.get(productId)
 		if (!entry) {
-			return this.getSummary(jid)
+			return this.getSummary(key)
 		}
 
-		if (quantity <= 0) {
+		const qty = Math.floor(quantity)
+		if (qty <= 0) {
 			cart.items.delete(productId)
 		} else {
-			entry.quantity = Math.floor(quantity)
+			const liveStock = this.products.get(productId)?.stock ?? entry.product.stock
+			if (liveStock !== undefined && qty > liveStock) {
+				throw new Boom(`Insufficient stock for "${entry.product.name}" (available: ${liveStock})`, { statusCode: 400 })
+			}
+
+			entry.quantity = qty
 		}
 
-		return this.getSummary(jid)
+		return this.getSummary(key)
 	}
 
 	removeItem(jid: string, productId: string): CartSummary {
-		const cart = this.carts.get(jid)
+		const key = normJid(jid)
+		const cart = this.carts.get(key)
 		cart?.items.delete(productId)
-		return this.getSummary(jid)
+		return this.getSummary(key)
 	}
 
 	clearCart(jid: string): void {
-		this.carts.delete(jid)
+		this.carts.delete(normJid(jid))
 	}
 
 	applyDiscount(jid: string, code: string): CartSummary {
@@ -175,17 +253,19 @@ export class WiersectCartManager {
 			throw new Boom(`Invalid discount code: "${code}"`, { statusCode: 400 })
 		}
 
-		const cart = this.getOrCreateCart(jid)
+		const key = normJid(jid)
+		const cart = this.getOrCreateCart(key)
 		cart.discountCode = normalized
-		return this.getSummary(jid)
+		return this.getSummary(key)
 	}
 
 	getSummary(jid: string, now = Date.now()): CartSummary {
-		const cart = this.carts.get(jid)
+		const key = normJid(jid)
+		const cart = this.carts.get(key)
 		if (!cart || cart.expiresAt <= now) {
-			this.carts.delete(jid)
+			this.carts.delete(key)
 			return {
-				customerJid: jid,
+				customerJid: key,
 				currency: this.currency,
 				items: [],
 				subtotal: 0,
@@ -199,9 +279,9 @@ export class WiersectCartManager {
 		const items: CartItem[] = []
 		let subtotal = 0
 		for (const { product, quantity } of cart.items.values()) {
-			const lineTotal = product.price * quantity
-			subtotal += lineTotal
-			items.push({ product, quantity, subtotal: lineTotal })
+			const lineTotal = roundMoney(product.price * quantity, this.currency)
+			subtotal = roundMoney(subtotal + lineTotal, this.currency)
+			items.push({ product: { ...product }, quantity, subtotal: lineTotal })
 		}
 
 		let discountAmount = 0
@@ -212,17 +292,17 @@ export class WiersectCartManager {
 				appliedCode = rule.code
 				discountAmount =
 					rule.type === 'percent'
-						? Math.round((subtotal * Math.min(100, rule.value)) / 100)
-						: Math.min(subtotal, rule.value)
+						? roundMoney((subtotal * Math.min(100, rule.value)) / 100, this.currency)
+						: roundMoney(Math.min(subtotal, rule.value), this.currency)
 			}
 		}
 
-		const taxable = Math.max(0, subtotal - discountAmount)
-		const taxAmount = Math.round(taxable * this.taxRate)
-		const total = taxable + taxAmount
+		const taxable = roundMoney(Math.max(0, subtotal - discountAmount), this.currency)
+		const taxAmount = roundMoney(taxable * this.taxRate, this.currency)
+		const total = roundMoney(taxable + taxAmount, this.currency)
 
 		return {
-			customerJid: jid,
+			customerJid: key,
 			currency: this.currency,
 			items,
 			subtotal,
@@ -235,12 +315,36 @@ export class WiersectCartManager {
 	}
 
 	checkout(jid: string): CommerceOrder {
-		const summary = this.getSummary(jid)
+		const key = normJid(jid)
+		const summary = this.getSummary(key)
 		if (summary.items.length === 0) {
 			throw new Boom('Cannot checkout an empty cart', { statusCode: 400 })
 		}
 
-		const orderId = `ORD-${randomBytes(4).toString('hex').toUpperCase()}`
+		// Phase 1: Re-validate live stock for all items before mutating inventory
+		for (const item of summary.items) {
+			const currentProduct = this.products.get(item.product.id)
+			const available = currentProduct?.stock ?? item.product.stock
+			if (available !== undefined && item.quantity > available) {
+				throw new Boom(`Insufficient stock for "${item.product.name}" (available: ${available})`, {
+					statusCode: 400
+				})
+			}
+		}
+
+		// Phase 2: Atomically deduct stock for registered products
+		for (const item of summary.items) {
+			const currentProduct = this.products.get(item.product.id)
+			if (currentProduct?.stock !== undefined) {
+				currentProduct.stock -= item.quantity
+			}
+		}
+
+		let orderId: string
+		do {
+			orderId = `ORD-${randomBytes(4).toString('hex').toUpperCase()}`
+		} while (this.orders.has(orderId))
+
 		const order: CommerceOrder = {
 			...summary,
 			orderId,
@@ -248,7 +352,7 @@ export class WiersectCartManager {
 			createdAt: Date.now()
 		}
 		this.orders.set(orderId, order)
-		this.carts.delete(jid)
+		this.carts.delete(key)
 		return order
 	}
 
@@ -260,6 +364,16 @@ export class WiersectCartManager {
 		const order = this.orders.get(orderId)
 		if (!order) {
 			return undefined
+		}
+
+		const prevStatus = order.status
+		if (status === 'cancelled' && (prevStatus === 'pending' || prevStatus === 'paid')) {
+			for (const item of order.items) {
+				const currentProduct = this.products.get(item.product.id)
+				if (currentProduct?.stock !== undefined) {
+					currentProduct.stock += item.quantity
+				}
+			}
 		}
 
 		order.status = status
@@ -383,7 +497,8 @@ export const verifyPaymentSignature = (opts: {
 	const algo = opts.algorithm ?? 'sha256'
 	const enc = opts.encoding ?? 'hex'
 	const expected = createHmac(algo, opts.secret).update(opts.payload).digest(enc)
-	const provided = opts.signature.replace(/^sha(?:256|512)=/i, '').trim()
+	const stripped = opts.signature.replace(/^sha(?:256|512)=/i, '').trim()
+	const provided = enc === 'hex' ? stripped.toLowerCase() : stripped
 	const bufA = Buffer.from(expected, 'utf8')
 	const bufB = Buffer.from(provided, 'utf8')
 	if (bufA.length !== bufB.length) {

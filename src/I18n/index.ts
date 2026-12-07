@@ -37,11 +37,19 @@ const CALLING_PREFIX_LOCALES: Array<[string, string]> = [
 	['7', 'ru']
 ]
 
+const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key)
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 /**
  * Infers an ISO 639-1 language code from a WhatsApp JID's ITU country dialing prefix.
  */
 export const detectLocaleFromJid = (jid: string, fallback = 'en'): string => {
-	const user = (jidDecode(jid)?.user ?? jid.split('@')[0] ?? '').replace(/[^\d]/g, '')
+	const decoded = jidDecode(jid)
+	if (decoded && decoded.server !== 's.whatsapp.net' && decoded.server !== 'c.us' && decoded.server !== 'hosted') {
+		return fallback
+	}
+
+	const user = (decoded?.user ?? jid.split('@')[0] ?? '').replace(/[^\d]/g, '')
 	if (!user) {
 		return fallback
 	}
@@ -62,7 +70,11 @@ const lookupKey = (dict: TranslationDictionary | undefined, key: string): Transl
 
 	let cur: TranslationValue | undefined = dict
 	for (const seg of key.split('.')) {
-		if (cur && typeof cur === 'object' && seg in cur) {
+		if (FORBIDDEN_KEYS.has(seg)) {
+			return undefined
+		}
+
+		if (cur && typeof cur === 'object' && hasOwn(cur, seg)) {
 			cur = (cur as Record<string, TranslationValue>)[seg]
 		} else {
 			return undefined
@@ -73,11 +85,20 @@ const lookupKey = (dict: TranslationDictionary | undefined, key: string): Transl
 }
 
 const isPluralForms = (val: TranslationValue | undefined): val is PluralForms => {
-	return Boolean(val && typeof val === 'object' && 'one' in val && 'other' in val)
+	return Boolean(
+		val &&
+		typeof val === 'object' &&
+		hasOwn(val, 'one') &&
+		hasOwn(val, 'other') &&
+		typeof (val as Record<string, unknown>).one === 'string' &&
+		typeof (val as Record<string, unknown>).other === 'string'
+	)
 }
 
 const interpolate = (template: string, params: Record<string, string | number>): string => {
-	return template.replace(/\{(\w+)\}/g, (_m, k: string) => (k in params ? String(params[k]) : `{${k}}`))
+	return template.replace(/\{(\w+)\}/g, (_m, k: string) =>
+		!FORBIDDEN_KEYS.has(k) && hasOwn(params, k) ? String(params[k]) : `{${k}}`
+	)
 }
 
 /**
@@ -105,21 +126,40 @@ export class WiersectI18n {
 		this.userLocales.set(jidNormalizedUser(jid) || jid, locale.toLowerCase())
 	}
 
-	resolveLocale(jid: string): string {
+	resolveLocale(jid: string, fallbackJid?: string): string {
 		const norm = jidNormalizedUser(jid) || jid
 		const explicit = this.userLocales.get(norm)
 		if (explicit && this.locales.has(explicit)) {
 			return explicit
 		}
 
-		const detected = detectLocaleFromJid(norm, this.defaultLocale)
-		return this.locales.has(detected) ? detected : this.defaultLocale
+		if (fallbackJid) {
+			const normAlt = jidNormalizedUser(fallbackJid) || fallbackJid
+			const explicitAlt = this.userLocales.get(normAlt)
+			if (explicitAlt && this.locales.has(explicitAlt)) {
+				return explicitAlt
+			}
+		}
+
+		const detected = detectLocaleFromJid(norm, '')
+		if (detected && this.locales.has(detected)) {
+			return detected
+		}
+
+		if (fallbackJid) {
+			const altDetected = detectLocaleFromJid(jidNormalizedUser(fallbackJid) || fallbackJid, '')
+			if (altDetected && this.locales.has(altDetected)) {
+				return altDetected
+			}
+		}
+
+		return this.defaultLocale
 	}
 
 	t(key: string, params: Record<string, string | number> = {}, locale = this.defaultLocale): string {
 		const target = locale.toLowerCase()
 		const entry = lookupKey(this.locales.get(target), key) ?? lookupKey(this.locales.get(this.defaultLocale), key)
-		if (!entry) {
+		if (entry === undefined) {
 			return key
 		}
 
@@ -128,9 +168,10 @@ export class WiersectI18n {
 		}
 
 		if (isPluralForms(entry)) {
-			const count = Number(params.count ?? 0)
+			const rawCount = Number(params.count ?? 0)
+			const count = Number.isFinite(rawCount) ? rawCount : 0
 			const form = count === 0 && entry.zero !== undefined ? entry.zero : count === 1 ? entry.one : entry.other
-			return interpolate(form, params)
+			return interpolate(form, { ...params, count })
 		}
 
 		return key
@@ -143,7 +184,9 @@ export class WiersectI18n {
 
 	middleware(): RouterMiddleware {
 		return async (ctx, next) => {
-			const locale = this.resolveLocale(ctx.sender)
+			const senderServer = jidDecode(ctx.sender)?.server
+			const fallbackJid = senderServer === 'lid' || senderServer === 'hosted.lid' ? ctx.senderAlt : undefined
+			const locale = this.resolveLocale(ctx.sender, fallbackJid)
 			ctx.state.locale = locale
 			ctx.state.t = (key: string, params?: Record<string, string | number>) => this.t(key, params, locale)
 			await next()

@@ -1,5 +1,6 @@
 import { proto } from 'protococktail'
 import type { StickerConversionOptions } from '../Media/sticker'
+import type { RouterMiddleware, WiersectRouter } from '../Router'
 import { extractMessageText, serializeMessage, type SerializerSocketContext } from '../Serializer'
 import type {
 	BaileysEventEmitter,
@@ -15,6 +16,7 @@ import { areJidsSameUser, jidDecode, jidNormalizedUser } from '../WABinary'
 
 export type PluginHostClient = SerializerSocketContext & {
 	ev: Pick<BaileysEventEmitter, 'on' | 'off'>
+	router?: WiersectRouter
 	rejectCall?: (callId: string, callFrom: string) => Promise<void>
 	readMessages?: (keys: WAMessageKey[]) => Promise<void>
 	groupParticipantsUpdate?: (jid: string, participants: string[], action: ParticipantAction) => Promise<unknown>
@@ -162,15 +164,27 @@ export const moderationPlugin = (options: ModerationPluginOptions = {}): Wiersec
 						if (text.toLowerCase().includes(pattern.toLowerCase())) {
 							return 'banned_pattern'
 						}
-					} else if (pattern.test(text)) {
-						return 'banned_pattern'
+					} else {
+						pattern.lastIndex = 0
+						if (pattern.test(text)) {
+							return 'banned_pattern'
+						}
 					}
 				}
 
 				if (maxMessagesInWindow > 0) {
 					const now = Date.now()
+					for (const [k, list] of floodWindows) {
+						const recent = list.filter(ts => now - ts <= windowMs)
+						if (recent.length === 0) {
+							floodWindows.delete(k)
+						} else if (recent.length !== list.length) {
+							floodWindows.set(k, recent)
+						}
+					}
+
 					const key = `${chat}::${sender}`
-					const history = (floodWindows.get(key) ?? []).filter(ts => now - ts <= windowMs)
+					const history = floodWindows.get(key) ?? []
 					history.push(now)
 					floodWindows.set(key, history)
 					if (history.length > maxMessagesInWindow) {
@@ -374,9 +388,9 @@ export const welcomePlugin = (options: WelcomePluginOptions = {}): WiersectPlugi
 					const groupName = meta?.subject ?? event.id
 					const userMentions = jids.map(formatMentionTag).join(', ')
 					const text = template
-						.replace(/\{user\}/g, userMentions)
-						.replace(/\{group\}/g, groupName)
-						.replace(/\{action\}/g, event.action)
+						.replace(/\{user\}/g, () => userMentions)
+						.replace(/\{group\}/g, () => groupName)
+						.replace(/\{action\}/g, () => event.action)
 
 					await client.sendMessage(event.id, { text, mentions: jids })
 				})().catch(err => {
@@ -397,6 +411,8 @@ export type AntiDeletePluginOptions = {
 	reportJid?: string
 	/** Also post recovery notice directly in the same chat (default: `false` when `reportJid` is set, else `true`) */
 	replyInChat?: boolean
+	/** Also cache messages sent by self (`fromMe: true`). Default: `false` */
+	includeSelf?: boolean
 	/** Maximum recent messages cached internally when no external store is attached (default: `500`) */
 	maxCacheEntries?: number
 	/** Custom callback invoked whenever a revoked message is recovered */
@@ -424,6 +440,10 @@ export const antiDeletePlugin = (options: AntiDeletePluginOptions = {}): Wiersec
 			const cacheKey = (jid: string, id: string) => `${jidNormalizedUser(jid) || jid}::${id}`
 
 			const remember = (msg: WAMessage) => {
+				if (msg.key?.fromMe && options.includeSelf !== true) {
+					return
+				}
+
 				const jid = msg.key?.remoteJid
 				const id = msg.key?.id
 				if (!jid || !id || msg.message?.protocolMessage) {
@@ -461,7 +481,8 @@ export const antiDeletePlugin = (options: AntiDeletePluginOptions = {}): Wiersec
 
 				const originalText = extractMessageText(original.message) || '[Media / Non-Text Message]'
 				const sender = original.key?.participant || original.key?.remoteJid || actor
-				const notice = `*[Anti-Delete]* Pesan dihapus oleh ${formatMentionTag(sender)}:\n> ${originalText}`
+				const deleter = actor || sender
+				const notice = `*[Anti-Delete]* Pesan dihapus oleh ${formatMentionTag(deleter)}:\n> ${originalText}`
 
 				const targets = new Set<string>()
 				if (options.reportJid) {
@@ -473,7 +494,7 @@ export const antiDeletePlugin = (options: AntiDeletePluginOptions = {}): Wiersec
 				}
 
 				for (const target of targets) {
-					await client.sendMessage(target, { text: notice, mentions: sender ? [sender] : [] })
+					await client.sendMessage(target, { text: notice, mentions: deleter ? [deleter] : [] })
 				}
 
 				await options.onRecover?.({ chat, sender, originalText, original })
@@ -483,6 +504,10 @@ export const antiDeletePlugin = (options: AntiDeletePluginOptions = {}): Wiersec
 				for (const raw of messages) {
 					const protocol = raw.message?.protocolMessage
 					if (protocol?.type === proto.Message.ProtocolMessage.Type.REVOKE && protocol.key) {
+						if (raw.key?.fromMe) {
+							continue
+						}
+
 						const chat = raw.key?.remoteJid ?? ''
 						const actor = raw.key?.participant || chat
 						void handleRevoke(protocol.key, chat, actor).catch(() => {})
@@ -540,11 +565,50 @@ export const antiViewOncePlugin = (options: AntiViewOncePluginOptions = {}): Wie
 					const dest = options.forwardJid ?? m.chat
 					const label = m.type ?? 'media'
 					const body = m.text ? `\nCaption: ${m.text}` : ''
+					const notice = `*[Anti-View-Once]* Media (${label}) dari ${formatMentionTag(m.sender)}${body}`
+					const mentions = m.sender ? [m.sender] : []
 					void (async () => {
-						await client.sendMessage(dest, {
-							text: `*[Anti-View-Once]* Media (${label}) dari ${formatMentionTag(m.sender)}${body}`,
-							mentions: m.sender ? [m.sender] : []
-						})
+						let forwarded = false
+						const mediaMsg =
+							m.type === 'imageMessage'
+								? m.content?.imageMessage
+								: m.type === 'videoMessage'
+									? m.content?.videoMessage
+									: m.type === 'audioMessage'
+										? m.content?.audioMessage
+										: undefined
+
+						if (mediaMsg && (mediaMsg.url || mediaMsg.directPath)) {
+							try {
+								const buf = await m.download()
+								if (m.type === 'imageMessage') {
+									await client.sendMessage(dest, { image: buf, caption: notice, mentions })
+									forwarded = true
+								} else if (m.type === 'videoMessage') {
+									await client.sendMessage(dest, { video: buf, caption: notice, mentions })
+									forwarded = true
+								} else if (m.type === 'audioMessage') {
+									const audioMsg = m.content?.audioMessage
+									await client.sendMessage(dest, {
+										audio: buf,
+										mimetype: audioMsg?.mimetype ?? undefined,
+										ptt: Boolean(audioMsg?.ptt)
+									})
+									await client.sendMessage(dest, { text: notice, mentions })
+									forwarded = true
+								}
+							} catch {
+								// Fall back to text notice when media download or forwarding is unavailable
+							}
+						}
+
+						if (!forwarded) {
+							await client.sendMessage(dest, {
+								text: notice,
+								mentions
+							})
+						}
+
 						await options.onViewOnce?.({ chat: m.chat, sender: m.sender, type: m.type, caption: m.text })
 					})().catch(() => {})
 				}
@@ -625,7 +689,8 @@ export const afkPlugin = (options: AfkPluginOptions = {}) => {
 					if (ownAfk) {
 						afkMap.delete(senderKey)
 						const duration = formatDurationShort(Date.now() - ownAfk.since)
-						const text = returnTpl.replace(/\{user\}/g, formatMentionTag(m.sender)).replace(/\{duration\}/g, duration)
+						const senderTag = formatMentionTag(m.sender)
+						const text = returnTpl.replace(/\{user\}/g, () => senderTag).replace(/\{duration\}/g, () => duration)
 						void client.sendMessage(m.chat, { text, mentions: [m.sender] }, { quoted: raw }).catch(() => {})
 						continue
 					}
@@ -642,10 +707,11 @@ export const afkPlugin = (options: AfkPluginOptions = {}) => {
 						}
 
 						const duration = formatDurationShort(Date.now() - entry.since)
+						const targetTag = formatMentionTag(targetKey)
 						const text = noticeTpl
-							.replace(/\{user\}/g, formatMentionTag(targetKey))
-							.replace(/\{reason\}/g, entry.reason)
-							.replace(/\{duration\}/g, duration)
+							.replace(/\{user\}/g, () => targetTag)
+							.replace(/\{reason\}/g, () => entry.reason)
+							.replace(/\{duration\}/g, () => duration)
 						void client.sendMessage(m.chat, { text, mentions: [targetKey] }, { quoted: raw }).catch(() => {})
 					}
 				}
@@ -745,6 +811,38 @@ export const rateLimitPlugin = (options: RateLimitPluginOptions = {}) => {
 
 	const windows = new Map<string, number[]>()
 	const mutedUntil = new Map<string, number>()
+	const countedIds = new Set<string>()
+	const MAX_COUNTED_IDS = 1_000
+	const routerGuards = new WeakMap<WiersectRouter, { active: boolean }>()
+
+	const pruneExpired = (now: number): void => {
+		for (const [k, until] of mutedUntil) {
+			if (until <= now) {
+				mutedUntil.delete(k)
+			}
+		}
+
+		for (const [k, list] of windows) {
+			const recent = list.filter(ts => now - ts <= windowMs)
+			if (recent.length === 0) {
+				windows.delete(k)
+			} else if (recent.length !== list.length) {
+				windows.set(k, recent)
+			}
+		}
+	}
+
+	const markCounted = (msgId: string): void => {
+		countedIds.add(msgId)
+		while (countedIds.size > MAX_COUNTED_IDS) {
+			const oldest = countedIds.values().next().value
+			if (oldest === undefined) {
+				break
+			}
+
+			countedIds.delete(oldest)
+		}
+	}
 
 	const isMuted = (jid: string, now = Date.now()): boolean => {
 		const key = jidNormalizedUser(jid) || jid
@@ -761,10 +859,93 @@ export const rateLimitPlugin = (options: RateLimitPluginOptions = {}) => {
 		return true
 	}
 
+	const evaluateAndRecord = (
+		client: SerializerSocketContext,
+		raw: WAMessage,
+		sender: string,
+		senderAlt: string | undefined,
+		chat: string,
+		now: number
+	): boolean => {
+		pruneExpired(now)
+		const exempt = whitelist.some(
+			w => areJidsSameUser(w, sender) || (senderAlt ? areJidsSameUser(w, senderAlt) : false)
+		)
+		if (exempt) {
+			return false
+		}
+
+		const key = jidNormalizedUser(sender) || sender
+		if (isMuted(key, now)) {
+			return true
+		}
+
+		const msgId = raw.key?.id
+		if (msgId && countedIds.has(msgId)) {
+			return false
+		}
+
+		if (msgId) {
+			markCounted(msgId)
+		}
+
+		const timestamps = (windows.get(key) ?? []).filter(ts => now - ts <= windowMs)
+		timestamps.push(now)
+		windows.set(key, timestamps)
+
+		if (timestamps.length > maxEvents) {
+			const until = now + muteDurationMs
+			mutedUntil.set(key, until)
+			windows.delete(key)
+			if (options.warnMessage) {
+				void client.sendMessage(chat, { text: options.warnMessage }, { quoted: raw }).catch(() => {})
+			}
+
+			void Promise.resolve(options.onLimited?.({ chat, sender, mutedUntil: until })).catch(() => {})
+			return true
+		}
+
+		return false
+	}
+
+	const middleware: RouterMiddleware = async (ctx, next) => {
+		if (ctx.fromMe) {
+			await next()
+			return
+		}
+
+		if (evaluateAndRecord(ctx.client, ctx.raw, ctx.sender, ctx.senderAlt, ctx.chat, Date.now())) {
+			return
+		}
+
+		await next()
+	}
+
 	const plugin = defineWiersectPlugin({
 		name: 'wiersect:rate-limit',
 		version: '3.1.0',
 		setup: client => {
+			let routerGuard: { active: boolean } | undefined
+			if (client.router) {
+				const existingGuard = routerGuards.get(client.router)
+				if (existingGuard) {
+					existingGuard.active = true
+					routerGuard = existingGuard
+				} else {
+					const guard = { active: true }
+					routerGuards.set(client.router, guard)
+					routerGuard = guard
+					client.router.use(async (ctx, next) => {
+						if (!guard.active) {
+							await next()
+							return
+						}
+
+						await middleware(ctx, next)
+					})
+				}
+			}
+
 			const onUpsert = ({ messages, type }: BaileysEventMap['messages.upsert']) => {
 				if (type !== 'notify') {
 					return
@@ -777,45 +958,23 @@ export const rateLimitPlugin = (options: RateLimitPluginOptions = {}) => {
 					}
 
 					const m = serializeMessage(client, raw)
-					const exempt = whitelist.some(
-						w => areJidsSameUser(w, m.sender) || (m.senderAlt ? areJidsSameUser(w, m.senderAlt) : false)
-					)
-					if (exempt) {
-						continue
-					}
-
-					const key = jidNormalizedUser(m.sender) || m.sender
-					if (isMuted(key, now)) {
-						continue
-					}
-
-					const timestamps = (windows.get(key) ?? []).filter(ts => now - ts <= windowMs)
-					timestamps.push(now)
-					windows.set(key, timestamps)
-
-					if (timestamps.length > maxEvents) {
-						const until = now + muteDurationMs
-						mutedUntil.set(key, until)
-						windows.delete(key)
-						if (options.warnMessage) {
-							void client.sendMessage(m.chat, { text: options.warnMessage }, { quoted: raw }).catch(() => {})
-						}
-
-						void Promise.resolve(options.onLimited?.({ chat: m.chat, sender: m.sender, mutedUntil: until })).catch(
-							() => {}
-						)
-					}
+					evaluateAndRecord(client, raw, m.sender, m.senderAlt, m.chat, now)
 				}
 			}
 
 			client.ev.on('messages.upsert', onUpsert)
 			return () => {
 				client.ev.off('messages.upsert', onUpsert)
+				if (routerGuard) {
+					routerGuard.active = false
+				}
+
 				windows.clear()
 				mutedUntil.clear()
+				countedIds.clear()
 			}
 		}
 	})
 
-	return { plugin, isMuted }
+	return { plugin, isMuted, middleware }
 }

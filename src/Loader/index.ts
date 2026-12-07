@@ -27,6 +27,7 @@ export const defineCommand = (mod: WiersectCommandModule): WiersectCommandModule
 export type PluginLoaderHost = {
 	router: WiersectRouter
 	register?: (plugin: WiersectPlugin) => Promise<void>
+	unregister?: (pluginName: string) => Promise<void> | void | Promise<boolean> | boolean
 }
 
 export type PluginLoaderOptions = {
@@ -140,8 +141,9 @@ const importFreshModule = async (absPath: string, isReload: boolean): Promise<un
 	const ext = extname(absPath).toLowerCase()
 	if (isReload && (ext === '.mjs' || ext === '.js')) {
 		const source = await fs.readFile(absPath, 'utf8')
-		const hasRelativeImport = /(?:from|import)\s*\(?\s*['"]\.\.?\//.test(source)
-		if (!hasRelativeImport) {
+		const hasExternalOrRelativeImport =
+			/\b(?:from|import)\s*\(?\s*['"](?!node:|data:)/.test(source) || /\bimport\.meta\b/.test(source)
+		if (!hasExternalOrRelativeImport) {
 			const dataUrl = `data:text/javascript;base64,${Buffer.from(source, 'utf8').toString('base64')}`
 			return import(dataUrl)
 		}
@@ -163,6 +165,7 @@ export class WiersectPluginLoader {
 	private readonly onError?: (filePath: string, error: unknown) => void
 	private readonly onLoad?: (info: LoadedFileRecord) => void
 	private readonly loaded = new Map<string, LoadedFileRecord>()
+	private readonly inFlightLoads = new Map<string, Promise<LoadedFileRecord | undefined>>()
 	private readonly pendingDebounce = new Map<string, ReturnType<typeof setTimeout>>()
 	private watcher?: FSWatcher
 
@@ -200,6 +203,26 @@ export class WiersectPluginLoader {
 		return files.sort()
 	}
 
+	private async unloadFileAsync(abs: string): Promise<boolean> {
+		const prev = this.loaded.get(abs)
+		if (!prev) {
+			return false
+		}
+
+		for (const cmdName of prev.commands) {
+			this.host.router.removeCommand(cmdName)
+		}
+
+		if (this.host.unregister) {
+			for (const pluginName of prev.plugins) {
+				await this.host.unregister(pluginName)
+			}
+		}
+
+		this.loaded.delete(abs)
+		return true
+	}
+
 	unloadFile(filePath: string): boolean {
 		const abs = resolve(filePath)
 		const prev = this.loaded.get(abs)
@@ -211,21 +234,29 @@ export class WiersectPluginLoader {
 			this.host.router.removeCommand(cmdName)
 		}
 
+		if (this.host.unregister) {
+			for (const pluginName of prev.plugins) {
+				try {
+					const result = this.host.unregister(pluginName)
+					void Promise.resolve(result).catch(err => {
+						this.onError?.(abs, err)
+					})
+				} catch (err) {
+					this.onError?.(abs, err)
+				}
+			}
+		}
+
 		this.loaded.delete(abs)
 		return true
 	}
 
-	async loadFile(filePath: string): Promise<LoadedFileRecord | undefined> {
-		const abs = resolve(filePath)
-		if (!this.isEligibleFile(abs)) {
-			return undefined
-		}
-
+	private async loadFileInternal(abs: string): Promise<LoadedFileRecord | undefined> {
 		try {
 			const imported = await importFreshModule(abs, this.loaded.has(abs))
 			const { commands, plugins } = collectModulesFromExport(imported)
 
-			this.unloadFile(abs)
+			await this.unloadFileAsync(abs)
 
 			const registeredCmds: string[] = []
 			for (const cmd of commands) {
@@ -263,6 +294,26 @@ export class WiersectPluginLoader {
 		}
 	}
 
+	loadFile(filePath: string): Promise<LoadedFileRecord | undefined> {
+		const abs = resolve(filePath)
+		if (!this.isEligibleFile(abs)) {
+			return Promise.resolve(undefined)
+		}
+
+		const prev = this.inFlightLoads.get(abs)
+		const current = (prev ? prev.catch(() => undefined) : Promise.resolve()).then(async () => {
+			try {
+				return await this.loadFileInternal(abs)
+			} finally {
+				if (this.inFlightLoads.get(abs) === current) {
+					this.inFlightLoads.delete(abs)
+				}
+			}
+		})
+		this.inFlightLoads.set(abs, current)
+		return current
+	}
+
 	async loadAll(): Promise<LoadedFileRecord[]> {
 		const files = await this.scanDir(this.directory)
 		const records: LoadedFileRecord[] = []
@@ -285,7 +336,7 @@ export class WiersectPluginLoader {
 			return
 		}
 
-		this.watcher = watch(this.directory, { recursive: false }, (_eventType, filename) => {
+		this.watcher = watch(this.directory, { recursive: this.recursive }, (_eventType, filename) => {
 			if (!filename) {
 				return
 			}

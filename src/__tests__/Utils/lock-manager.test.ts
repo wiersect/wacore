@@ -135,19 +135,29 @@ describe('makeLockManager', () => {
 				{ namespace: 'session', id: 'a' }
 			]
 
-			const completed = await Promise.race([
-				Promise.all([
-					locks.withLocks(refs1, async () => {
-						await delay(20)
-						return 'first'
-					}),
-					locks.withLocks(refs2, async () => {
-						await delay(20)
-						return 'second'
+			let deadlockTimer: ReturnType<typeof setTimeout> | undefined
+			let completed: unknown
+			try {
+				completed = await Promise.race([
+					Promise.all([
+						locks.withLocks(refs1, async () => {
+							await delay(20)
+							return 'first'
+						}),
+						locks.withLocks(refs2, async () => {
+							await delay(20)
+							return 'second'
+						})
+					]),
+					new Promise<string>(resolve => {
+						deadlockTimer = setTimeout(() => resolve('deadlock'), 2000)
 					})
-				]),
-				delay(2000).then(() => 'deadlock')
-			])
+				])
+			} finally {
+				if (deadlockTimer) {
+					clearTimeout(deadlockTimer)
+				}
+			}
 
 			expect(completed).not.toBe('deadlock')
 			expect(completed).toEqual(['first', 'second'])

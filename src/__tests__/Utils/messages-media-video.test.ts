@@ -1,12 +1,20 @@
 import { jest } from '@jest/globals'
 import { writeFileSync } from 'fs'
 
-const execFile = jest.fn((_file: string, args: string[], callback: (error: Error | null) => void) => {
-	const outputPath = args.at(-1)
-	if (!outputPath) throw new Error('Missing FFmpeg output path')
-	writeFileSync(outputPath, 'thumbnail bytes')
-	callback(null)
-})
+const execFile = jest.fn(
+	(
+		_file: string,
+		args: string[],
+		optionsOrCb: Record<string, unknown> | ((error: Error | null) => void),
+		maybeCb?: (error: Error | null) => void
+	) => {
+		const callback = typeof optionsOrCb === 'function' ? optionsOrCb : maybeCb!
+		const outputPath = args.at(-1)
+		if (!outputPath) throw new Error('Missing FFmpeg output path')
+		writeFileSync(outputPath, 'thumbnail bytes')
+		callback(null)
+	}
+)
 
 const childProcess = await import('child_process')
 jest.unstable_mockModule('child_process', () => ({
@@ -38,6 +46,7 @@ describe('generateThumbnail for video', () => {
 				'image2',
 				expect.stringMatching(/\.jpg$/)
 			],
+			expect.objectContaining({ timeout: 30_000 }),
 			expect.any(Function)
 		)
 		expect(result.thumbnail).toBe(Buffer.from('thumbnail bytes').toString('base64'))

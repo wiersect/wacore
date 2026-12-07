@@ -1,6 +1,7 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
+    "rootDir": "./src",
     "noEmit": false,
     "allowImportingTsExtensions": false,
     "outDir": "lib",
@@ -8,5 +9,6 @@
     "declarationMap": false,
     "sourceMap": false
   },
-  "exclude": ["node_modules","src/__tests__"]
+  "include": ["src/**/*.ts"],
+  "exclude": ["node_modules", "src/__tests__"]
 }

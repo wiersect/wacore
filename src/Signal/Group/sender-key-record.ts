@@ -43,6 +43,11 @@ export class SenderKeyRecord {
 	}
 
 	public addSenderKeyState(id: number, iteration: number, chainKey: Uint8Array, signatureKey: Uint8Array): void {
+		const existingIndex = this.senderKeyStates.findIndex(state => state.getKeyId() === id)
+		if (existingIndex !== -1) {
+			this.senderKeyStates.splice(existingIndex, 1)
+		}
+
 		this.senderKeyStates.push(new SenderKeyState(id, iteration, chainKey, null, signatureKey))
 		if (this.senderKeyStates.length > this.MAX_STATES) {
 			this.senderKeyStates.shift()

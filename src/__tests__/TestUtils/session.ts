@@ -3,6 +3,28 @@ import { promises as fs } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { useMultiFileAuthState } from '../..'
+import { AbstractSocketClient } from '../../Socket/Client/types'
+
+export class FakeTestSocketClient extends AbstractSocketClient {
+	get isOpen() {
+		return true
+	}
+	get isClosed() {
+		return false
+	}
+	get isClosing() {
+		return false
+	}
+	get isConnecting() {
+		return false
+	}
+	connect() {}
+	close() {}
+	send(_str: string | Uint8Array, cb?: (err?: Error) => void) {
+		cb?.()
+		return true
+	}
+}
 
 /**
  * Creates a temporary, isolated authentication state for tests.
@@ -10,9 +32,8 @@ import { useMultiFileAuthState } from '../..'
  * @returns An object with the authentication state and a cleanup function.
  */
 export const makeSession = async () => {
-	// Create a temporary directory for the session files
-	const dir = join(tmpdir(), `baileys-test-session-${Date.now()}`)
-	await fs.mkdir(dir, { recursive: true })
+	// Create a unique temporary directory for the session files
+	const dir = await fs.mkdtemp(join(tmpdir(), 'wacore-test-session-'))
 
 	// Use the multi-file auth state with the temporary directory
 	const { state, saveCreds } = await useMultiFileAuthState(dir)
@@ -31,17 +52,8 @@ export const makeSession = async () => {
 }
 
 export const mockWebSocket = () => {
-	jest.mock('../../Socket/Client/websocket', () => {
-		return {
-			WebSocketClient: jest.fn().mockImplementation(() => ({
-				connect: jest.fn(() => Promise.resolve()),
-				close: jest.fn(),
-				on: jest.fn(),
-				off: jest.fn(),
-				emit: jest.fn(),
-				send: jest.fn(),
-				isOpen: true
-			}))
-		}
-	})
+	jest.unstable_mockModule('../../Socket/Client/index', () => ({
+		AbstractSocketClient,
+		WebSocketClient: FakeTestSocketClient
+	}))
 }

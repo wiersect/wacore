@@ -8,6 +8,11 @@ const unwrapFutureProof = (content: WAMessageContent | null | undefined): WAMess
 
 	let current: WAMessageContent | null | undefined = content
 	for (let i = 0; i < 5; i++) {
+		if (current?.protocolMessage?.editedMessage) {
+			current = current.protocolMessage.editedMessage
+			continue
+		}
+
 		const inner: proto.Message.IFutureProofMessage | null | undefined =
 			current?.ephemeralMessage ||
 			current?.viewOnceMessage ||
@@ -18,7 +23,7 @@ const unwrapFutureProof = (content: WAMessageContent | null | undefined): WAMess
 			current?.associatedChildMessage ||
 			current?.groupStatusMessage ||
 			current?.groupStatusMessageV2
-		if (!inner) {
+		if (!inner?.message) {
 			break
 		}
 

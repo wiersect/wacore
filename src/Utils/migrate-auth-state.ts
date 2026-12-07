@@ -72,6 +72,35 @@ const ALL_TYPES: ReadonlyArray<keyof SignalDataTypeMap> = [
  * - When you supply a logger, it reports per-type counts at `info` level.
  *   Verification mismatches appear in the returned `warnings` array.
  */
+function deepClone<T>(value: T): T {
+	if (value === null || typeof value !== 'object') {
+		return value
+	}
+
+	if (Buffer.isBuffer(value)) {
+		return Buffer.from(value) as T
+	}
+
+	if (value instanceof Uint8Array) {
+		return new Uint8Array(value) as T
+	}
+
+	if (value instanceof Date) {
+		return new Date(value.getTime()) as T
+	}
+
+	if (Array.isArray(value)) {
+		return value.map(deepClone) as T
+	}
+
+	const out: Record<string, unknown> = {}
+	for (const [k, v] of Object.entries(value)) {
+		out[k] = deepClone(v)
+	}
+
+	return out as T
+}
+
 export async function migrateAuthState({
 	from,
 	to,
@@ -93,12 +122,9 @@ export async function migrateAuthState({
 		warnings: []
 	}
 
-	// 1. Copy creds. `AuthenticationState.creds` is a plain object — `Object.assign`
-	//    in-place onto the destination keeps the property writes typed against
-	//    `AuthenticationCreds` instead of routing every key through paired
-	//    `any` casts. Callers that use the destination's `saveCreds`-style API
-	//    are expected to persist.
-	Object.assign(to.creds, from.creds)
+	// 1. Copy creds via deep clone so nested keys/arrays are not shared by reference
+	//    between source and destination while preserving destination's object identity.
+	Object.assign(to.creds, deepClone(from.creds))
 
 	result.creds.copied = true
 	logger?.info('migrateAuthState: creds copied')
@@ -128,16 +154,20 @@ export async function migrateAuthState({
 		let batchCount = 0
 		let total = 0
 
-		// `flush` is INTENTIONALLY not wrapped in the listing try/catch below:
-		// a destination write failure must propagate so the migration rejects
-		// and the operator notices, rather than getting silently logged as a
-		// "source enumeration" warning.
+		// Destination write failures must propagate instead of being misclassified
+		// as source-enumeration warnings.
+		let flushFailed = false
 		const flush = async () => {
 			if (batchCount === 0) return
-			await to.keys.set(buildSetPayload(type, batch))
-			total += batchCount
-			batch = {}
-			batchCount = 0
+			try {
+				await to.keys.set(buildSetPayload(type, batch))
+				total += batchCount
+				batch = {}
+				batchCount = 0
+			} catch (err) {
+				flushFailed = true
+				throw err
+			}
 		}
 
 		// Optional: pre-fetch destination ids so we skip records already there.
@@ -155,24 +185,21 @@ export async function migrateAuthState({
 		// Drain the source iterator and stage records in `batch`. Source-side
 		// errors are recoverable (we record a warning per type, then continue
 		// to the next type so a partially-listable source doesn't lose every
-		// other type's records). Destination-side errors are NOT — they're
-		// surfaced by letting the `flush` outside this try propagate.
+		// other type's records). Destination-side errors propagate immediately.
 		try {
 			for await (const [id, value] of from.keys.list(type)) {
 				if (existingIds?.has(id)) continue
 				batch[id] = value
 				batchCount++
 				if (batchCount >= batchSize) {
-					// In-loop flush: keep destination errors outside this
-					// catch by exiting the for-await first if the upstream
-					// iterator is also still streaming. Simplest path: just
-					// call flush, accept that an in-loop flush failure
-					// short-circuits this type — the throw lands at the
-					// outer flush below (and we never reach it).
 					await flush()
 				}
 			}
 		} catch (e) {
+			if (flushFailed) {
+				throw e
+			}
+
 			result.warnings.push(`failed to enumerate source records for ${type}: ${String(e)}`)
 		}
 

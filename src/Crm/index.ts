@@ -133,7 +133,11 @@ export class WiersectHelpdesk {
 
 		const now = Date.now()
 		const agent = opts.autoAssign !== false ? this.pickLeastLoadedAgent() : undefined
-		const id = `TCK-${randomBytes(3).toString('hex').toUpperCase()}`
+		let id: string
+		do {
+			id = `TCK-${randomBytes(4).toString('hex').toUpperCase()}`
+		} while (this.tickets.has(id))
+
 		const ticket: SupportTicket = {
 			id,
 			customerJid: customer,
@@ -154,7 +158,7 @@ export class WiersectHelpdesk {
 
 	assignTicket(ticketId: string, agentJid: string): SupportTicket | undefined {
 		const ticket = this.tickets.get(ticketId)
-		if (!ticket) {
+		if (!ticket || ticket.status === 'resolved' || ticket.status === 'closed') {
 			return undefined
 		}
 
@@ -192,7 +196,7 @@ export class WiersectHelpdesk {
 
 	appendMessage(ticketId: string, from: 'customer' | 'agent', senderJid: string, text: string): boolean {
 		const ticket = this.tickets.get(ticketId)
-		if (!ticket) {
+		if (!ticket || ticket.status === 'resolved' || ticket.status === 'closed') {
 			return false
 		}
 
@@ -234,13 +238,34 @@ export class WiersectHelpdesk {
 		return ticket
 	}
 
+	closeTicket(ticketId: string): SupportTicket | undefined {
+		const ticket = this.tickets.get(ticketId)
+		if (!ticket) {
+			return undefined
+		}
+
+		const now = Date.now()
+		ticket.status = 'closed'
+		ticket.resolvedAt ??= now
+		ticket.updatedAt = now
+		if (this.activeByCustomer.get(ticket.customerJid) === ticketId) {
+			this.activeByCustomer.delete(ticket.customerJid)
+		}
+
+		return ticket
+	}
+
 	recordCsat(ticketId: string, rating: number): boolean {
+		if (!Number.isFinite(rating) || rating < 1 || rating > 5) {
+			return false
+		}
+
 		const ticket = this.tickets.get(ticketId)
 		if (!ticket) {
 			return false
 		}
 
-		ticket.csatRating = Math.min(5, Math.max(1, Math.round(rating)))
+		ticket.csatRating = Math.round(rating)
 		ticket.updatedAt = Date.now()
 		return true
 	}
@@ -254,7 +279,9 @@ export class WiersectHelpdesk {
 
 			if (!ticket.firstResponseAt && now - ticket.createdAt > this.firstResponseSlaMs) {
 				breaches.push({ ticket, breach: 'first_response' })
-			} else if (now - ticket.createdAt > this.resolutionSlaMs) {
+			}
+
+			if (now - ticket.createdAt > this.resolutionSlaMs) {
 				breaches.push({ ticket, breach: 'resolution' })
 			}
 		}
@@ -262,11 +289,24 @@ export class WiersectHelpdesk {
 		return breaches
 	}
 
+	private hasBreachedSla(ticket: SupportTicket, now: number): boolean {
+		const isDone = ticket.status === 'resolved' || ticket.status === 'closed'
+		const endTime = isDone ? (ticket.resolvedAt ?? ticket.updatedAt) : now
+		const firstResponseElapsed =
+			ticket.firstResponseAt !== undefined ? ticket.firstResponseAt - ticket.createdAt : endTime - ticket.createdAt
+		if (firstResponseElapsed > this.firstResponseSlaMs) {
+			return true
+		}
+
+		return endTime - ticket.createdAt > this.resolutionSlaMs
+	}
+
 	getAnalytics(now = Date.now()) {
 		let openCount = 0
 		let resolvedCount = 0
 		let csatSum = 0
 		let csatCount = 0
+		let breachedCount = 0
 
 		for (const t of this.tickets.values()) {
 			if (t.status === 'resolved' || t.status === 'closed') {
@@ -279,6 +319,10 @@ export class WiersectHelpdesk {
 				csatSum += t.csatRating
 				csatCount++
 			}
+
+			if (this.hasBreachedSla(t, now)) {
+				breachedCount++
+			}
 		}
 
 		return {
@@ -286,7 +330,7 @@ export class WiersectHelpdesk {
 			openCount,
 			resolvedCount,
 			avgCsat: csatCount > 0 ? Number((csatSum / csatCount).toFixed(2)) : null,
-			breachedCount: this.checkSlaBreaches(now).length
+			breachedCount
 		}
 	}
 
@@ -297,21 +341,55 @@ export class WiersectHelpdesk {
 	handoffMiddleware(
 		opts: {
 			relayToAssignedAgent?: boolean
+			passthroughCommands?: string[]
 			onCustomerMessage?: (ticket: SupportTicket, ctx: RouterContext) => void | Promise<void>
 		} = {}
 	): RouterMiddleware {
 		const relay = opts.relayToAssignedAgent !== false
+		const passthroughSet = new Set(
+			(opts.passthroughCommands ?? [])
+				.map(cmd =>
+					cmd
+						.trim()
+						.replace(/^[!./]+/, '')
+						.toLowerCase()
+				)
+				.filter(Boolean)
+		)
+
 		return async (ctx, next) => {
-			const active = this.getActiveTicketByCustomer(ctx.sender)
+			if (ctx.isGroup || ctx.isNewsletter || ctx.isStatus) {
+				await next()
+				return
+			}
+
+			const trimmed = ctx.text.trim()
+			const cmd =
+				ctx.command?.toLowerCase() ??
+				(/^[!./]/.test(trimmed)
+					? trimmed
+							.replace(/^[!./]+/, '')
+							.split(/\s+/)[0]
+							?.toLowerCase()
+					: undefined)
+			if (cmd && passthroughSet.has(cmd)) {
+				await next()
+				return
+			}
+
+			const active =
+				this.getActiveTicketByCustomer(ctx.sender) ??
+				(ctx.senderAlt ? this.getActiveTicketByCustomer(ctx.senderAlt) : undefined)
 			if (!active) {
 				await next()
 				return
 			}
 
-			this.appendMessage(active.id, 'customer', ctx.sender, ctx.text)
+			const bodyText = ctx.text || (ctx.isMedia ? `[Media: ${ctx.type}]` : '')
+			this.appendMessage(active.id, 'customer', ctx.sender, bodyText)
 			if (relay && active.assignedAgentJid) {
 				await ctx.client.sendMessage(active.assignedAgentJid, {
-					text: `*[${active.id}]* ${ctx.pushName ?? ctx.sender}:\n${ctx.text}`
+					text: `*[${active.id}]* ${ctx.pushName ?? ctx.sender}:\n${bodyText}`
 				})
 			}
 

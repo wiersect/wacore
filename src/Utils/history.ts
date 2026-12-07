@@ -11,6 +11,7 @@ import { normalizeMessageContent } from './messages'
 import { downloadContentFromMessage } from './messages-media'
 
 const inflatePromise = promisify(inflate)
+const MAX_HISTORY_SYNC_BYTES = 100 * 1024 * 1024
 
 const extractPnFromMessages = (messages: proto.IHistorySyncMsg[]): string | undefined => {
 	for (const msgItem of messages) {
@@ -38,7 +39,7 @@ export const downloadHistory = async (
 	const stream = await downloadContentFromMessage(msg, 'md-msg-hist', { options, host })
 	// Pipe decrypted stream directly through zlib inflate
 	// This avoids allocating an intermediate buffer for the compressed data
-	const inflater = createInflate()
+	const inflater = createInflate({ maxOutputLength: MAX_HISTORY_SYNC_BYTES })
 	const chunks: Buffer[] = []
 	inflater.on('data', (chunk: Buffer) => chunks.push(chunk))
 	await pipeline(stream, inflater)
@@ -68,16 +69,20 @@ export const processHistoryMessage = (item: proto.IHistorySync, logger?: ILogger
 		case proto.HistorySync.HistorySyncType.RECENT:
 		case proto.HistorySync.HistorySyncType.FULL:
 		case proto.HistorySync.HistorySyncType.ON_DEMAND:
-			for (const chat of item.conversations! as Chat[]) {
+			for (const chat of (item.conversations || []) as Chat[]) {
+				if (!chat?.id) {
+					continue
+				}
+
 				contacts.push({
-					id: chat.id!,
+					id: chat.id,
 					name: chat.displayName || chat.name || chat.username || undefined,
 					username: chat.username || undefined,
 					lid: chat.lidJid || chat.accountLid || undefined,
 					phoneNumber: chat.pnJid || undefined
 				})
 
-				const chatId = chat.id!
+				const chatId = chat.id
 				const isLid = isLidUser(chatId) || isHostedLidUser(chatId)
 				const isPn = isPnUser(chatId) || isHostedPnUser(chatId)
 				if (isLid && chat.pnJid) {
@@ -95,8 +100,12 @@ export const processHistoryMessage = (item: proto.IHistorySync, logger?: ILogger
 				const msgs = chat.messages || []
 				delete chat.messages
 
-				for (const item of msgs) {
-					const message = item.message! as WAMessage
+				for (const msgItem of msgs) {
+					const message = msgItem.message as WAMessage | undefined
+					if (!message) {
+						continue
+					}
+
 					messages.push(message)
 
 					if (!chat.messages?.length) {
@@ -104,17 +113,19 @@ export const processHistoryMessage = (item: proto.IHistorySync, logger?: ILogger
 						chat.messages = [{ message }]
 					}
 
-					if (!message.key.fromMe && !chat.lastMessageRecvTimestamp) {
+					if (!message.key?.fromMe && !chat.lastMessageRecvTimestamp) {
 						chat.lastMessageRecvTimestamp = toNumber(message.messageTimestamp)
 					}
 
+					const contactId = message.key?.participant || message.key?.remoteJid
 					if (
+						contactId &&
 						(message.messageStubType === WAMessageStubType.BIZ_PRIVACY_MODE_TO_BSP ||
 							message.messageStubType === WAMessageStubType.BIZ_PRIVACY_MODE_TO_FB) &&
 						message.messageStubParameters?.[0]
 					) {
 						contacts.push({
-							id: message.key.participant || message.key.remoteJid!,
+							id: contactId,
 							verifiedName: message.messageStubParameters?.[0]
 						})
 					}
@@ -125,8 +136,10 @@ export const processHistoryMessage = (item: proto.IHistorySync, logger?: ILogger
 
 			break
 		case proto.HistorySync.HistorySyncType.PUSH_NAME:
-			for (const c of item.pushnames!) {
-				contacts.push({ id: c.id!, notify: c.pushname! })
+			for (const c of item.pushnames || []) {
+				if (c.id) {
+					contacts.push({ id: c.id, notify: c.pushname ?? undefined })
+				}
 			}
 
 			break
@@ -151,7 +164,9 @@ export const downloadAndProcessHistorySyncNotification = async (
 ) => {
 	let historyMsg: proto.HistorySync
 	if (msg.initialHistBootstrapInlinePayload) {
-		historyMsg = proto.HistorySync.decode(await inflatePromise(msg.initialHistBootstrapInlinePayload))
+		historyMsg = proto.HistorySync.decode(
+			await inflatePromise(msg.initialHistBootstrapInlinePayload, { maxOutputLength: MAX_HISTORY_SYNC_BYTES })
+		)
 	} else {
 		historyMsg = await downloadHistory(msg, options, host)
 	}

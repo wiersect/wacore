@@ -7,11 +7,15 @@ import type { BinaryNode, BinaryNodeCodingOptions } from './types'
 const inflatePromise = promisify(inflate)
 
 export const decompressingIfRequired = async (buffer: Buffer) => {
+	if (buffer.length === 0) {
+		throw new Error('Empty binary node buffer')
+	}
+
 	if (2 & buffer.readUInt8()) {
-		buffer = await inflatePromise(buffer.slice(1))
+		buffer = await inflatePromise(buffer.subarray(1), { maxOutputLength: 32 * 1024 * 1024 })
 	} else {
 		// nodes with no compression have a 0x00 prefix, we remove that
-		buffer = buffer.slice(1)
+		buffer = buffer.subarray(1)
 	}
 
 	return buffer
@@ -25,7 +29,7 @@ export const decodeDecompressedBinaryNode = (
 	const { DOUBLE_BYTE_TOKENS, SINGLE_BYTE_TOKENS, TAGS } = opts
 
 	const checkEOS = (length: number) => {
-		if (indexRef.index + length > buffer.length) {
+		if (length < 0 || indexRef.index + length > buffer.length) {
 			throw new Error('end of stream')
 		}
 	}
@@ -57,7 +61,7 @@ export const decodeDecompressedBinaryNode = (
 		let val = 0
 		for (let i = 0; i < n; i++) {
 			const shift = littleEndian ? i : n - 1 - i
-			val |= next()! << (shift * 8)
+			val += next()! * 2 ** (shift * 8)
 		}
 
 		return val

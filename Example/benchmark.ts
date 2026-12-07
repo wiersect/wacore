@@ -1,14 +1,12 @@
-import { Boom } from '@hapi/boom'
+import type { Boom } from '@hapi/boom'
 import { randomUUID } from 'node:crypto'
-import fs from 'node:fs'
 import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import P from 'pino'
-import makeWASocket, { DisconnectReason, useSqliteAuthState } from '../lib/index.js'
+import { DisconnectReason, makeWASocket, useSqliteAuthState } from '../src'
 
 process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'
 
-const AUTH_FOLDER = 'baileys_auth_info_bench'
 const SOCKET_URL = process.env.SOCKET_URL ?? 'wss://127.0.0.1:8080/ws/chat'
 const MOCK_PHONE_ADMIN_PATH = '/admin/mock-phone/scan-qr'
 const TERMINAL_DISCONNECT_REASONS = [
@@ -73,7 +71,8 @@ interface BenchmarkTracking {
 
 function parseArgs(): { runs: number } {
 	const runsArg = process.argv.find(arg => arg.startsWith('--runs='))
-	const runs = runsArg ? parseInt(runsArg.split('=')[1], 10) : 1
+	const runsRaw = runsArg?.split('=')[1]
+	const runs = runsArg ? parseInt(runsRaw ?? '', 10) : 1
 	if (isNaN(runs) || runs < 1) {
 		console.error('Invalid --runs value. Must be a positive integer.')
 		process.exit(1)
@@ -91,20 +90,14 @@ function median(values: number[]): number {
 	const sorted = [...values].sort((a, b) => a - b)
 	const mid = Math.floor(sorted.length / 2)
 	if (sorted.length % 2 === 0) {
-		return (sorted[mid - 1] + sorted[mid]) / 2
+		return ((sorted[mid - 1] ?? 0) + (sorted[mid] ?? 0)) / 2
 	}
-	return sorted[mid]
+	return sorted[mid] ?? 0
 }
 
 function runGC(): void {
 	if (global.gc) {
 		global.gc()
-	}
-}
-
-function cleanAuthFolder(): void {
-	if (fs.existsSync(AUTH_FOLDER)) {
-		fs.rmSync(AUTH_FOLDER, { recursive: true })
 	}
 }
 
@@ -174,7 +167,7 @@ function printSingleRunSummary(run: number, totalRuns: number, result: Benchmark
 function printAggregatedResults(results: BenchmarkResult[]): void {
 	if (results.length === 0) return
 
-	if (results.length === 1) {
+	if (results.length === 1 && results[0]) {
 		const r = results[0]
 		console.log('\n========== BENCHMARK STATS ==========')
 		console.log(`Duration: ${(r.durationMs / 1000).toFixed(2)}s\n`)
@@ -238,9 +231,6 @@ let tracking: BenchmarkTracking | null = null
 
 const logger = P({ level: process.env.LOG_LEVEL ?? 'warn' })
 
-cleanAuthFolder()
-console.log(`Removed ${AUTH_FOLDER} for clean state`)
-
 function finishCurrentRun(): void {
 	if (tracking) {
 		const result = captureResult(tracking)
@@ -259,18 +249,20 @@ function handleShutdown(): void {
 process.on('SIGINT', handleShutdown)
 process.on('SIGTERM', handleShutdown)
 
-async function startBenchmark(auth?: { state: any; saveCreds: () => Promise<void>; close: () => void; }): Promise<void> {
-	if (!auth) {
-		auth = await useSqliteAuthState({dbPath: ':memory:'})
-	}
-	const { state, saveCreds, close: dbClose } = auth
+type SqliteAuthHandle = Awaited<ReturnType<typeof useSqliteAuthState>>
 
+async function startBenchmark(auth?: SqliteAuthHandle): Promise<void> {
+	if (!auth) {
+		auth = await useSqliteAuthState({ dbPath: ':memory:' })
+	}
+
+	const { state, saveCreds, close: dbClose } = auth
 
 	const sock = makeWASocket({
 		logger,
 		auth: state,
 		waWebSocketUrl: SOCKET_URL,
-		pushName: `baileys-bench-${randomUUID()}`
+		pushName: `wacore-bench-${randomUUID()}`
 	})
 
 	sock.ev.on('creds.update', saveCreds)
@@ -300,8 +292,8 @@ async function startBenchmark(auth?: { state: any; saveCreds: () => Promise<void
 				// open so the next socket can keep using the same auth.
 				// Closing here would crash `saveCreds` on the very next
 				// `creds.update` emission.
-				if (!TERMINAL_DISCONNECT_REASONS.includes(statusCode!)) {
-					startBenchmark(auth)
+				if (statusCode === undefined || !TERMINAL_DISCONNECT_REASONS.includes(statusCode)) {
+					void startBenchmark(auth)
 					return
 				}
 
@@ -313,8 +305,7 @@ async function startBenchmark(auth?: { state: any; saveCreds: () => Promise<void
 				dbClose()
 
 				if (currentRun < totalRuns) {
-					cleanAuthFolder()
-					startBenchmark()
+					void startBenchmark()
 				} else {
 					printAggregatedResults(results)
 					process.exit(0)
@@ -347,4 +338,4 @@ async function startBenchmark(auth?: { state: any; saveCreds: () => Promise<void
 }
 
 console.log(`Starting benchmark with ${totalRuns} run(s)...`)
-startBenchmark()
+void startBenchmark()

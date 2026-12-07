@@ -50,7 +50,7 @@ export class USyncDeviceProtocol implements USyncQueryProtocol {
 			if (Array.isArray(deviceListNode?.content)) {
 				for (const { tag, attrs } of deviceListNode.content) {
 					const id = +attrs.id!
-					const keyIndex = +attrs['key-index']!
+					const keyIndex = attrs['key-index'] !== undefined ? +attrs['key-index'] : undefined
 					if (tag === 'device') {
 						deviceList.push({
 							id,

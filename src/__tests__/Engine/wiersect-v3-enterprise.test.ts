@@ -410,7 +410,10 @@ describe('@wiersect/wacore v3.0.0 enterprise platform', () => {
 			})
 
 			await new Promise<void>(resolve => kvServer.listen(0, '127.0.0.1', () => resolve()))
-			cleanups.push(() => new Promise<void>(resolve => kvServer.close(() => resolve())))
+			cleanups.push(() => {
+				kvServer.closeAllConnections?.()
+				return new Promise<void>(resolve => kvServer.close(() => resolve()))
+			})
 			const kvPort = (kvServer.address() as AddressInfo).port
 
 			const kvAuth = await useWiersectAuthState({
@@ -731,6 +734,7 @@ describe('@wiersect/wacore v3.0.0 enterprise platform', () => {
 			)
 
 			const fleet = createWiersectFleet()
+			cleanups.push(() => fleet.stopAll())
 			fleet.attach(
 				'bot-a',
 				Object.assign(hA.client, { closeSession: async () => {}, sessionBackend: 'memory' as const }),
@@ -782,6 +786,7 @@ describe('@wiersect/wacore v3.0.0 enterprise platform', () => {
 			cleanups.push(() => mockWs.close())
 
 			const wsClient = new WebSocket(mockWs.url)
+			cleanups.push(() => wsClient.terminate())
 			const reply = await new Promise<Buffer>((resolve, reject) => {
 				wsClient.once('open', () => wsClient.send(Buffer.from('HELLO_WABINARY')))
 				wsClient.once('message', data => resolve(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)))

@@ -2,6 +2,7 @@ import { proto } from 'protococktail'
 import type { Readable } from 'stream'
 import type { URL } from 'url'
 import type { MediaType } from '../Defaults'
+import type { ILogger } from '../Utils/logger'
 import type { BinaryNode } from '../WABinary'
 import type { GroupMetadata } from './GroupMetadata'
 import type { WAMessageAssociationType } from './MessageAssociation'
@@ -39,7 +40,6 @@ export type WAGenericMediaMessage =
 	| proto.Message.IStickerMessage
 export const WAMessageStubType = proto.WebMessageInfo.StubType
 export const WAMessageStatus = proto.WebMessageInfo.Status
-import type { ILogger } from '../Utils/logger'
 export type WAMediaPayloadURL = { url: URL | string }
 export type WAMediaPayloadStream = { stream: Readable }
 export type WAMediaUpload = Buffer | WAMediaPayloadStream | WAMediaPayloadURL
@@ -59,6 +59,7 @@ export type MessageWithContextInfo =
 	| 'documentMessage'
 	| 'audioMessage'
 	| 'videoMessage'
+	| 'ptvMessage'
 	| 'call'
 	| 'contactsArrayMessage'
 	| 'liveLocationMessage'
@@ -75,6 +76,9 @@ export type MessageWithContextInfo =
 	| 'interactiveMessage'
 	| 'interactiveResponseMessage'
 	| 'pollCreationMessage'
+	| 'pollCreationMessageV2'
+	| 'pollCreationMessageV3'
+	| 'pollCreationMessageV5'
 	| 'requestPhoneNumberMessage'
 	| 'messageHistoryBundle'
 	| 'eventMessage'
@@ -156,7 +160,7 @@ export type EventMessageOptions = {
 	isCancelled?: boolean
 	isScheduleCall?: boolean
 	extraGuestsAllowed?: boolean
-	messageSecret?: Uint8Array<ArrayBufferLike>
+	messageSecret?: Uint8Array
 }
 
 export type AlbumMessageOptions = {
@@ -212,23 +216,26 @@ export type AnyMediaMessageContent = (
 	  } & Mentionable &
 			Contextable &
 			WithDimensions)
-	| {
+	| ({
 			audio: WAMediaUpload
 			/** if set to true, will send as a `voice note` */
 			ptt?: boolean
 			/** optionally tell the duration of the audio */
 			seconds?: number
-	  }
+			waveform?: Uint8Array
+	  } & Contextable)
 	| ({
 			sticker: WAMediaUpload
 			isAnimated?: boolean
-	  } & WithDimensions)
+	  } & WithDimensions &
+			Contextable)
 	| ({
 			document: WAMediaUpload
 			mimetype: string
 			fileName?: string
 			caption?: string
-	  } & Contextable)
+	  } & Mentionable &
+			Contextable)
 ) & { mimetype?: string } & Editable &
 	AssociableMessage & {
 		/** @deprecated Use `association: { type: 'MEDIA_ALBUM', parent: albumParentKey }` instead. */

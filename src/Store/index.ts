@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto'
 import { promises as fs } from 'fs'
 import { dirname } from 'path'
 import type { proto } from 'protococktail'
@@ -135,7 +136,10 @@ export class WiersectMemoryStore {
 		const onHistory = ({ chats, contacts, messages }: BaileysEventMap['messaging-history.set']) => {
 			for (const chat of chats) this.upsertChat(chat)
 			for (const contact of contacts) this.upsertContact(contact)
-			for (const msg of messages) this.upsertMessage(msg)
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const msg = messages[i]
+				if (msg) this.upsertMessage(msg)
+			}
 		}
 
 		const onChatsUpsert = (chats: BaileysEventMap['chats.upsert']) => {
@@ -210,22 +214,26 @@ export class WiersectMemoryStore {
 			if (!meta) return
 
 			const affectedIds = new Set(participants.map(p => jidNormalizedUser(p.id)))
+			let nextParticipants = meta.participants.slice()
 			if (action === 'add') {
-				const existingIds = new Set(meta.participants.map(p => jidNormalizedUser(p.id)))
+				const existingIds = new Set(nextParticipants.map(p => jidNormalizedUser(p.id)))
 				for (const participant of participants) {
-					if (!existingIds.has(jidNormalizedUser(participant.id))) {
-						meta.participants.push(participant)
+					const normalizedId = jidNormalizedUser(participant.id)
+					if (!existingIds.has(normalizedId)) {
+						existingIds.add(normalizedId)
+						nextParticipants.push({ ...participant })
 					}
 				}
 			} else if (action === 'remove') {
-				meta.participants = meta.participants.filter(p => !affectedIds.has(jidNormalizedUser(p.id)))
+				nextParticipants = nextParticipants.filter(p => !affectedIds.has(jidNormalizedUser(p.id)))
 			} else if (action === 'promote' || action === 'demote') {
-				for (const participant of meta.participants) {
-					if (affectedIds.has(jidNormalizedUser(participant.id))) {
-						participant.admin = action === 'promote' ? 'admin' : null
-					}
-				}
+				const adminRole = action === 'promote' ? 'admin' : null
+				nextParticipants = nextParticipants.map(participant =>
+					affectedIds.has(jidNormalizedUser(participant.id)) ? { ...participant, admin: adminRole } : participant
+				)
 			}
+
+			this.groupMetadata.set(groupId, { ...meta, participants: nextParticipants })
 		}
 
 		ev.on('messaging-history.set', onHistory)
@@ -309,10 +317,15 @@ export class WiersectMemoryStore {
 
 		const runWrite = async () => {
 			await fs.mkdir(dirname(targetPath), { recursive: true })
-			const tmpPath = `${targetPath}.tmp`
+			const tmpPath = `${targetPath}.tmp.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}`
 			const serialized = JSON.stringify(this.toJSON(), BufferJSON.replacer)
-			await fs.writeFile(tmpPath, serialized, 'utf-8')
-			await fs.rename(tmpPath, targetPath)
+			try {
+				await fs.writeFile(tmpPath, serialized, 'utf-8')
+				await fs.rename(tmpPath, targetPath)
+			} catch (error) {
+				await fs.unlink(tmpPath).catch(() => {})
+				throw error
+			}
 		}
 
 		this.writeChain = this.writeChain.then(runWrite, runWrite)
@@ -359,6 +372,10 @@ export class WiersectMemoryStore {
 			clearInterval(this.autoSaveTimer)
 			this.autoSaveTimer = undefined
 		}
+	}
+
+	close(): void {
+		this.stopAutoSave()
 	}
 
 	clear(): void {

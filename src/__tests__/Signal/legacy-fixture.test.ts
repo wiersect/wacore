@@ -4,7 +4,7 @@ import P from 'pino'
 import { makeLibSignalRepository } from '../../Signal/libsignal'
 import type { SignalAuthState, SignalDataSet, SignalDataTypeMap, SignalKeyStore } from '../../Types'
 import { addTransactionCapability } from '../../Utils/auth-utils'
-import fixture from '../fixtures/legacy-session-rc9.json'
+import fixture from '../fixtures/legacy-session-rc9.json' with { type: 'json' }
 
 const logger = P({ level: 'silent' })
 

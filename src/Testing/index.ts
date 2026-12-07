@@ -92,7 +92,11 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 	const readKeys: WAMessageKey[] = []
 	const groupActions: HarnessGroupAction[] = []
 	const presenceUpdates: HarnessPresenceUpdate[] = []
-	const outboxWaiters: Array<(entry: HarnessOutboxEntry) => void> = []
+	type OutboxWaiter = {
+		onEntry: (entry: HarnessOutboxEntry) => void
+		cancel: (reason: Error) => void
+	}
+	const outboxWaiters = new Set<OutboxWaiter>()
 	let chaos: HarnessChaosOptions = { ...(initialChaos ?? {}) }
 	let seq = 0
 
@@ -101,10 +105,10 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 	}
 
 	const client: WiersectClient = createWiersectClient({
-		autoConnect: false,
 		antiSpam: false,
 		logger: P({ level: 'silent' }),
 		...clientOverrides,
+		autoConnect: false,
 		auth: memAuth.state,
 		offlineTransport: {
 			sendMessage: async (jid, content, sendOptions) => {
@@ -136,7 +140,7 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 				}
 				outbox.push(entry)
 				for (const waiter of [...outboxWaiters]) {
-					waiter(entry)
+					waiter.onEntry(entry)
 				}
 
 				return message
@@ -151,6 +155,13 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 				groupActions.push({ jid, participants, action })
 				return participants.map(p => ({ status: '200', jid: p, content: undefined }))
 			},
+			groupMetadata: async id => ({
+				id,
+				subject: 'Test Group',
+				creation: Math.floor(Date.now() / 1000),
+				owner: botJid,
+				participants: []
+			}),
 			sendPresenceUpdate: async (type, jid) => {
 				presenceUpdates.push({ type, jid })
 			}
@@ -285,34 +296,46 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 		predicate: (entry: HarnessOutboxEntry) => boolean,
 		timeoutMs = 2_000
 	): Promise<HarnessOutboxEntry> => {
-		const existing = outbox.find(predicate)
-		if (existing) {
-			return Promise.resolve(existing)
+		try {
+			const existing = outbox.find(predicate)
+			if (existing) {
+				return Promise.resolve(existing)
+			}
+		} catch (error) {
+			return Promise.reject(error)
 		}
 
 		return new Promise<HarnessOutboxEntry>((resolve, reject) => {
+			const cleanup = () => {
+				clearTimeout(timer)
+				outboxWaiters.delete(waiter)
+			}
+
+			const waiter: OutboxWaiter = {
+				onEntry: entry => {
+					try {
+						if (predicate(entry)) {
+							cleanup()
+							resolve(entry)
+						}
+					} catch (error) {
+						cleanup()
+						reject(error)
+					}
+				},
+				cancel: reason => {
+					cleanup()
+					reject(reason)
+				}
+			}
+
 			const timer = setTimeout(() => {
 				cleanup()
 				reject(new Boom('Timed out waiting for matching harness outbox message', { statusCode: 408 }))
 			}, timeoutMs)
 			timer.unref?.()
 
-			const listener = (entry: HarnessOutboxEntry) => {
-				if (predicate(entry)) {
-					cleanup()
-					resolve(entry)
-				}
-			}
-
-			const cleanup = () => {
-				clearTimeout(timer)
-				const idx = outboxWaiters.indexOf(listener)
-				if (idx >= 0) {
-					outboxWaiters.splice(idx, 1)
-				}
-			}
-
-			outboxWaiters.push(listener)
+			outboxWaiters.add(waiter)
 		})
 	}
 
@@ -335,6 +358,12 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 		},
 		waitForOutbox,
 		close: async () => {
+			const closeErr = new Boom('Test harness closed', { statusCode: 499 })
+			for (const waiter of [...outboxWaiters]) {
+				waiter.cancel(closeErr)
+			}
+
+			outboxWaiters.clear()
 			await client.end(undefined)
 			await memAuth.close()
 		}
@@ -363,12 +392,29 @@ export const createWiersectMockWsServer = async (opts?: {
 
 	const wss = new WebSocketServer({ host: '127.0.0.1', port: 0 })
 	await new Promise<void>((resolve, reject) => {
-		wss.once('listening', () => resolve())
-		wss.once('error', reject)
+		const onListening = () => {
+			wss.off('error', onStartupError)
+			resolve()
+		}
+
+		const onStartupError = (err: Error) => {
+			wss.off('listening', onListening)
+			reject(err)
+		}
+
+		wss.once('listening', onListening)
+		wss.once('error', onStartupError)
+	})
+
+	wss.on('error', () => {
+		// prevent unhandled WebSocketServer errors during chaos/teardown tests
 	})
 
 	wss.on('connection', socket => {
 		clients.add(socket)
+		socket.on('error', () => {
+			clients.delete(socket)
+		})
 		socket.on('close', () => clients.delete(socket))
 		socket.on('message', data => {
 			const buf = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data)

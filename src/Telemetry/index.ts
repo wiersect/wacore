@@ -169,46 +169,54 @@ export class WiersectTelemetry {
 	 * Formats all live engine metrics into standard Prometheus text exposition format (`text/plain; version=0.0.4`).
 	 */
 	toPrometheusText(prefix = 'wiersect_wacore', extra: TelemetryExtraContext = {}): string {
+		const cleanedPrefix = prefix.trim().replace(/[^a-zA-Z0-9_:]/g, '_')
+		const metricPrefix = !cleanedPrefix
+			? 'wiersect_wacore'
+			: /^[0-9]/.test(cleanedPrefix)
+				? `_${cleanedPrefix}`
+				: cleanedPrefix
 		const snap = this.getSnapshot(extra)
 		const lines: string[] = [
-			`# HELP ${prefix}_uptime_seconds Engine uptime in seconds`,
-			`# TYPE ${prefix}_uptime_seconds gauge`,
-			`${prefix}_uptime_seconds ${snap.uptimeSec}`,
-			`# HELP ${prefix}_messages_received_total Total incoming live messages processed`,
-			`# TYPE ${prefix}_messages_received_total counter`,
-			`${prefix}_messages_received_total ${snap.messagesReceived}`,
-			`# HELP ${prefix}_messages_sent_total Total outgoing messages dispatched`,
-			`# TYPE ${prefix}_messages_sent_total counter`,
-			`${prefix}_messages_sent_total ${snap.messagesSent}`,
-			`# HELP ${prefix}_button_clicks_total Total interactive button/list replies received`,
-			`# TYPE ${prefix}_button_clicks_total counter`,
-			`${prefix}_button_clicks_total ${snap.buttonClicks}`,
-			`# HELP ${prefix}_commands_executed_total Total routed commands executed`,
-			`# TYPE ${prefix}_commands_executed_total counter`,
-			`${prefix}_commands_executed_total ${snap.commandsExecuted}`,
-			`# HELP ${prefix}_command_errors_total Total unhandled command/router errors`,
-			`# TYPE ${prefix}_command_errors_total counter`,
-			`${prefix}_command_errors_total ${snap.commandErrors}`,
-			`# HELP ${prefix}_command_latency_p95_ms 95th percentile command execution latency in milliseconds`,
-			`# TYPE ${prefix}_command_latency_p95_ms gauge`,
-			`${prefix}_command_latency_p95_ms ${snap.commandLatency.p95Ms}`,
-			`# HELP ${prefix}_reconnects_total Total reconnect attempts observed`,
-			`# TYPE ${prefix}_reconnects_total counter`,
-			`${prefix}_reconnects_total ${snap.reconnectCount}`,
-			`# HELP ${prefix}_calls_received_total Total incoming call events received`,
-			`# TYPE ${prefix}_calls_received_total counter`,
-			`${prefix}_calls_received_total ${snap.callsReceived}`,
-			`# HELP ${prefix}_queue_size Current number of queued outgoing messages`,
-			`# TYPE ${prefix}_queue_size gauge`,
-			`${prefix}_queue_size ${snap.queueSize}`,
-			`# HELP ${prefix}_memory_rss_bytes Resident set size in bytes`,
-			`# TYPE ${prefix}_memory_rss_bytes gauge`,
-			`${prefix}_memory_rss_bytes ${snap.memoryRssBytes}`
+			`# HELP ${metricPrefix}_uptime_seconds Engine uptime in seconds`,
+			`# TYPE ${metricPrefix}_uptime_seconds gauge`,
+			`${metricPrefix}_uptime_seconds ${snap.uptimeSec}`,
+			`# HELP ${metricPrefix}_messages_received_total Total incoming live messages processed`,
+			`# TYPE ${metricPrefix}_messages_received_total counter`,
+			`${metricPrefix}_messages_received_total ${snap.messagesReceived}`,
+			`# HELP ${metricPrefix}_messages_sent_total Total outgoing messages dispatched`,
+			`# TYPE ${metricPrefix}_messages_sent_total counter`,
+			`${metricPrefix}_messages_sent_total ${snap.messagesSent}`,
+			`# HELP ${metricPrefix}_button_clicks_total Total interactive button/list replies received`,
+			`# TYPE ${metricPrefix}_button_clicks_total counter`,
+			`${metricPrefix}_button_clicks_total ${snap.buttonClicks}`,
+			`# HELP ${metricPrefix}_commands_executed_total Total routed commands executed`,
+			`# TYPE ${metricPrefix}_commands_executed_total counter`,
+			`${metricPrefix}_commands_executed_total ${snap.commandsExecuted}`,
+			`# HELP ${metricPrefix}_command_errors_total Total unhandled command/router errors`,
+			`# TYPE ${metricPrefix}_command_errors_total counter`,
+			`${metricPrefix}_command_errors_total ${snap.commandErrors}`,
+			`# HELP ${metricPrefix}_command_latency_p95_ms 95th percentile command execution latency in milliseconds`,
+			`# TYPE ${metricPrefix}_command_latency_p95_ms gauge`,
+			`${metricPrefix}_command_latency_p95_ms ${snap.commandLatency.p95Ms}`,
+			`# HELP ${metricPrefix}_reconnects_total Total reconnect attempts observed`,
+			`# TYPE ${metricPrefix}_reconnects_total counter`,
+			`${metricPrefix}_reconnects_total ${snap.reconnectCount}`,
+			`# HELP ${metricPrefix}_calls_received_total Total incoming call events received`,
+			`# TYPE ${metricPrefix}_calls_received_total counter`,
+			`${metricPrefix}_calls_received_total ${snap.callsReceived}`,
+			`# HELP ${metricPrefix}_queue_size Current number of queued outgoing messages`,
+			`# TYPE ${metricPrefix}_queue_size gauge`,
+			`${metricPrefix}_queue_size ${snap.queueSize}`,
+			`# HELP ${metricPrefix}_memory_rss_bytes Resident set size in bytes`,
+			`# TYPE ${metricPrefix}_memory_rss_bytes gauge`,
+			`${metricPrefix}_memory_rss_bytes ${snap.memoryRssBytes}`,
+			`# HELP ${metricPrefix}_messages_by_type_total Total incoming live messages processed by content type`,
+			`# TYPE ${metricPrefix}_messages_by_type_total counter`
 		]
 
 		for (const [type, count] of Object.entries(snap.messagesByType)) {
 			const safeType = type.replace(/[^a-zA-Z0-9_]/g, '_')
-			lines.push(`${prefix}_messages_by_type_total{type="${safeType}"} ${count}`)
+			lines.push(`${metricPrefix}_messages_by_type_total{type="${safeType}"} ${count}`)
 		}
 
 		return `${lines.join('\n')}\n`

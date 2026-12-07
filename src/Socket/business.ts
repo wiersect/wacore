@@ -1,3 +1,4 @@
+import { Boom } from '@hapi/boom'
 import type { GetCatalogOptions, ProductCreate, ProductUpdate, SocketConfig, WAMediaUpload } from '../Types'
 import type { UpdateBussinesProfileProps } from '../Types/Bussines'
 import { getRawMediaUploadData } from '../Utils'
@@ -331,8 +332,11 @@ export const makeBusinessSocket = (config: SocketConfig) => {
 
 		const productCatalogEditNode = getBinaryNodeChild(result, 'product_catalog_edit')
 		const productNode = getBinaryNodeChild(productCatalogEditNode, 'product')
+		if (!productNode) {
+			throw new Boom('Missing product node in product_catalog_edit response', { statusCode: 502, data: result })
+		}
 
-		return parseProductNode(productNode!)
+		return parseProductNode(productNode)
 	}
 
 	const productCreate = async (create: ProductCreate) => {
@@ -371,8 +375,11 @@ export const makeBusinessSocket = (config: SocketConfig) => {
 
 		const productCatalogAddNode = getBinaryNodeChild(result, 'product_catalog_add')
 		const productNode = getBinaryNodeChild(productCatalogAddNode, 'product')
+		if (!productNode) {
+			throw new Boom('Missing product node in product_catalog_add response', { statusCode: 502, data: result })
+		}
 
-		return parseProductNode(productNode!)
+		return parseProductNode(productNode)
 	}
 
 	const productDelete = async (productIds: string[]) => {

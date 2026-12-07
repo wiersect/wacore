@@ -28,7 +28,8 @@ const normalizePeaks = (buckets: number[], bars: number): Uint8Array => {
 
 const samplePcmValue = (buf: Buffer, offset: number, audioFormat: number, bitsPerSample: number): number => {
 	if (audioFormat === 3 && bitsPerSample === 32) {
-		return Math.abs(buf.readFloatLE(offset))
+		const sample = buf.readFloatLE(offset)
+		return Number.isFinite(sample) ? Math.min(1, Math.abs(sample)) : 0
 	}
 
 	if (bitsPerSample === 8) {
@@ -76,6 +77,9 @@ const parseWavWaveform = (buf: Buffer, bars: number): Uint8Array | undefined => 
 			audioFormat = buf.readUInt16LE(bodyStart)
 			numChannels = Math.max(1, buf.readUInt16LE(bodyStart + 2))
 			bitsPerSample = buf.readUInt16LE(bodyStart + 14)
+			if (audioFormat === 0xfffe && chunkSize >= 40 && bodyStart + 40 <= buf.length) {
+				audioFormat = buf.readUInt16LE(bodyStart + 24)
+			}
 		} else if (chunkId === 'data') {
 			dataStart = bodyStart
 			dataSize = Math.min(chunkSize, buf.length - bodyStart)
@@ -110,11 +114,18 @@ const parseWavWaveform = (buf: Buffer, bars: number): Uint8Array | undefined => 
 		let count = 0
 
 		for (let f = startFrame; f < endFrame; f += step) {
-			const off = dataStart + f * frameStride
-			if (off + bytesPerSample <= buf.length) {
-				sum += samplePcmValue(buf, off, audioFormat, bitsPerSample)
-				count++
+			const frameOff = dataStart + f * frameStride
+			if (frameOff + frameStride > buf.length) {
+				continue
 			}
+
+			let frameSum = 0
+			for (let ch = 0; ch < numChannels; ch++) {
+				frameSum += samplePcmValue(buf, frameOff + ch * bytesPerSample, audioFormat, bitsPerSample)
+			}
+
+			sum += frameSum / numChannels
+			count++
 		}
 
 		buckets[b] = count > 0 ? sum / count : 0
@@ -195,7 +206,7 @@ const computeByteEnergyWaveform = (buf: Buffer, bars: number): Uint8Array => {
  * purely in JavaScript with zero external codecs.
  */
 export const computePureAudioWaveform = (input: Buffer | Uint8Array, bars = 64): Uint8Array => {
-	const safeBars = Math.max(1, Math.min(256, Math.floor(bars)))
+	const safeBars = Number.isFinite(bars) ? Math.max(1, Math.min(256, Math.floor(bars))) : 64
 	const buf = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength)
 	if (buf.length === 0) {
 		return new Uint8Array(safeBars)

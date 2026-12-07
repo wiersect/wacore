@@ -41,11 +41,8 @@ export class PreKeyManager {
 		// a non-distributed bucket back to it requires a narrow cast at the
 		// boundary (the only `as` cast remaining; pre-Stage-1 used `as any`).
 		const cacheBucket: Bucket = transactionCache[keyType] ?? {}
-		const mutationsBucket: Bucket = mutations[keyType] ?? {}
 		// eslint-disable-next-line @typescript-eslint/no-explicit-any
 		transactionCache[keyType] = cacheBucket as any
-		// eslint-disable-next-line @typescript-eslint/no-explicit-any
-		mutations[keyType] = mutationsBucket as any
 
 		const deletions: string[] = []
 		const updates: { [id: string]: SignalDataTypeMap[T] } = {}
@@ -60,6 +57,9 @@ export class PreKeyManager {
 		}
 
 		if (Object.keys(updates).length > 0) {
+			const mutationsBucket: Bucket = mutations[keyType] ?? {}
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			mutations[keyType] = mutationsBucket as any
 			Object.assign(cacheBucket, updates)
 			Object.assign(mutationsBucket, updates)
 		}
@@ -100,16 +100,41 @@ export class PreKeyManager {
 		isInTransaction: boolean
 	): Promise<void> {
 		const cacheBucket = transactionCache[keyType]
-		const mutationsBucket = mutations[keyType]
+		let mutationsBucket: { [id: string]: SignalDataTypeMap[T] | null } | undefined = mutations[keyType]
+
+		const markDeleted = (keyId: string) => {
+			if (cacheBucket) cacheBucket[keyId] = null
+			if (!mutationsBucket) {
+				mutationsBucket = {}
+				// eslint-disable-next-line @typescript-eslint/no-explicit-any
+				mutations[keyType] = mutationsBucket as any
+			}
+
+			mutationsBucket[keyId] = null
+		}
 
 		if (isInTransaction) {
-			// In transaction, only allow deletion if key exists in cache
+			const uncachedIds: string[] = []
 			for (const keyId of ids) {
-				if (cacheBucket?.[keyId]) {
-					cacheBucket[keyId] = null
-					if (mutationsBucket) mutationsBucket[keyId] = null
+				if (cacheBucket && keyId in cacheBucket) {
+					if (cacheBucket[keyId]) {
+						markDeleted(keyId)
+					} else {
+						this.logger.warn({ keyType, keyId }, 'skipping deletion of non-existent record (in transaction)')
+					}
 				} else {
-					this.logger.warn({ keyType, keyId }, 'skipping deletion of non-existent record (in transaction)')
+					uncachedIds.push(keyId)
+				}
+			}
+
+			if (uncachedIds.length > 0) {
+				const existingKeys = await this.store.get(keyType, uncachedIds)
+				for (const keyId of uncachedIds) {
+					if (existingKeys[keyId]) {
+						markDeleted(keyId)
+					} else {
+						this.logger.warn({ keyType, keyId }, 'skipping deletion of non-existent record (in transaction)')
+					}
 				}
 			}
 		} else {
@@ -117,8 +142,7 @@ export class PreKeyManager {
 			const existingKeys = await this.store.get(keyType, ids)
 			for (const keyId of ids) {
 				if (existingKeys[keyId]) {
-					if (cacheBucket) cacheBucket[keyId] = null
-					if (mutationsBucket) mutationsBucket[keyId] = null
+					markDeleted(keyId)
 				} else {
 					this.logger.warn({ keyType, keyId }, 'skipping deletion of non-existent record')
 				}

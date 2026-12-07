@@ -52,10 +52,24 @@ export const sendAlbumMessage = async (
 		throw new Boom('Album requires at least 1 image or video item', { statusCode: 400 })
 	}
 
-	const expectedImageCount = items.filter(item => 'image' in item).length
-	const expectedVideoCount = items.filter(item => 'video' in item).length
-	if (expectedImageCount + expectedVideoCount === 0) {
-		throw new Boom('Album items must contain either an "image" or "video" property', { statusCode: 400 })
+	let expectedImageCount = 0
+	let expectedVideoCount = 0
+	for (const item of items) {
+		const hasImage = Boolean(
+			item && typeof item === 'object' && 'image' in item && item.image !== undefined && item.image !== null
+		)
+		const hasVideo = Boolean(
+			item && typeof item === 'object' && 'video' in item && item.video !== undefined && item.video !== null
+		)
+		if (!hasImage && !hasVideo) {
+			throw new Boom('Every album item must contain a non-nullish "image" or "video" property', { statusCode: 400 })
+		}
+
+		if (hasImage) {
+			expectedImageCount++
+		} else {
+			expectedVideoCount++
+		}
 	}
 
 	const { delayMs = 300, ...baseOptions } = options

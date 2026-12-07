@@ -1,6 +1,6 @@
 import { proto } from 'protococktail'
 import type { BaileysEventEmitter, BaileysEventMap, Contact } from '../Types'
-import { isLidUser, isPnUser } from '../WABinary'
+import { isLidUser, isPnUser, jidNormalizedUser } from '../WABinary'
 import type { ILogger } from './logger'
 
 export type ContactsUpsertResult = {
@@ -34,20 +34,23 @@ export const processContactAction = (
 		return results
 	}
 
-	const lidJid = action.lidJid
-	const idIsPn = isPnUser(id)
+	const normalizedId = id.endsWith('@c.us') ? jidNormalizedUser(id) : id
+	const lidJid = action.lidJid || undefined
+	const idIsPn = isPnUser(normalizedId)
+	const idIsLid = isLidUser(normalizedId)
 	// PN is in index[1], not in contactAction.pnJid which is usually null
-	const phoneNumber = idIsPn ? id : action.pnJid || undefined
+	const rawPn = idIsPn ? normalizedId : action.pnJid || undefined
+	const phoneNumber = rawPn?.endsWith('@c.us') ? jidNormalizedUser(rawPn) : rawPn
 
 	// Always emit contacts.upsert
 	results.push({
 		event: 'contacts.upsert',
 		data: [
 			{
-				id,
+				id: normalizedId,
 				name: action.fullName || action.firstName || action.username || undefined,
 				username: action.username || undefined,
-				lid: lidJid || undefined,
+				lid: lidJid,
 				phoneNumber
 			}
 		]
@@ -57,7 +60,12 @@ export const processContactAction = (
 	if (lidJid && isLidUser(lidJid) && idIsPn) {
 		results.push({
 			event: 'lid-mapping.update',
-			data: { lid: lidJid, pn: id }
+			data: { lid: lidJid, pn: normalizedId }
+		})
+	} else if (idIsLid && phoneNumber && isPnUser(phoneNumber)) {
+		results.push({
+			event: 'lid-mapping.update',
+			data: { lid: normalizedId, pn: phoneNumber }
 		})
 	}
 

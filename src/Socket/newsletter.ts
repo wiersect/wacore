@@ -11,17 +11,19 @@ const parseNewsletterCreateResponse = (response: NewsletterCreateResponse): News
 	return {
 		id: id,
 		owner: undefined,
-		name: thread.name.text,
-		creation_time: parseInt(thread.creation_time, 10),
-		description: thread.description.text,
-		invite: thread.invite,
-		subscribers: parseInt(thread.subscribers_count, 10),
-		verification: thread.verification,
-		picture: {
-			id: thread.picture.id,
-			directPath: thread.picture.direct_path
-		},
-		mute_state: viewer.mute
+		name: thread?.name?.text ?? '',
+		creation_time: thread?.creation_time ? parseInt(thread.creation_time, 10) : undefined,
+		description: thread?.description?.text,
+		invite: thread?.invite,
+		subscribers: thread?.subscribers_count ? parseInt(thread.subscribers_count, 10) : undefined,
+		verification: thread?.verification,
+		picture: thread?.picture
+			? {
+					id: thread.picture.id,
+					directPath: thread.picture.direct_path
+				}
+			: undefined,
+		mute_state: viewer?.mute
 	}
 }
 
@@ -153,7 +155,7 @@ export const makeNewsletterSocket = (config: SocketConfig) => {
 			})
 		},
 
-		newsletterFetchMessages: async (jid: string, count: number, since: number, after: number) => {
+		newsletterFetchMessages: async (jid: string, count: number, since?: number, after?: number) => {
 			const messageUpdateAttrs: { count: string; since?: string; after?: string } = {
 				count: count.toString()
 			}

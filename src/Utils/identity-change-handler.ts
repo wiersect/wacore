@@ -76,7 +76,8 @@ export async function handleIdentityChange(
 		return { action: 'skipped_companion_device', device: decoded.device }
 	}
 
-	const isSelfPrimary = ctx.meId && (areJidsSameUser(from, ctx.meId) || (ctx.meLid && areJidsSameUser(from, ctx.meLid)))
+	const isSelfPrimary =
+		(!!ctx.meId && areJidsSameUser(from, ctx.meId)) || (!!ctx.meLid && areJidsSameUser(from, ctx.meLid))
 	if (isSelfPrimary) {
 		ctx.logger.info({ jid: from }, 'self primary identity changed')
 		return { action: 'skipped_self_primary' }
@@ -97,31 +98,33 @@ export async function handleIdentityChange(
 	}
 
 	ctx.debounceCache.set(from, true)
-
-	const isOfflineNotification = !isStringNullOrEmpty(node.attrs.offline)
-	const hasExistingSession = await ctx.validateSession(from)
-
-	if (!hasExistingSession.exists) {
-		ctx.logger.debug({ jid: from }, 'no old session, skipping session refresh')
-		return { action: 'skipped_no_session' }
-	}
-
-	ctx.logger.debug({ jid: from }, 'old session exists, will refresh session')
-
-	if (isOfflineNotification) {
-		ctx.logger.debug({ jid: from }, 'skipping session refresh during offline processing')
-		return { action: 'skipped_offline' }
-	}
-
-	ctx.onBeforeSessionRefresh?.(from)
-
 	inFlightRefreshes.add(from)
+
 	try {
-		await ctx.assertSessions([from], true)
-		return { action: 'session_refreshed' }
-	} catch (error) {
-		ctx.logger.warn({ error, jid: from }, 'failed to assert sessions after identity change')
-		return { action: 'session_refresh_failed', error }
+		const isOfflineNotification = !isStringNullOrEmpty(node.attrs.offline)
+		const hasExistingSession = await ctx.validateSession(from)
+
+		if (!hasExistingSession.exists) {
+			ctx.logger.debug({ jid: from }, 'no old session, skipping session refresh')
+			return { action: 'skipped_no_session' }
+		}
+
+		ctx.logger.debug({ jid: from }, 'old session exists, will refresh session')
+
+		if (isOfflineNotification) {
+			ctx.logger.debug({ jid: from }, 'skipping session refresh during offline processing')
+			return { action: 'skipped_offline' }
+		}
+
+		ctx.onBeforeSessionRefresh?.(from)
+
+		try {
+			await ctx.assertSessions([from], true)
+			return { action: 'session_refreshed' }
+		} catch (error) {
+			ctx.logger.warn({ error, jid: from }, 'failed to assert sessions after identity change')
+			return { action: 'session_refresh_failed', error }
+		}
 	} finally {
 		inFlightRefreshes.delete(from)
 	}

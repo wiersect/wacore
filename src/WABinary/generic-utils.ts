@@ -58,9 +58,11 @@ export const getBinaryNodeChildString = (node: BinaryNode | undefined, childTag:
 
 export const getBinaryNodeChildUInt = (node: BinaryNode, childTag: string, length: number) => {
 	const buff = getBinaryNodeChildBuffer(node, childTag)
-	if (buff) {
-		return bufferToUInt(buff, length)
+	if (!buff || buff.length < length) {
+		return undefined
 	}
+
+	return bufferToUInt(buff, length)
 }
 
 export const assertNodeErrorFree = (node: BinaryNode) => {
@@ -113,7 +115,7 @@ const tabs = (n: number) => '\t'.repeat(n)
 
 export function binaryNodeToString(node: BinaryNode | BinaryNode['content'], i = 0): string {
 	if (!node) {
-		return node!
+		return ''
 	}
 
 	if (typeof node === 'string') {

@@ -166,13 +166,15 @@ export const cleanMessage = (message: WAMessage, meId: string, meLid: string) =>
 		message.key.remoteJid = jidNormalizedUser(message.key.remoteJid!)
 	}
 
-	if (isHostedPnUser(message.key.participant!) || isHostedLidUser(message.key.participant!)) {
-		message.key.participant = jidEncode(
-			jidDecode(message.key.participant!)?.user!,
-			isHostedPnUser(message.key.participant!) ? 's.whatsapp.net' : 'lid'
-		)
-	} else {
-		message.key.participant = jidNormalizedUser(message.key.participant!)
+	if (message.key.participant) {
+		if (isHostedPnUser(message.key.participant) || isHostedLidUser(message.key.participant)) {
+			message.key.participant = jidEncode(
+				jidDecode(message.key.participant)?.user!,
+				isHostedPnUser(message.key.participant) ? 's.whatsapp.net' : 'lid'
+			)
+		} else {
+			message.key.participant = jidNormalizedUser(message.key.participant)
+		}
 	}
 
 	const content = normalizeMessageContent(message.message)
@@ -221,13 +223,17 @@ export const isRealMessage = (message: WAMessage) => {
 	const normalizedContent = normalizeMessageContent(message.message)
 	const hasSomeContent = !!getContentType(normalizedContent)
 	return (
-		(!!normalizedContent ||
-			REAL_MSG_STUB_TYPES.has(message.messageStubType!) ||
-			REAL_MSG_REQ_ME_STUB_TYPES.has(message.messageStubType!)) &&
-		hasSomeContent &&
-		!normalizedContent?.protocolMessage &&
-		!normalizedContent?.reactionMessage &&
-		!normalizedContent?.pollUpdateMessage
+		(!!normalizedContent &&
+			hasSomeContent &&
+			!normalizedContent.protocolMessage &&
+			!normalizedContent.reactionMessage &&
+			!normalizedContent.pollUpdateMessage &&
+			!normalizedContent.encReactionMessage &&
+			!normalizedContent.encEventResponseMessage &&
+			!normalizedContent.encCommentMessage &&
+			!normalizedContent.secretEncryptedMessage) ||
+		REAL_MSG_STUB_TYPES.has(message.messageStubType!) ||
+		REAL_MSG_REQ_ME_STUB_TYPES.has(message.messageStubType!)
 	)
 }
 
@@ -626,15 +632,18 @@ const processMessage = async (
 
 					break
 				case proto.Message.ProtocolMessage.Type.REVOKE:
-					ev.emit('messages.update', [
-						{
-							key: {
-								...message.key,
-								id: protocolMsg.key!.id
-							},
-							update: { message: null, messageStubType: WAMessageStubType.REVOKE, key: message.key }
-						}
-					])
+					if (protocolMsg.key?.id) {
+						ev.emit('messages.update', [
+							{
+								key: {
+									...message.key,
+									id: protocolMsg.key.id
+								},
+								update: { message: null, messageStubType: WAMessageStubType.REVOKE, key: message.key }
+							}
+						])
+					}
+
 					break
 				case proto.Message.ProtocolMessage.Type.EPHEMERAL_SETTING:
 					Object.assign(chat, {
@@ -698,22 +707,25 @@ const processMessage = async (
 
 					break
 				case proto.Message.ProtocolMessage.Type.MESSAGE_EDIT:
-					ev.emit('messages.update', [
-						{
-							// flip the sender / fromMe properties because they're in the perspective of the sender
-							key: { ...message.key, id: protocolMsg.key?.id },
-							update: {
-								message: {
-									editedMessage: {
-										message: protocolMsg.editedMessage
-									}
-								},
-								messageTimestamp: protocolMsg.timestampMs
-									? Math.floor(toNumber(protocolMsg.timestampMs) / 1000)
-									: message.messageTimestamp
+					if (protocolMsg.key?.id) {
+						ev.emit('messages.update', [
+							{
+								// flip the sender / fromMe properties because they're in the perspective of the sender
+								key: { ...message.key, id: protocolMsg.key.id },
+								update: {
+									message: {
+										editedMessage: {
+											message: protocolMsg.editedMessage
+										}
+									},
+									messageTimestamp: protocolMsg.timestampMs
+										? Math.floor(toNumber(protocolMsg.timestampMs) / 1000)
+										: message.messageTimestamp
+								}
 							}
-						}
-					])
+						])
+					}
+
 					break
 				case proto.Message.ProtocolMessage.Type.GROUP_MEMBER_LABEL_CHANGE:
 					const labelAssociationMsg = protocolMsg.memberLabel
@@ -800,16 +812,44 @@ const processMessage = async (
 				})
 			}
 
-			const participantsIncludesMe = () => participants.find(jid => areJidsSameUser(meId, jid.phoneNumber)) // ADD SUPPORT FOR LID
+			const meLid = creds.me?.lid
+			const participantsIncludesMe = () =>
+				participants.find(
+					p =>
+						areJidsSameUser(meId, p.id) ||
+						areJidsSameUser(meId, p.phoneNumber) ||
+						(meLid ? areJidsSameUser(meLid, p.id) || areJidsSameUser(meLid, p.lid) : false)
+				)
+
+			const parseParticipants = (params: unknown): GroupParticipant[] => {
+				if (!Array.isArray(params)) {
+					return []
+				}
+
+				const parsed: GroupParticipant[] = []
+				for (const item of params) {
+					if (typeof item !== 'string') {
+						continue
+					}
+
+					try {
+						parsed.push(JSON.parse(item))
+					} catch {
+						parsed.push({ id: item })
+					}
+				}
+
+				return parsed
+			}
 
 			switch (message.messageStubType) {
 				case WAMessageStubType.GROUP_PARTICIPANT_CHANGE_NUMBER:
-					participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+					participants = parseParticipants(message.messageStubParameters)
 					emitParticipantsUpdate('modify')
 					break
 				case WAMessageStubType.GROUP_PARTICIPANT_LEAVE:
 				case WAMessageStubType.GROUP_PARTICIPANT_REMOVE:
-					participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+					participants = parseParticipants(message.messageStubParameters)
 					emitParticipantsUpdate('remove')
 					// mark the chat read only if you left the group
 					if (participantsIncludesMe()) {
@@ -820,7 +860,7 @@ const processMessage = async (
 				case WAMessageStubType.GROUP_PARTICIPANT_ADD:
 				case WAMessageStubType.GROUP_PARTICIPANT_INVITE:
 				case WAMessageStubType.GROUP_PARTICIPANT_ADD_REQUEST_JOIN:
-					participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+					participants = parseParticipants(message.messageStubParameters)
 					if (participantsIncludesMe()) {
 						chat.readOnly = false
 					}
@@ -828,11 +868,11 @@ const processMessage = async (
 					emitParticipantsUpdate('add')
 					break
 				case WAMessageStubType.GROUP_PARTICIPANT_DEMOTE:
-					participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+					participants = parseParticipants(message.messageStubParameters)
 					emitParticipantsUpdate('demote')
 					break
 				case WAMessageStubType.GROUP_PARTICIPANT_PROMOTE:
-					participants = message.messageStubParameters.map((a: any) => JSON.parse(a as string)) || []
+					participants = parseParticipants(message.messageStubParameters)
 					emitParticipantsUpdate('promote')
 					break
 				case WAMessageStubType.GROUP_CHANGE_ANNOUNCE:
@@ -865,12 +905,25 @@ const processMessage = async (
 					const approvalMode = message.messageStubParameters?.[0]
 					emitGroupUpdate({ joinApprovalMode: approvalMode === 'on' })
 					break
-				case WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD: // TODO: Add other events
-					const participant = JSON.parse(message.messageStubParameters?.[0]) as LIDMapping
-					const action = message.messageStubParameters?.[1] as RequestJoinAction
-					const method = message.messageStubParameters?.[2] as RequestJoinMethod
-					emitGroupRequestJoin(participant, action, method)
+				case WAMessageStubType.GROUP_MEMBERSHIP_JOIN_APPROVAL_REQUEST_NON_ADMIN_ADD: {
+					const rawParticipant = message.messageStubParameters?.[0]
+					if (typeof rawParticipant === 'string') {
+						let participant: LIDMapping | undefined
+						try {
+							participant = JSON.parse(rawParticipant) as LIDMapping
+						} catch {
+							logger?.warn({ rawParticipant }, 'failed to parse join request participant')
+						}
+
+						if (participant) {
+							const action = message.messageStubParameters?.[1] as RequestJoinAction
+							const method = message.messageStubParameters?.[2] as RequestJoinMethod
+							emitGroupRequestJoin(participant, action, method)
+						}
+					}
+
 					break
+				}
 			}
 		}
 

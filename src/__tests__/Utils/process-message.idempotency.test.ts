@@ -75,7 +75,7 @@ const realMessage = (id: string): WAMessage => ({
 
 describe('processMessage — idempotency guard (M8)', () => {
 	it('skips a second pass with the same (msgId, sender) when the cache is supplied', async () => {
-		const cache = new NodeCache<boolean>({ stdTTL: 600, useClones: false }) as unknown as CacheStore
+		const cache = new NodeCache<boolean>({ stdTTL: 600, useClones: false, checkperiod: 0 }) as unknown as CacheStore
 		const { ctx, emittedAll } = makeContext(cache)
 
 		const msg = realMessage('msg-1')
@@ -100,7 +100,7 @@ describe('processMessage — idempotency guard (M8)', () => {
 	})
 
 	it('different (msgId, sender) pairs are independent', async () => {
-		const cache = new NodeCache<boolean>({ stdTTL: 600, useClones: false }) as unknown as CacheStore
+		const cache = new NodeCache<boolean>({ stdTTL: 600, useClones: false, checkperiod: 0 }) as unknown as CacheStore
 		const { ctx, emittedAll } = makeContext(cache)
 
 		await processMessage(realMessage('msg-1'), ctx)
@@ -183,7 +183,7 @@ describe('processMessage — idempotency guard (M8)', () => {
 		// A retry / redelivery for the same id then silently fell into the
 		// "already processed" branch and the message was lost. The fix
 		// wraps the body in try/catch and `del`s the key on throw.
-		const cache = new NodeCache<boolean>({ stdTTL: 600, useClones: false }) as unknown as CacheStore
+		const cache = new NodeCache<boolean>({ stdTTL: 600, useClones: false, checkperiod: 0 }) as unknown as CacheStore
 		const { ctx } = makeContext(cache)
 
 		// Make the body throw by handing it a getMessage that itself throws

@@ -31,6 +31,12 @@ export type EconomyOptions = {
 
 const norm = (jid: string): string => jidNormalizedUser(jid) || jid
 
+const assertFiniteNumber = (value: number, label: string): void => {
+	if (!Number.isFinite(value)) {
+		throw new Boom(`Invalid ${label}: must be a finite number`, { statusCode: 400 })
+	}
+}
+
 /**
  * Community bot gamification engine: virtual wallet & bank transfers, quadratic XP/leveling,
  * daily streak check-ins, ranked leaderboards, and interactive trivia rounds.
@@ -68,12 +74,14 @@ export class WiersectEconomyEngine {
 	}
 
 	addCoins(jid: string, delta: number): EconomyProfile {
+		assertFiniteNumber(delta, 'delta')
 		const profile = this.getProfile(jid)
 		profile.coins = Math.max(0, profile.coins + Math.round(delta))
 		return profile
 	}
 
 	deposit(jid: string, amount: number): EconomyProfile {
+		assertFiniteNumber(amount, 'amount')
 		const amt = Math.floor(amount)
 		const profile = this.getProfile(jid)
 		if (amt <= 0 || profile.coins < amt) {
@@ -86,6 +94,7 @@ export class WiersectEconomyEngine {
 	}
 
 	withdraw(jid: string, amount: number): EconomyProfile {
+		assertFiniteNumber(amount, 'amount')
 		const amt = Math.floor(amount)
 		const profile = this.getProfile(jid)
 		if (amt <= 0 || profile.bank < amt) {
@@ -103,6 +112,8 @@ export class WiersectEconomyEngine {
 		amount: number,
 		taxRate = 0
 	): { sent: number; tax: number; sender: EconomyProfile; receiver: EconomyProfile } {
+		assertFiniteNumber(amount, 'amount')
+		assertFiniteNumber(taxRate, 'taxRate')
 		const amt = Math.floor(amount)
 		const sender = this.getProfile(fromJid)
 		const receiver = this.getProfile(toJid)
@@ -125,6 +136,7 @@ export class WiersectEconomyEngine {
 		jid: string,
 		amount: number
 	): { profile: EconomyProfile; leveledUp: boolean; previousLevel: number; newLevel: number } {
+		assertFiniteNumber(amount, 'amount')
 		const profile = this.getProfile(jid)
 		const previousLevel = profile.level
 		profile.xp = Math.max(0, profile.xp + Math.max(0, Math.round(amount)))
@@ -138,6 +150,7 @@ export class WiersectEconomyEngine {
 	}
 
 	claimDaily(jid: string, now = Date.now()): { ok: boolean; reward: number; streak: number; nextClaimInMs: number } {
+		assertFiniteNumber(now, 'now')
 		const profile = this.getProfile(jid)
 		const elapsed = now - profile.lastDailyAt
 		if (profile.lastDailyAt > 0 && elapsed < this.dailyCooldownMs) {
@@ -186,10 +199,16 @@ export class WiersectEconomyEngine {
 	}
 
 	startTrivia(chatJid: string, q: TriviaQuestion, timeoutMs = 60_000): TriviaQuestion {
+		const answers = q.answers.map(ans => ans.trim()).filter(Boolean)
+		const rawCoins = q.rewardCoins ?? 150
+		const rawXp = q.rewardXp ?? 50
+		const rewardCoins = Number.isFinite(rawCoins) ? Math.max(0, rawCoins) : 0
+		const rewardXp = Number.isFinite(rawXp) ? Math.max(0, rawXp) : 0
 		const entry: TriviaQuestion = {
 			...q,
-			rewardCoins: q.rewardCoins ?? 150,
-			rewardXp: q.rewardXp ?? 50,
+			answers,
+			rewardCoins,
+			rewardXp,
 			expiresAt: q.expiresAt ?? Date.now() + timeoutMs
 		}
 		this.activeTrivia.set(norm(chatJid), entry)
@@ -208,20 +227,24 @@ export class WiersectEconomyEngine {
 			return { won: false, rewardCoins: 0, rewardXp: 0 }
 		}
 
-		if (active.expiresAt && active.expiresAt <= now) {
+		if (active.expiresAt !== undefined && active.expiresAt <= now) {
 			this.activeTrivia.delete(chatKey)
 			return { won: false, rewardCoins: 0, rewardXp: 0 }
 		}
 
 		const normalizedGuess = guess.trim().toLowerCase()
+		if (!normalizedGuess) {
+			return { won: false, rewardCoins: 0, rewardXp: 0 }
+		}
+
 		const matched = active.answers.some(ans => ans.trim().toLowerCase() === normalizedGuess)
 		if (!matched) {
 			return { won: false, rewardCoins: 0, rewardXp: 0 }
 		}
 
 		this.activeTrivia.delete(chatKey)
-		const rewardCoins = active.rewardCoins ?? 150
-		const rewardXp = active.rewardXp ?? 50
+		const rewardCoins = Math.max(0, active.rewardCoins ?? 150)
+		const rewardXp = Math.max(0, active.rewardXp ?? 50)
 		this.addCoins(senderJid, rewardCoins)
 		this.awardXp(senderJid, rewardXp)
 		return { won: true, rewardCoins, rewardXp }

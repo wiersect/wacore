@@ -36,38 +36,38 @@ const silentLogger = (): ILogger =>
 describe('event-buffer — re-entrant flush race (M6)', () => {
 	it('re-entrant events emitted from a listener during flush survive the next flush', async () => {
 		const ev = makeEventBuffer(silentLogger())
-		const observed: string[] = []
-		let reentered = false
+		try {
+			const observed: string[] = []
+			let reentered = false
 
-		ev.process(async data => {
-			const upserts = (data as BaileysEventMap)['chats.upsert']
-			if (upserts) {
-				for (const c of upserts) if (c.id) observed.push(c.id)
-			}
+			ev.process(async data => {
+				const upserts = (data as BaileysEventMap)['chats.upsert']
+				if (upserts) {
+					for (const c of upserts) if (c.id) observed.push(c.id)
+				}
 
-			// Re-enter ONCE: while flushing the initial event, schedule another.
-			if (!reentered) {
-				reentered = true
-				ev.buffer()
-				ev.emit('chats.upsert', [{ id: 'reentrant@s.whatsapp.net', conversationTimestamp: 0, unreadCount: 0 } as any])
-			}
-		})
+				// Re-enter ONCE: while flushing the initial event, schedule another.
+				if (!reentered) {
+					reentered = true
+					ev.buffer()
+					ev.emit('chats.upsert', [{ id: 'reentrant@s.whatsapp.net', conversationTimestamp: 0, unreadCount: 0 } as any])
+				}
+			})
 
-		ev.buffer()
-		ev.emit('chats.upsert', [{ id: 'initial@s.whatsapp.net', conversationTimestamp: 0, unreadCount: 0 } as any])
-		ev.flush()
+			ev.buffer()
+			ev.emit('chats.upsert', [{ id: 'initial@s.whatsapp.net', conversationTimestamp: 0, unreadCount: 0 } as any])
+			ev.flush()
 
-		// Let the first listener delivery settle.
-		await new Promise(r => setTimeout(r, 30))
+			// Let the first listener delivery settle.
+			await new Promise(r => setTimeout(r, 30))
 
-		// Drain whatever the listener buffered re-entrantly.
-		ev.flush()
-		await new Promise(r => setTimeout(r, 30))
+			// Drain whatever the listener buffered re-entrantly.
+			ev.flush()
+			await new Promise(r => setTimeout(r, 30))
 
-		expect(observed).toEqual(['initial@s.whatsapp.net', 'reentrant@s.whatsapp.net'])
+			expect(observed).toEqual(['initial@s.whatsapp.net', 'reentrant@s.whatsapp.net'])
+		} finally {
+			ev.destroy()
+		}
 	})
-
-	it.todo(
-		'createBufferedFunction does not race on nested invocations sharing bufferCount — Stage 7 replaces the ad-hoc counter with a LockManager-backed serialization; the race window depends on cross-microtask scheduling that the synthetic harness here cannot reliably reproduce'
-	)
 })

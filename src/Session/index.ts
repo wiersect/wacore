@@ -103,7 +103,7 @@ const maybeMigrateFolder = async (
 	saveCreds: () => Promise<void>,
 	logger?: ILogger
 ): Promise<void> => {
-	if (!folder || targetState.creds.registered || !(await pathExists(folder))) {
+	if (!folder || targetState.creds.registered || Boolean(targetState.creds.me?.id) || !(await pathExists(folder))) {
 		return
 	}
 
@@ -115,6 +115,24 @@ const maybeMigrateFolder = async (
 			logger
 		})
 		await saveCreds()
+	}
+}
+
+const migrateOrClose = async (
+	handle: { state: AuthenticationState; saveCreds: () => Promise<void>; close: () => void | Promise<void> },
+	folder: string | undefined,
+	logger?: ILogger
+): Promise<void> => {
+	try {
+		await maybeMigrateFolder(folder, handle.state, handle.saveCreds, logger)
+	} catch (error) {
+		try {
+			await handle.close()
+		} catch {
+			// Best-effort cleanup so original migration error propagates
+		}
+
+		throw error
 	}
 }
 
@@ -229,10 +247,9 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 			prefix: 'prefix' in opts ? opts.prefix : undefined,
 			ttlSec: 'ttlSec' in opts ? opts.ttlSec : undefined
 		})
-		await maybeMigrateFolder(
+		await migrateOrClose(
+			redisAuth,
 			'migrateFromFolder' in opts ? opts.migrateFromFolder : undefined,
-			redisAuth.state,
-			redisAuth.saveCreds,
 			'logger' in opts ? opts.logger : undefined
 		)
 		return {
@@ -252,7 +269,7 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 			autoCreateTables: target.autoCreateTables,
 			ownsExecutor: target.ownsExecutor
 		})
-		await maybeMigrateFolder(target.migrateFromFolder, sqlAuth.state, sqlAuth.saveCreds, target.logger)
+		await migrateOrClose(sqlAuth, target.migrateFromFolder, target.logger)
 		return {
 			state: sqlAuth.state,
 			saveCreds: sqlAuth.saveCreds,
@@ -267,7 +284,7 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 			sessionId: target.sessionId,
 			close: target.close
 		})
-		await maybeMigrateFolder(target.migrateFromFolder, docAuth.state, docAuth.saveCreds, target.logger)
+		await migrateOrClose(docAuth, target.migrateFromFolder, target.logger)
 		return {
 			state: docAuth.state,
 			saveCreds: docAuth.saveCreds,
@@ -284,7 +301,7 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 			headers: target.headers,
 			fetchImpl: target.fetchImpl
 		})
-		await maybeMigrateFolder(target.migrateFromFolder, kvAuth.state, kvAuth.saveCreds, target.logger)
+		await migrateOrClose(kvAuth, target.migrateFromFolder, target.logger)
 		return {
 			state: kvAuth.state,
 			saveCreds: kvAuth.saveCreds,
@@ -300,7 +317,7 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 			flushDebounceMs: target.flushDebounceMs,
 			kdf: target.kdf
 		})
-		await maybeMigrateFolder(target.migrateFromFolder, vault.state, vault.saveCreds, target.logger)
+		await migrateOrClose(vault, target.migrateFromFolder, target.logger)
 		return {
 			state: vault.state,
 			saveCreds: vault.saveCreds,
@@ -320,7 +337,7 @@ export const useWiersectAuthState = async (target: WiersectSessionTarget): Promi
 		}
 
 		const sqlite = await useSqliteAuthState({ dbPath })
-		await maybeMigrateFolder(migrateFromFolder, sqlite.state, sqlite.saveCreds, logger)
+		await migrateOrClose(sqlite, migrateFromFolder, logger)
 		return {
 			state: sqlite.state,
 			saveCreds: sqlite.saveCreds,

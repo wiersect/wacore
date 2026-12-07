@@ -1,7 +1,20 @@
-import { Boom } from '@hapi/boom'
+import type { Boom } from '@hapi/boom'
 import NodeCache from '@cacheable/node-cache'
 import readline from 'readline'
-import makeWASocket, { CacheStore, DEFAULT_CONNECTION_CONFIG, DisconnectReason, fetchLatestBaileysVersion, generateMessageIDV2, getAggregateVotesInPollMessage, isJidNewsletter, makeCacheableSignalKeyStore, proto, useMultiFileAuthState, WAMessageContent, WAMessageKey } from '../src'
+import makeWASocket, {
+	type CacheStore,
+	DEFAULT_CONNECTION_CONFIG,
+	DisconnectReason,
+	fetchLatestWiersectVersion,
+	generateMessageIDV2,
+	getAggregateVotesInPollMessage,
+	isJidNewsletter,
+	makeCacheableSignalKeyStore,
+	proto,
+	useMultiFileAuthState,
+	type WAMessageContent,
+	type WAMessageKey
+} from '../src'
 import P from 'pino'
 
 const logger = P({
@@ -30,21 +43,29 @@ const usePairingCode = process.argv.includes('--use-pairing-code')
 // keep this out of the socket itself, so as to prevent a message decryption/encryption loop across socket restarts
 const msgRetryCounterCache = new NodeCache() as CacheStore
 
-const onDemandMap = new Map<string, string>()
+const question = (text: string): Promise<string> => {
+	if (!usePairingCode) {
+		return Promise.resolve('')
+	}
 
-// Read line interface
-const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
-const question = (text: string) => new Promise<string>((resolve) => rl.question(text, resolve))
+	return new Promise(resolve => {
+		const rl = readline.createInterface({ input: process.stdin, output: process.stdout })
+		rl.question(text, answer => {
+			rl.close()
+			resolve(answer)
+		})
+	})
+}
 
 // start a connection
-const startSock = async() => {
-	const { state, saveCreds } = await useMultiFileAuthState('baileys_auth_info')
+const startSock = async () => {
+	const { state, saveCreds } = await useMultiFileAuthState('wiersect_auth_info')
 	// NOTE: For unit testing purposes only
 	if (process.env.ADV_SECRET_KEY) {
 		state.creds.advSecretKey = process.env.ADV_SECRET_KEY
 	}
 	// fetch latest version of WA Web
-	const { version, isLatest } = await fetchLatestBaileysVersion()
+	const { version, isLatest } = await fetchLatestWiersectVersion()
 	logger.debug({version: version.join('.'), isLatest}, `using latest WA version`)
 
 	const sock = makeWASocket({
@@ -78,7 +99,7 @@ const startSock = async() => {
 				if(connection === 'close') {
 					// reconnect if not logged out
 					if((lastDisconnect?.error as Boom)?.output?.statusCode !== DisconnectReason.loggedOut) {
-						startSock()
+						void startSock()
 					} else {
 						logger.fatal('Connection closed. You are logged out.')
 					}
@@ -211,12 +232,12 @@ const startSock = async() => {
 				}
 			}
 
-			if(events['chats.delete']) {
-				logger.debug('chats deleted ', events['chats.delete'])
+			if (events['chats.delete']) {
+				logger.debug({ chats: events['chats.delete'] }, 'chats deleted')
 			}
 
-			if(events['group.member-tag.update']) {
-				logger.debug('group member tag update', JSON.stringify(events['group.member-tag.update'], undefined, 2))
+			if (events['group.member-tag.update']) {
+				logger.debug({ update: events['group.member-tag.update'] }, 'group member tag update')
 			}
 		}
 	)
@@ -232,4 +253,4 @@ const startSock = async() => {
 	}
 }
 
-startSock()
+void startSock()

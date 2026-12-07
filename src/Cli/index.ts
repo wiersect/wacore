@@ -1,9 +1,12 @@
 import { execFileSync } from 'node:child_process'
 import { promises as fs } from 'node:fs'
+import { createRequire } from 'node:module'
 import { arch, platform, totalmem } from 'node:os'
 import { basename, join, resolve } from 'node:path'
+import P from 'pino'
 import { inspectBackupHeader } from '../Backup'
 import { renderWiersectBanner, WIERSECT_NAME, WIERSECT_VERSION } from '../Branding'
+import { connectWiersect } from '../Client'
 import { renderQrTerminal } from '../Qr'
 import { createWiersectTestHarness } from '../Testing'
 
@@ -34,7 +37,148 @@ export type DoctorReport = {
 
 const VALID_TEMPLATES = new Set<CliTemplateName>(['basic', 'group-admin', 'store-bot', 'ai-agent', 'gateway'])
 
-const checkOptionalModule = async (specifier: string): Promise<boolean> => {
+const VAULT_HEADER_BYTES = 40
+const VAULT_IV_BYTES = 12
+const VAULT_TAG_BYTES = 16
+const VAULT_MIN_BYTES = VAULT_HEADER_BYTES + VAULT_IV_BYTES + VAULT_TAG_BYTES
+
+const INIT_USAGE = 'Usage: wacore init <directory> [--template basic|group-admin|store-bot|ai-agent|gateway]'
+const DOCTOR_USAGE = 'Usage: wacore doctor [--json]'
+const VAULT_USAGE = 'Usage: wacore vault inspect <file.vault>'
+const BACKUP_USAGE = 'Usage: wacore backup inspect <file.wbkp>'
+const QR_USAGE = 'Usage: wacore qr <text>'
+const MCP_USAGE = 'Usage: wacore mcp [--session <target>] [--store <target>] [--mock|--offline]'
+const VERSION_USAGE = 'Usage: wacore version'
+
+const hasHelpFlag = (args: string[]): boolean => args.includes('--help') || args.includes('-h')
+
+const resolveSessionOrStoreTarget = (target: string, cwd: string): string => {
+	if (target === ':memory:' || /^rediss?:\/\//i.test(target)) {
+		return target
+	}
+
+	return resolve(cwd, target)
+}
+
+type ParsedInitArgs = {
+	targetDir?: string
+	template: string
+	error?: string
+}
+
+const parseInitArgs = (args: string[]): ParsedInitArgs => {
+	let targetDir: string | undefined
+	let template = 'basic'
+
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!
+		if (arg === '--template' || arg === '-t') {
+			const next = args[i + 1]
+			if (!next || next.startsWith('-')) {
+				return { template, error: 'Missing value for --template' }
+			}
+
+			template = next
+			i++
+			continue
+		}
+
+		if (arg.startsWith('--template=')) {
+			const value = arg.slice('--template='.length)
+			if (!value) {
+				return { template, error: 'Missing value for --template' }
+			}
+
+			template = value
+			continue
+		}
+
+		if (arg.startsWith('-')) {
+			return { template, error: `Unknown option "${arg}"` }
+		}
+
+		targetDir ??= arg
+	}
+
+	return { targetDir, template }
+}
+
+type ParsedMcpArgs = {
+	mock: boolean
+	session?: string
+	store?: string
+	error?: string
+}
+
+const parseMcpArgs = (args: string[]): ParsedMcpArgs => {
+	let mock = false
+	let session: string | undefined
+	let store: string | undefined
+
+	for (let i = 0; i < args.length; i++) {
+		const arg = args[i]!
+		if (arg === '--mock' || arg === '--offline') {
+			mock = true
+			continue
+		}
+
+		if (arg === '--session') {
+			const next = args[i + 1]
+			if (!next || next.startsWith('-')) {
+				return { mock, error: 'Missing value for --session' }
+			}
+
+			session = next
+			i++
+			continue
+		}
+
+		if (arg.startsWith('--session=')) {
+			const value = arg.slice('--session='.length)
+			if (!value) {
+				return { mock, error: 'Missing value for --session' }
+			}
+
+			session = value
+			continue
+		}
+
+		if (arg === '--store') {
+			const next = args[i + 1]
+			if (!next || next.startsWith('-')) {
+				return { mock, error: 'Missing value for --store' }
+			}
+
+			store = next
+			i++
+			continue
+		}
+
+		if (arg.startsWith('--store=')) {
+			const value = arg.slice('--store='.length)
+			if (!value) {
+				return { mock, error: 'Missing value for --store' }
+			}
+
+			store = value
+			continue
+		}
+
+		return { mock, error: `Unknown option "${arg}"` }
+	}
+
+	return { mock, session, store }
+}
+
+const checkOptionalModule = async (specifier: string, cwd: string): Promise<boolean> => {
+	try {
+		const req = createRequire(join(resolve(cwd), 'package.json'))
+		req.resolve(specifier)
+		return true
+	} catch {
+		// Fall back to resolving from the package installation context
+	}
+
 	try {
 		await import(specifier)
 		return true
@@ -55,11 +199,11 @@ const checkBinary = (bin: string): boolean => {
 /**
  * Inspects host runtime, optional native accelerators, and OS media tools for `@wiersect/wacore`.
  */
-export const runDoctorCheck = async (): Promise<DoctorReport> => {
+export const runDoctorCheck = async (cwd = process.cwd()): Promise<DoctorReport> => {
 	const major = Number(process.versions.node.split('.')[0] ?? 0)
 	const [betterSqlite3, sharp] = await Promise.all([
-		checkOptionalModule('better-sqlite3'),
-		checkOptionalModule('sharp')
+		checkOptionalModule('better-sqlite3', cwd),
+		checkOptionalModule('sharp', cwd)
 	])
 	return {
 		engine: WIERSECT_NAME,
@@ -99,7 +243,9 @@ const client = await connectWiersect({
 \t]
 })
 
-client.router.command('ping', ctx => ctx.reply('Pong! Group Admin Bot aktif.'))
+client.router.command('ping', async ctx => {
+\tawait ctx.reply('Pong! Group Admin Bot aktif.')
+})
 `
 	}
 
@@ -141,6 +287,16 @@ client.router.action(/^cart_add:(.+)$/, async ctx => {
 client.router.action(/^order_confirm:/, async ctx => {
 \tconst order = cart.checkout(ctx.sender)
 \tawait ctx.reply(formatReceiptText(order, { storeName: 'Toko @wiersect/wacore' }))
+})
+
+client.router.action(/^order_cancel:/, async ctx => {
+\tcart.clearCart(ctx.sender)
+\tawait ctx.reply('Pesanan dibatalkan dan keranjang dikosongkan.')
+})
+
+client.router.onError(async (err, ctx) => {
+\tconsole.error('Store bot error:', err)
+\tawait ctx.reply(err instanceof Error ? err.message : 'Terjadi kesalahan saat memproses pesanan.')
 })
 
 await client.bridge?.start()
@@ -227,7 +383,9 @@ client.router.command('menu', async ctx => {
 \tawait client.messages.sendInteractive(ctx.chat, card, { quoted: ctx.raw })
 })
 
-client.router.action('btn_status', ctx => ctx.reply('Status bot: ONLINE'))
+client.router.action('btn_status', async ctx => {
+\tawait ctx.reply('Status bot: ONLINE')
+})
 `
 }
 
@@ -255,13 +413,15 @@ export const scaffoldWiersectProject = async (
 				private: true,
 				scripts: {
 					dev: 'tsx watch src/index.ts',
-					start: 'tsx src/index.ts',
-					build: 'tsc'
+					build: 'tsc',
+					start: 'node dist/index.js'
 				},
 				dependencies: {
-					'@wiersect/wacore': `^${WIERSECT_VERSION}`
+					'@wiersect/wacore': `^${WIERSECT_VERSION}`,
+					'better-sqlite3': '^12.11.1'
 				},
 				devDependencies: {
+					'@types/better-sqlite3': '^7.6.13',
 					'@types/node': '^22.0.0',
 					tsx: '^4.19.0',
 					typescript: '^5.7.0'
@@ -293,8 +453,10 @@ export const scaffoldWiersectProject = async (
 			'FROM node:22-alpine',
 			'WORKDIR /app',
 			'COPY package*.json ./',
-			'RUN npm install --omit=dev',
+			'RUN npm install',
 			'COPY . .',
+			'RUN npm run build && npm prune --omit=dev',
+			'RUN mkdir -p /app/data && chown -R node:node /app',
 			'USER node',
 			'EXPOSE 3000',
 			'CMD ["npm", "start"]'
@@ -313,12 +475,12 @@ export const scaffoldWiersectProject = async (
 }
 
 /**
- * Inspects the 40-byte binary header of a `WVAC` AES-256-GCM encrypted session vault file
- * without decrypting secrets or exposing credentials.
+ * Inspects the binary header of a `WVAC` AES-256-GCM encrypted session vault file
+ * (40-byte header + 12-byte IV + 16-byte auth tag = 68-byte minimum) without decrypting secrets.
  */
 export const inspectVaultFile = async (filePath: string) => {
 	const buf = await fs.readFile(resolve(filePath))
-	if (buf.length < 40 || buf.toString('ascii', 0, 4) !== 'WVAC') {
+	if (buf.length < VAULT_MIN_BYTES || buf.toString('ascii', 0, 4) !== 'WVAC') {
 		throw new Error('Not a valid @wiersect/wacore WVAC encrypted vault file')
 	}
 
@@ -330,7 +492,7 @@ export const inspectVaultFile = async (filePath: string) => {
 		scryptP: buf.readUInt8(7),
 		saltPreviewHex: buf.subarray(8, 12).toString('hex') + '...',
 		totalBytes: buf.length,
-		ciphertextBytes: Math.max(0, buf.length - 56)
+		ciphertextBytes: buf.length - VAULT_MIN_BYTES
 	}
 }
 
@@ -350,12 +512,98 @@ const printHelp = (out: (msg: string) => void): void => {
 		'  qr <text>                                                              Render a zero-dep Unicode QR in terminal'
 	)
 	out(
-		'  mcp                                                                    Start headless MCP JSON-RPC stdio server'
+		'  mcp [--session <target>] [--store <target>] [--mock|--offline]         Start headless MCP JSON-RPC stdio server'
 	)
 	out(
 		'  version                                                                Show installed @wiersect/wacore version'
 	)
 	out('  help                                                                   Show this help text')
+}
+
+const runInitCommand = async (
+	rest: string[],
+	cwd: string,
+	out: (msg: string) => void,
+	err: (msg: string) => void
+): Promise<number> => {
+	if (hasHelpFlag(rest)) {
+		out(INIT_USAGE)
+		return 0
+	}
+
+	const parsed = parseInitArgs(rest)
+	if (parsed.error) {
+		err(parsed.error)
+		err(INIT_USAGE)
+		return 1
+	}
+
+	if (!parsed.targetDir) {
+		err(INIT_USAGE)
+		return 1
+	}
+
+	if (!VALID_TEMPLATES.has(parsed.template as CliTemplateName)) {
+		err(`Unknown template "${parsed.template}". Available: ${Array.from(VALID_TEMPLATES).join(', ')}`)
+		return 1
+	}
+
+	try {
+		const res = await scaffoldWiersectProject(resolve(cwd, parsed.targetDir), parsed.template as CliTemplateName)
+		out(`Created @wiersect/wacore (${res.template}) project in ${res.directory}`)
+		out(`Files: ${res.files.join(', ')}`)
+		return 0
+	} catch (e) {
+		err(e instanceof Error ? e.message : String(e))
+		return 1
+	}
+}
+
+const runMcpCommand = async (
+	rest: string[],
+	cwd: string,
+	out: (msg: string) => void,
+	err: (msg: string) => void
+): Promise<number> => {
+	if (hasHelpFlag(rest)) {
+		out(MCP_USAGE)
+		return 0
+	}
+
+	const parsed = parseMcpArgs(rest)
+	if (parsed.error) {
+		err(parsed.error)
+		err(MCP_USAGE)
+		return 1
+	}
+
+	if (parsed.mock) {
+		const harness = createWiersectTestHarness({ mcp: true })
+		harness.client.mcp!.attachStdio(process.stdin, process.stdout)
+		return 0
+	}
+
+	try {
+		const rawSession = parsed.session ?? process.env.WIERSECT_SESSION ?? './data/session.db'
+		const rawStore = parsed.store ?? process.env.WIERSECT_STORE
+		const logger = P({ level: process.env.LOG_LEVEL ?? 'error' }, process.stderr)
+		const client = await connectWiersect({
+			session: resolveSessionOrStoreTarget(rawSession, cwd),
+			...(rawStore ? { store: resolveSessionOrStoreTarget(rawStore, cwd) } : {}),
+			mcp: true,
+			showBanner: false,
+			logger
+		})
+		const detach = client.mcp!.attachStdio(process.stdin, process.stdout)
+		process.stdin.once('end', () => {
+			detach()
+			void client.end(undefined)
+		})
+		return 0
+	} catch (e) {
+		err(e instanceof Error ? e.message : String(e))
+		return 1
+	}
 }
 
 /**
@@ -367,19 +615,31 @@ export const runWiersectCli = async (argv: string[], io: WiersectCliIo = {}): Pr
 	const cwd = io.cwd ?? process.cwd()
 
 	const cmd = argv[0] ?? 'help'
+	const rest = argv.slice(1)
+
 	if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
 		printHelp(out)
 		return 0
 	}
 
 	if (cmd === 'version' || cmd === '--version' || cmd === '-v') {
+		if (hasHelpFlag(rest)) {
+			out(VERSION_USAGE)
+			return 0
+		}
+
 		out(`${WIERSECT_NAME} v${WIERSECT_VERSION}`)
 		return 0
 	}
 
 	if (cmd === 'doctor') {
-		const report = await runDoctorCheck()
-		if (argv.includes('--json')) {
+		if (hasHelpFlag(rest)) {
+			out(DOCTOR_USAGE)
+			return 0
+		}
+
+		const report = await runDoctorCheck(cwd)
+		if (rest.includes('--json')) {
 			out(JSON.stringify(report, null, 2))
 		} else {
 			out(`${report.engine} v${report.version} — Environment Doctor`)
@@ -394,28 +654,22 @@ export const runWiersectCli = async (argv: string[], io: WiersectCliIo = {}): Pr
 	}
 
 	if (cmd === 'init') {
-		const targetArg = argv[1]
-		if (!targetArg || targetArg.startsWith('-')) {
-			err('Usage: wacore init <directory> [--template basic|group-admin|store-bot|ai-agent|gateway]')
-			return 1
-		}
-
-		const tplFlagIdx = argv.indexOf('--template')
-		const tplRaw = tplFlagIdx >= 0 ? (argv[tplFlagIdx + 1] ?? 'basic') : 'basic'
-		if (!VALID_TEMPLATES.has(tplRaw as CliTemplateName)) {
-			err(`Unknown template "${tplRaw}". Available: ${Array.from(VALID_TEMPLATES).join(', ')}`)
-			return 1
-		}
-
-		const res = await scaffoldWiersectProject(resolve(cwd, targetArg), tplRaw as CliTemplateName)
-		out(`Created @wiersect/wacore (${res.template}) project in ${res.directory}`)
-		out(`Files: ${res.files.join(', ')}`)
-		return 0
+		return runInitCommand(rest, cwd, out, err)
 	}
 
-	if (cmd === 'vault' && argv[1] === 'inspect' && argv[2]) {
+	if (cmd === 'vault') {
+		if (hasHelpFlag(rest)) {
+			out(VAULT_USAGE)
+			return 0
+		}
+
+		if (rest[0] !== 'inspect' || !rest[1]) {
+			err(VAULT_USAGE)
+			return 1
+		}
+
 		try {
-			const info = await inspectVaultFile(resolve(cwd, argv[2]))
+			const info = await inspectVaultFile(resolve(cwd, rest[1]))
 			out(JSON.stringify(info, null, 2))
 			return 0
 		} catch (e) {
@@ -424,9 +678,19 @@ export const runWiersectCli = async (argv: string[], io: WiersectCliIo = {}): Pr
 		}
 	}
 
-	if (cmd === 'backup' && argv[1] === 'inspect' && argv[2]) {
+	if (cmd === 'backup') {
+		if (hasHelpFlag(rest)) {
+			out(BACKUP_USAGE)
+			return 0
+		}
+
+		if (rest[0] !== 'inspect' || !rest[1]) {
+			err(BACKUP_USAGE)
+			return 1
+		}
+
 		try {
-			const raw = await fs.readFile(resolve(cwd, argv[2]))
+			const raw = await fs.readFile(resolve(cwd, rest[1]))
 			out(JSON.stringify(inspectBackupHeader(raw), null, 2))
 			return 0
 		} catch (e) {
@@ -435,9 +699,19 @@ export const runWiersectCli = async (argv: string[], io: WiersectCliIo = {}): Pr
 		}
 	}
 
-	if (cmd === 'qr' && argv[1]) {
+	if (cmd === 'qr') {
+		if (hasHelpFlag(rest)) {
+			out(QR_USAGE)
+			return 0
+		}
+
+		if (rest.length === 0) {
+			err(QR_USAGE)
+			return 1
+		}
+
 		try {
-			out(renderQrTerminal(argv.slice(1).join(' ')))
+			out(renderQrTerminal(rest.join(' ')))
 			return 0
 		} catch (e) {
 			err(e instanceof Error ? e.message : String(e))
@@ -446,9 +720,7 @@ export const runWiersectCli = async (argv: string[], io: WiersectCliIo = {}): Pr
 	}
 
 	if (cmd === 'mcp') {
-		const harness = createWiersectTestHarness({ mcp: true })
-		harness.client.mcp!.attachStdio(process.stdin, process.stdout)
-		return 0
+		return runMcpCommand(rest, cwd, out, err)
 	}
 
 	err(`Unknown command "${cmd}". Run "wacore help" to see available commands.`)

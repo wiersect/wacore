@@ -15,7 +15,7 @@ import type { SignalAuthState, SignalDataSet, SignalDataTypeMap, SignalKeyStore 
 import { addTransactionCapability } from '../../Utils/auth-utils'
 import { generateSignalPubKey } from '../../Utils/crypto'
 import type { ILogger } from '../../Utils/logger'
-import fixture from '../fixtures/legacy-session-rc9.json'
+import fixture from '../fixtures/legacy-session-rc9.json' with { type: 'json' }
 
 /**
  * Rolling back to rc14's JavaScript Signal engine. Sessions and group sender keys are both

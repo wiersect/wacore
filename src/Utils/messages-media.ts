@@ -123,7 +123,7 @@ const extractVideoThumb = async (
 			'image2',
 			destPath
 		]
-		execFile('ffmpeg', args, err => {
+		execFile('ffmpeg', args, { timeout: 30_000 }, err => {
 			if (err) {
 				reject(err)
 			} else {
@@ -354,10 +354,10 @@ export async function generateThumbnail(
 			await extractVideoThumb(file, imgFilename, '00:00:00', { width: 32, height: 32 })
 			const buff = await fs.readFile(imgFilename)
 			thumbnail = buff.toString('base64')
-
-			await fs.unlink(imgFilename)
 		} catch (err) {
 			options.logger?.debug('could not generate video thumb: ' + err)
+		} finally {
+			await fs.unlink(imgFilename).catch(() => {})
 		}
 	}
 
@@ -413,7 +413,12 @@ export const getHttpStream = async (
 	}
 
 	if (!response.ok) {
+		await response.body?.cancel().catch(() => {})
 		throw new Boom(`Failed to fetch stream from ${url}`, { statusCode: response.status, data: { url } })
+	}
+
+	if (!response.body) {
+		throw new Boom(`Empty response body from ${url}`, { statusCode: 502, data: { url } })
 	}
 
 	// @ts-ignore Node18+ Readable.fromWeb exists
@@ -440,6 +445,10 @@ export const encryptedStream = async (
 
 	const encFilePath = join(getTmpFilesDirectory(), mediaType + generateMessageIDV2() + '-enc')
 	const encFileWriteStream = createWriteStream(encFilePath)
+	let writeError: Error | undefined
+	encFileWriteStream.on('error', err => {
+		writeError = writeError || err
+	})
 
 	let originalFileStream: WriteStream | undefined
 	let originalFilePath: string | undefined
@@ -447,6 +456,9 @@ export const encryptedStream = async (
 	if (saveOriginalFileIfRequired) {
 		originalFilePath = join(getTmpFilesDirectory(), mediaType + generateMessageIDV2() + '-original')
 		originalFileStream = createWriteStream(originalFilePath)
+		originalFileStream.on('error', err => {
+			writeError = writeError || err
+		})
 	}
 
 	let fileLength = 0
@@ -456,6 +468,10 @@ export const encryptedStream = async (
 	const sha256Enc = Crypto.createHash('sha256')
 
 	const onChunk = async (buff: Buffer) => {
+		if (writeError) {
+			throw writeError
+		}
+
 		sha256Enc.update(buff)
 		hmac.update(buff)
 		// Handle backpressure: if write returns false, wait for drain
@@ -466,13 +482,13 @@ export const encryptedStream = async (
 
 	try {
 		for await (const data of stream) {
+			if (writeError) {
+				throw writeError
+			}
+
 			fileLength += data.length
 
-			if (
-				type === 'remote' &&
-				(opts as any)?.maxContentLength &&
-				fileLength + data.length > (opts as any).maxContentLength
-			) {
+			if (type === 'remote' && (opts as any)?.maxContentLength && fileLength > (opts as any).maxContentLength) {
 				throw new Boom(`content length exceeded when encrypting "${type}"`, {
 					data: { media, type }
 				})
@@ -495,6 +511,10 @@ export const encryptedStream = async (
 
 		const fileSha256 = sha256Plain.digest()
 		const fileEncSha256 = sha256Enc.digest()
+
+		if (writeError) {
+			throw writeError
+		}
 
 		encFileWriteStream.write(mac)
 
@@ -531,13 +551,16 @@ export const encryptedStream = async (
 		sha256Enc.destroy()
 		stream.destroy()
 
-		try {
-			await fs.unlink(encFilePath)
-			if (originalFilePath) {
-				await fs.unlink(originalFilePath)
+		const unlinkTasks = [fs.unlink(encFilePath)]
+		if (originalFilePath) {
+			unlinkTasks.push(fs.unlink(originalFilePath))
+		}
+
+		const unlinkResults = await Promise.allSettled(unlinkTasks)
+		for (const res of unlinkResults) {
+			if (res.status === 'rejected') {
+				logger?.error({ err: res.reason }, 'failed deleting tmp files')
 			}
-		} catch (err) {
-			logger?.error({ err }, 'failed deleting tmp files')
 		}
 
 		throw error
@@ -693,10 +716,11 @@ export const downloadEncryptedContent = async (
 			: {}),
 		Origin: DEFAULT_ORIGIN
 	}
+	const hasCallerRange = Object.keys(headers).some(name => name.toLowerCase() === 'range')
 	if (startChunk || endChunk) {
 		headers.Range = `bytes=${startChunk}-`
 		if (endChunk) {
-			headers.Range += endChunk
+			headers.Range += endChunk - 1
 		}
 	}
 
@@ -718,13 +742,15 @@ export const downloadEncryptedContent = async (
 	let aes: Crypto.Decipher | undefined
 	// the MAC covers the whole file, so it can only be checked on a full download.
 	// A Range header the caller set itself also makes this a partial download.
-	const isPartial = Boolean(startByte || endByte || Object.keys(headers).some(name => name.toLowerCase() === 'range'))
+	const isPartial = Boolean(startByte || endByte || hasCallerRange)
 	const hmac = !isPartial && macKey ? Crypto.createHmac('sha256', macKey).update(iv) : undefined
 
 	const pushBytes = (bytes: Buffer, push: (bytes: Buffer) => void) => {
-		if (startByte || endByte) {
-			const start = bytesFetched >= startByte! ? undefined : Math.max(startByte! - bytesFetched, 0)
-			const end = bytesFetched + bytes.length < endByte! ? undefined : Math.max(endByte! - bytesFetched, 0)
+		if (startByte !== undefined || endByte !== undefined) {
+			const start =
+				startByte === undefined || bytesFetched >= startByte ? undefined : Math.max(startByte - bytesFetched, 0)
+			const end =
+				endByte === undefined || bytesFetched + bytes.length < endByte ? undefined : Math.max(endByte - bytesFetched, 0)
 
 			push(bytes.slice(start, end))
 
@@ -738,11 +764,17 @@ export const downloadEncryptedContent = async (
 		transform(chunk, _, callback) {
 			let data = remainingBytes.length ? Buffer.concat([remainingBytes, chunk]) : chunk
 
-			// when checking the MAC, hold back the last bytes: they may be the MAC itself
-			const reserved = hmac ? MEDIA_MAC_LENGTH : 0
+			// hold back the trailing MAC bytes whenever downloading through EOF
+			const reserved = !endByte && !hasCallerRange ? MEDIA_MAC_LENGTH : 0
 			const decryptLength = toSmallestChunkSize(Math.max(data.length - reserved, 0))
 			remainingBytes = data.slice(decryptLength)
 			data = data.slice(0, decryptLength)
+
+			if (data.length === 0) {
+				callback()
+				return
+			}
+
 			hmac?.update(data)
 
 			if (!aes) {
@@ -800,13 +832,15 @@ export const downloadEncryptedContent = async (
 
 export function extensionForMediaMessage(message: WAMessageContent) {
 	const getExtension = (mimetype: string) => mimetype.split(';')[0]?.split('/')[1]
-	const type = Object.keys(message)[0] as Exclude<MessageType, 'toJSON'>
+	const type = Object.keys(message).find(
+		k => (k === 'conversation' || k.includes('Message')) && k !== 'senderKeyDistributionMessage'
+	) as Exclude<MessageType, 'toJSON'> | undefined
 	let extension: string
 	if (type === 'locationMessage' || type === 'liveLocationMessage' || type === 'productMessage') {
-		extension = '.jpeg'
+		extension = 'jpeg'
 	} else {
-		const messageContent = message[type] as WAGenericMediaMessage
-		extension = getExtension(messageContent.mimetype!)!
+		const messageContent = type ? (message[type] as WAGenericMediaMessage | undefined) : undefined
+		extension = messageContent?.mimetype ? (getExtension(messageContent.mimetype) ?? '') : ''
 	}
 
 	return extension
@@ -1042,7 +1076,7 @@ export const getWAUploadToServer = (
 					throw new Error(`upload failed, reason: ${JSON.stringify(result)}`)
 				}
 			} catch (error: any) {
-				const isLast = hostname === hosts[uploadInfo.hosts.length - 1]?.hostname
+				const isLast = hostname === hosts[hosts.length - 1]?.hostname
 				logger.warn(
 					{ trace: error?.stack, uploadResult: result },
 					`Error in uploading to ${hostname} ${isLast ? '' : ', retrying...'}`
@@ -1108,7 +1142,10 @@ export const encryptMediaRetryRequest = (key: WAMessageKey, mediaKey: Buffer | U
 }
 
 export const decodeMediaRetryNode = (node: BinaryNode) => {
-	const rmrNode = getBinaryNodeChild(node, 'rmr')!
+	const rmrNode = getBinaryNodeChild(node, 'rmr')
+	if (!rmrNode) {
+		throw new Boom('Missing rmr node in media retry receipt', { statusCode: 400, data: node })
+	}
 
 	const event: BaileysEventMap['messages.media-update'][number] = {
 		key: {

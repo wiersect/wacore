@@ -161,7 +161,7 @@ const generatePatchMac = (
 export const newLTHashState = (): LTHashState => ({ version: 0, hash: Buffer.alloc(128), indexValueMap: {} })
 
 export const ensureLTHashStateVersion = (state: LTHashState): LTHashState => {
-	if (typeof state.version !== 'number' || isNaN(state.version)) {
+	if (typeof state.version !== 'number' || !Number.isFinite(state.version) || state.version < 0) {
 		state.version = 0
 	}
 
@@ -287,7 +287,11 @@ export const decodeSyncdMutations = async (
 			continue
 		}
 
-		const content = record.value!.blob!
+		const content = record.value?.blob
+		if (!content || content.length < 32) {
+			continue
+		}
+
 		const encContent = content.subarray(0, -32)
 		const ogValueMac = content.subarray(-32)
 		if (validateMacs) {
@@ -419,11 +423,11 @@ export const extractSyncdPatches = async (result: BinaryNode, options: RequestIn
 
 			let snapshot: proto.ISyncdSnapshot | undefined = undefined
 			if (snapshotNode && !!snapshotNode.content) {
-				if (!Buffer.isBuffer(snapshotNode)) {
+				if (!Buffer.isBuffer(snapshotNode.content)) {
 					snapshotNode.content = Buffer.from(Object.values(snapshotNode.content))
 				}
 
-				const blobRef = proto.ExternalBlobReference.decode(snapshotNode.content as Buffer)
+				const blobRef = proto.ExternalBlobReference.decode(snapshotNode.content)
 				const data = await downloadExternalBlob(blobRef, options, host)
 				snapshot = proto.SyncdSnapshot.decode(data)
 			}
@@ -551,7 +555,7 @@ export const decodePatches = async (
 			logger?.trace({ name, version }, 'downloading external patch')
 			const ref = await downloadExternalPatch(syncd.externalMutations, options, host)
 			logger?.debug({ name, version, mutations: ref.mutations.length }, 'downloaded external patch')
-			syncd.mutations?.push(...ref.mutations)
+			syncd.mutations = [...(syncd.mutations || []), ...ref.mutations]
 		}
 
 		const patchVersion = toNumber(version!.version)

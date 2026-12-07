@@ -307,8 +307,9 @@ export function makeLibSignalRepository(
 			if (!fromJid || (!isLidUser(toJid) && !isHostedLidUser(toJid))) return { migrated: 0, skipped: 0, total: 0 }
 			if (!isPnUser(fromJid) && !isHostedPnUser(fromJid)) return { migrated: 0, skipped: 0, total: 1 }
 
-			const pn = jidDecode(fromJid)!
-			const lid = jidDecode(toJid)!
+			const pn = jidDecode(fromJid)
+			const lid = jidDecode(toJid)
+			if (!pn?.user || !lid?.user) return { migrated: 0, skipped: 0, total: 0 }
 			const { [pn.user]: userDevices } = await parsedKeys.get('device-list', [pn.user])
 			// No `device-list` (a 6.x store): take the devices from the stored
 			// session ids, or at least the primary device.
@@ -364,19 +365,19 @@ export function makeLibSignalRepository(
 }
 
 const jidToSignalProtocolAddress = (jid: string): SignalAddress => {
-	const decoded = jidDecode(jid)!
-	const { user, device, server, domainType } = decoded
-
-	if (!user) {
+	const decoded = jidDecode(jid)
+	if (!decoded?.user) {
 		throw new Error(
-			`JID decoded but user is empty: "${jid}" -> user: "${user}", server: "${server}", device: ${device}`
+			`JID decoded but user is empty: "${jid}" -> user: "${decoded?.user}", server: "${decoded?.server}", device: ${decoded?.device}`
 		)
 	}
+
+	const { user, device, server, domainType } = decoded
 
 	const signalUser = domainType !== WAJIDDomains.WHATSAPP ? `${user}_${domainType}` : user
 	const finalDevice = device || 0
 
-	if (device === 99 && decoded.server !== 'hosted' && decoded.server !== 'hosted.lid') {
+	if (device === 99 && server !== 'hosted' && server !== 'hosted.lid') {
 		throw new Error('Unexpected non-hosted device JID with device 99. This ID seems invalid. ID:' + jid)
 	}
 

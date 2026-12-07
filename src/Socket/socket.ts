@@ -121,14 +121,14 @@ export const makeSocket = (config: SocketConfig) => {
 		)
 	}
 
-	const url = typeof waWebSocketUrl === 'string' ? new URL(waWebSocketUrl) : waWebSocketUrl
+	const url = new URL(waWebSocketUrl.toString())
 
 	if (config.mobile || url.protocol === 'tcp:') {
 		throw new Boom('Mobile API is not supported anymore', { statusCode: DisconnectReason.loggedOut })
 	}
 
-	if (url.protocol === 'wss' && authState?.creds?.routingInfo) {
-		url.searchParams.append('ED', authState.creds.routingInfo.toString('base64url'))
+	if (url.protocol === 'wss:' && authState?.creds?.routingInfo) {
+		url.searchParams.set('ED', authState.creds.routingInfo.toString('base64url'))
 	}
 
 	/**
@@ -199,15 +199,7 @@ export const makeSocket = (config: SocketConfig) => {
 	 */
 	const inFlightQueryTags = new Set<string>()
 
-	/**
-	 * Wait for a message with a certain tag to be received.
-	 *
-	 * Stage 8 (M9): on timeout this now throws a typed `QueryTimeoutError`
-	 * instead of resolving `undefined`. The previous behavior let downstream
-	 * `if (result && 'tag' in result)` checks fall through, masking timeouts
-	 * as "missing tag" or "TypeError on result.tag" depending on the caller.
-	 */
-	const waitForMessage = async <T>(msgId: string, timeoutMs = defaultQueryTimeoutMs): Promise<T> => {
+	const createMessageWaiter = <T>(msgId: string, timeoutMs = defaultQueryTimeoutMs) => {
 		if (inFlightQueryTags.has(msgId)) {
 			// Should not happen under normal use — `query` auto-generates ids
 			// — but a caller that hand-rolls a tag could collide. The
@@ -227,56 +219,86 @@ export const makeSocket = (config: SocketConfig) => {
 
 		let onRecv: ((data: T) => void) | undefined
 		let onErr: ((err: Error) => void) | undefined
+		let cancelWaiter: ((reason?: Error) => void) | undefined
 		let resolvedOnce = false
-		try {
-			const result = await promiseTimeout<T>(timeoutMs, (resolve, reject) => {
-				onRecv = data => {
-					if (resolvedOnce) {
-						// Server emitted a second stanza for the same tag.
-						// Surface it so operators can investigate; the first
-						// response has already been delivered to the caller.
-						logger?.warn?.({ msgId }, 'duplicate response for in-flight query tag (later response dropped)')
-						return
-					}
 
-					resolvedOnce = true
-					resolve(data)
-				}
-
-				onErr = err => {
-					reject(
-						err ||
-							new Boom('Connection Closed', {
-								statusCode: DisconnectReason.connectionClosed
-							})
-					)
-				}
-
-				ws.on(`TAG:${msgId}`, onRecv)
-				ws.on('close', onErr)
-				ws.on('error', onErr)
-
-				return () => reject(new Boom('Query Cancelled'))
-			})
-			return result
-		} catch (error) {
-			if (error instanceof Boom && error.output?.statusCode === DisconnectReason.timedOut) {
-				logger?.warn?.({ msgId }, 'timed out waiting for message')
-				throw new Boom(`Timed out waiting for response to query ${msgId}`, {
-					statusCode: DisconnectReason.timedOut,
-					data: { msgId, timeoutMs }
-				})
+		const cleanup = () => {
+			inFlightQueryTags.delete(msgId)
+			if (onRecv) {
+				ws.off(`TAG:${msgId}`, onRecv)
+				onRecv = undefined
 			}
 
-			throw error
-		} finally {
-			inFlightQueryTags.delete(msgId)
-			if (onRecv) ws.off(`TAG:${msgId}`, onRecv)
 			if (onErr) {
 				ws.off('close', onErr)
 				ws.off('error', onErr)
+				onErr = undefined
 			}
 		}
+
+		const promise = promiseTimeout<T>(timeoutMs, (resolve, reject) => {
+			cancelWaiter = reason => {
+				reject(reason ?? new Boom('Query Cancelled', { statusCode: DisconnectReason.connectionClosed }))
+			}
+
+			onRecv = data => {
+				if (resolvedOnce) {
+					// Server emitted a second stanza for the same tag.
+					// Surface it so operators can investigate; the first
+					// response has already been delivered to the caller.
+					logger?.warn?.({ msgId }, 'duplicate response for in-flight query tag (later response dropped)')
+					return
+				}
+
+				resolvedOnce = true
+				resolve(data)
+			}
+
+			onErr = err => {
+				reject(
+					err ||
+						new Boom('Connection Closed', {
+							statusCode: DisconnectReason.connectionClosed
+						})
+				)
+			}
+
+			ws.on(`TAG:${msgId}`, onRecv)
+			ws.on('close', onErr)
+			ws.on('error', onErr)
+		})
+			.catch(error => {
+				if (error instanceof Boom && error.output?.statusCode === DisconnectReason.timedOut) {
+					logger?.warn?.({ msgId }, 'timed out waiting for message')
+					throw new Boom(`Timed out waiting for response to query ${msgId}`, {
+						statusCode: DisconnectReason.timedOut,
+						data: { msgId, timeoutMs }
+					})
+				}
+
+				throw error
+			})
+			.finally(cleanup)
+
+		return {
+			promise,
+			cancel: (reason?: Error) => {
+				cleanup()
+				cancelWaiter?.(reason)
+			}
+		}
+	}
+
+	/**
+	 * Wait for a message with a certain tag to be received.
+	 *
+	 * Stage 8 (M9): on timeout this now throws a typed `QueryTimeoutError`
+	 * instead of resolving `undefined`. The previous behavior let downstream
+	 * `if (result && 'tag' in result)` checks fall through, masking timeouts
+	 * as "missing tag" or "TypeError on result.tag" depending on the caller.
+	 */
+	const waitForMessage = async <T>(msgId: string, timeoutMs = defaultQueryTimeoutMs): Promise<T> => {
+		return createMessageWaiter<T>(msgId, timeoutMs).promise
 	}
 
 	/** send a query, and wait for its response. auto-generates message ID if not provided */
@@ -287,12 +309,21 @@ export const makeSocket = (config: SocketConfig) => {
 
 		const msgId = node.attrs.id
 
-		const result = await promiseTimeout<any>(timeoutMs, async (resolve, reject) => {
-			const result = waitForMessage(msgId, timeoutMs).catch(reject)
-			sendNode(node)
-				.then(async () => resolve(await result))
-				.catch(reject)
-		})
+		if (!ws.isOpen) {
+			throw new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed })
+		}
+
+		const waiter = createMessageWaiter<BinaryNode>(msgId, timeoutMs)
+		void waiter.promise.catch(() => {})
+
+		try {
+			await sendNode(node)
+		} catch (error) {
+			waiter.cancel(error as Error)
+			throw error
+		}
+
+		const result = await waiter.promise
 
 		if (result && 'tag' in result) {
 			assertNodeErrorFree(result)
@@ -534,10 +565,11 @@ export const makeSocket = (config: SocketConfig) => {
 
 	let lastDateRecv: Date | undefined
 	let epoch = 1
-	let keepAliveReq: NodeJS.Timeout
+	let keepAliveReq: NodeJS.Timeout | undefined
 	let qrTimer: NodeJS.Timeout
 	/** true once the current connection has ended (or before the first one starts) */
 	let closed = !autoConnect
+	let didStartBuffer = false
 	let status: SocketStatus = 'idle'
 	/** set by `disconnect()` / `destroy()`: do not reconnect until `connect()` is called again */
 	let stopReconnecting = false
@@ -723,16 +755,18 @@ export const makeSocket = (config: SocketConfig) => {
 		}
 
 		// Add timeout protection
+		let uploadTimer: NodeJS.Timeout | undefined
 		uploadPreKeysPromise = Promise.race([
 			uploadLogic(0),
-			new Promise<void>((_, reject) =>
-				setTimeout(() => reject(new Boom('Pre-key upload timeout', { statusCode: 408 })), UPLOAD_TIMEOUT)
-			)
+			new Promise<void>((_, reject) => {
+				uploadTimer = setTimeout(() => reject(new Boom('Pre-key upload timeout', { statusCode: 408 })), UPLOAD_TIMEOUT)
+			})
 		])
 
 		try {
 			await uploadPreKeysPromise
 		} finally {
+			clearTimeout(uploadTimer)
 			uploadPreKeysPromise = null
 		}
 	}
@@ -891,6 +925,10 @@ export const makeSocket = (config: SocketConfig) => {
 			;({ keyPair: ephemeralKeyPair, handler: noise } = makeConnectionNoise())
 		}
 
+		if (ws.url.protocol === 'wss:' && authState?.creds?.routingInfo) {
+			ws.url.searchParams.set('ED', authState.creds.routingInfo.toString('base64url'))
+		}
+
 		closed = false
 		status = 'connecting'
 		lastDateRecv = undefined
@@ -936,8 +974,8 @@ export const makeSocket = (config: SocketConfig) => {
 
 			await runHandlers(connectionEndHandlers, error)
 
-			if (didStartBuffer && ev.isBuffering()) {
-				// the offline batch never finished; release what was buffered
+			if (ev.isBuffering()) {
+				// release any buffered events before emitting disconnect
 				ev.flush()
 			}
 
@@ -1087,6 +1125,21 @@ export const makeSocket = (config: SocketConfig) => {
 		settleConnect(reason)
 	}
 
+	const onWsOpen = async () => {
+		try {
+			await validateConnection()
+		} catch (err: any) {
+			logger.error({ err }, 'error in validating connection')
+			void onConnectionEnd(err, 'transport')
+		}
+	}
+
+	const onWsClose = () =>
+		void onConnectionEnd(
+			new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed }),
+			'transport'
+		)
+
 	/** Releases the socket for good: closes the connection, caches and listeners. It cannot connect again. */
 	const destroy = async (error?: Error) => {
 		if (destroying) {
@@ -1104,6 +1157,11 @@ export const makeSocket = (config: SocketConfig) => {
 		settleConnect(reason)
 		signalRepository.close?.()
 		await runHandlers(socketEndHandlers, reason)
+		if (ev.isBuffering()) {
+			ev.flush()
+		}
+
+		didStartBuffer = false
 		ev.removeAllListeners('connection.update')
 		ev.destroy()
 	}
@@ -1133,17 +1191,26 @@ export const makeSocket = (config: SocketConfig) => {
 		clearInterval(keepAliveReq)
 		clearTimeout(qrTimer)
 
-		ws.removeAllListeners('close')
-		ws.removeAllListeners('open')
-		ws.removeAllListeners('message')
+		ws.off('close', onWsClose)
+		ws.off('open', onWsOpen)
+		ws.off('message', onMessageReceived)
 
 		signalRepository.close?.()
 
-		if (!ws.isClosed && !ws.isClosing) {
+		if (ws.isClosed) {
+			ws.emit('close')
+		} else {
 			try {
 				await ws.close()
 			} catch {}
+
+			if (ws.listenerCount('close') > 0) {
+				ws.emit('close')
+			}
 		}
+
+		ws.removeAllListeners()
+		ws.on('error', () => {})
 
 		if (hadConnection) {
 			await runHandlers(connectionEndHandlers, error)
@@ -1151,6 +1218,11 @@ export const makeSocket = (config: SocketConfig) => {
 
 		await runHandlers(socketEndHandlers, error)
 
+		if (ev.isBuffering()) {
+			ev.flush()
+		}
+
+		didStartBuffer = false
 		status = 'destroyed'
 		settleConnect(error ?? new Boom('Connection Closed', { statusCode: DisconnectReason.connectionClosed }))
 
@@ -1192,8 +1264,13 @@ export const makeSocket = (config: SocketConfig) => {
 		})
 	}
 
-	const startKeepAliveRequest = () =>
-		(keepAliveReq = setInterval(() => {
+	const startKeepAliveRequest = () => {
+		if (closed || destroying) {
+			return
+		}
+
+		clearInterval(keepAliveReq)
+		keepAliveReq = setInterval(() => {
 			if (!lastDateRecv) {
 				lastDateRecv = new Date()
 			}
@@ -1225,7 +1302,9 @@ export const makeSocket = (config: SocketConfig) => {
 			} else {
 				logger.warn('keep alive called when WS not open')
 			}
-		}, keepAliveIntervalMs))
+		}, keepAliveIntervalMs)
+	}
+
 	/** i have no idea why this exists. pls enlighten me */
 	const sendPassiveIq = (tag: 'passive' | 'active') =>
 		query({
@@ -1354,26 +1433,12 @@ export const makeSocket = (config: SocketConfig) => {
 
 	ws.on('message', onMessageReceived)
 
-	ws.on('open', async () => {
-		try {
-			await validateConnection()
-		} catch (err: any) {
-			logger.error({ err }, 'error in validating connection')
-			void onConnectionEnd(err, 'transport')
-		}
-	})
+	ws.on('open', onWsOpen)
 	ws.on(
 		'error',
 		mapWebSocketError(err => void onConnectionEnd(err, 'transport'))
 	)
-	ws.on(
-		'close',
-		() =>
-			void onConnectionEnd(
-				new Boom('Connection Terminated', { statusCode: DisconnectReason.connectionClosed }),
-				'transport'
-			)
-	)
+	ws.on('close', onWsClose)
 	// the server terminated the connection
 	ws.on(
 		'CB:xmlstreamend',
@@ -1410,6 +1475,10 @@ export const makeSocket = (config: SocketConfig) => {
 			const refNode = refNodes.shift()
 			if (!refNode) {
 				void onConnectionEnd(new Boom('QR refs attempts ended', { statusCode: DisconnectReason.timedOut }), 'local')
+				return
+			}
+
+			if (!refNode.content) {
 				return
 			}
 
@@ -1507,12 +1576,19 @@ export const makeSocket = (config: SocketConfig) => {
 					await signalRepository.lidMapping.storeLIDPNMappings([{ lid: myLID, pn: myPN }])
 
 					// Create device list for our own user (needed for bulk migration)
-					const { user, device } = jidDecode(myPN)!
-					await authState.keys.set({
-						'device-list': {
-							[user]: [device?.toString() || '0']
-						}
-					})
+					const decodedPn = jidDecode(myPN)
+					if (decodedPn?.user) {
+						const { user, device } = decodedPn
+						await keys.transactWith({ records: [{ type: 'device-list', id: user }] }, async () => {
+							const { [user]: existing } = await keys.get('device-list', [user])
+							const merged = [...new Set([...(existing || []), '0', device?.toString() || '0'])]
+							await keys.set({
+								'device-list': {
+									[user]: merged
+								}
+							})
+						})
+					}
 
 					// migrate our own session
 					await signalRepository.migrateSession(myPN, myLID)
@@ -1564,7 +1640,6 @@ export const makeSocket = (config: SocketConfig) => {
 		}
 	})
 
-	let didStartBuffer = false
 	if (autoConnect) {
 		startConnection()
 	}
@@ -1587,11 +1662,11 @@ export const makeSocket = (config: SocketConfig) => {
 	ev.on('creds.update', update => {
 		const name = update.me?.name
 		// if name has just been received
-		if (creds.me?.name !== name) {
+		if (name && creds.me?.name !== name) {
 			logger.debug({ name }, 'updated pushName')
 			sendNode({
 				tag: 'presence',
-				attrs: { name: name! }
+				attrs: { name }
 			}).catch(err => {
 				logger.warn({ trace: err.stack }, 'error in sending presence update on name change')
 			})

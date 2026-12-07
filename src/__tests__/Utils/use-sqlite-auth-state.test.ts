@@ -22,43 +22,54 @@ import { useSqliteAuthState } from '../../Utils/use-sqlite-auth-state'
 const sampleSession = (b: number): SignalDataTypeMap['session'] => Buffer.from([b])
 
 describe('useSqliteAuthState', () => {
+	const closers: Array<() => void> = []
+	const openSqlite = async (dbPath: string) => {
+		const res = await useSqliteAuthState({ dbPath })
+		closers.push(() => {
+			try {
+				res.close()
+			} catch {}
+		})
+		return res
+	}
+
+	afterEach(() => {
+		for (const fn of closers.splice(0, closers.length).reverse()) {
+			fn()
+		}
+	})
+
 	it('opens an in-memory database and accepts an in-process creds mutation', async () => {
-		// Renamed from "round-trips creds" — this in-memory case doesn't
-		// actually round-trip across opens (`:memory:` is per-connection,
-		// so a `close()` would discard the DB). It just exercises the
-		// in-process mutation path. The file-backed test below covers the
-		// real cross-instance round-trip.
-		const { state, saveCreds, close } = await useSqliteAuthState({ dbPath: ':memory:' })
+		const { state, saveCreds } = await openSqlite(':memory:')
 		state.creds.advSecretKey = 'sentinel'
 		await saveCreds()
 
 		expect(state.creds.advSecretKey).toBe('sentinel')
-		close()
 	})
 
 	it('persists creds across open/close on a file-backed db', async () => {
-		const tmp = await import('os').then(o => o.tmpdir())
-		const path = await import('path').then(p => p.join(tmp, `baileys-sqlite-test-${Date.now()}.db`))
+		const { tmpdir } = await import('os')
+		const { join } = await import('path')
 		const { promises: fs } = await import('fs')
+		const dir = await fs.mkdtemp(join(tmpdir(), 'wacore-sqlite-test-'))
+		const path = join(dir, 'auth.db')
 
 		try {
-			const a = await useSqliteAuthState({ dbPath: path })
+			const a = await openSqlite(path)
 			a.state.creds.advSecretKey = 'persistent-sentinel'
 			await a.saveCreds()
 			a.close()
 
-			const b = await useSqliteAuthState({ dbPath: path })
+			const b = await openSqlite(path)
 			expect(b.state.creds.advSecretKey).toBe('persistent-sentinel')
 			b.close()
 		} finally {
-			await fs.rm(path, { force: true })
-			await fs.rm(`${path}-wal`, { force: true })
-			await fs.rm(`${path}-shm`, { force: true })
+			await fs.rm(dir, { recursive: true, force: true })
 		}
 	})
 
 	it('set/get/delete on signal records', async () => {
-		const { state, close } = await useSqliteAuthState({ dbPath: ':memory:' })
+		const { state } = await openSqlite(':memory:')
 		const jid = 'peer@s.whatsapp.net'
 
 		await state.keys.set({ session: { [jid]: sampleSession(0x11) } })
@@ -68,11 +79,10 @@ describe('useSqliteAuthState', () => {
 		await state.keys.set({ session: { [jid]: null } })
 		got = await state.keys.get('session', [jid])
 		expect(got[jid]).toBeUndefined()
-		close()
 	})
 
 	it('multi-type set commits atomically (BEGIN IMMEDIATE)', async () => {
-		const { state, close } = await useSqliteAuthState({ dbPath: ':memory:' })
+		const { state } = await openSqlite(':memory:')
 		const jid = 'peer@s.whatsapp.net'
 
 		await state.keys.set({
@@ -87,20 +97,14 @@ describe('useSqliteAuthState', () => {
 
 		expect(Buffer.from(s as Uint8Array)).toEqual(Buffer.from([0x01]))
 		expect(Buffer.from(i as Uint8Array)).toEqual(Buffer.from([0x02]))
-		close()
 	})
 
 	it('rolls back a partial set when one of the inner writes throws', async () => {
-		const { state, close } = await useSqliteAuthState({ dbPath: ':memory:' })
+		const { state } = await openSqlite(':memory:')
 		const jid = 'peer@s.whatsapp.net'
 
-		// Pre-seed identity-key so the partial-write test has something to
-		// observe; if rollback works, this value remains.
 		await state.keys.set({ 'identity-key': { [jid]: sampleSession(0xa0) } })
 
-		// Simulate a corrupt value that fails JSON.stringify by passing a
-		// circular reference. SQLite's BEGIN IMMEDIATE wraps the better-sqlite3
-		// `db.transaction` callback; a throw inside rolls back the whole tx.
 		const circular: any = {}
 		circular.self = circular
 
@@ -111,29 +115,36 @@ describe('useSqliteAuthState', () => {
 			})
 		).rejects.toThrow()
 
-		// Session was NOT written (rolled back); identity-key still holds A0.
 		const got = await state.keys.get('session', [jid])
 		expect(got[jid]).toBeUndefined()
 
 		const idKey = await state.keys.get('identity-key', [jid])
 		expect(Buffer.from(idKey[jid] as Uint8Array)).toEqual(Buffer.from([0xa0]))
-		close()
 	})
 
-	it('list and listIds enumerate the stored records', async () => {
-		const { state, close } = await useSqliteAuthState({ dbPath: ':memory:' })
+	it('list and listIds enumerate the stored records and support concurrent iteration', async () => {
+		const { state } = await openSqlite(':memory:')
 
 		await state.keys.set({
 			session: {
 				'a@s.whatsapp.net': sampleSession(0x01),
 				'b@s.whatsapp.net': sampleSession(0x02),
 				'c@s.whatsapp.net': sampleSession(0x03)
+			},
+			'identity-key': {
+				'x@s.whatsapp.net': sampleSession(0x04)
 			}
 		})
 
-		const ids: string[] = []
-		for await (const id of state.keys.listIds!('session')) ids.push(id)
-		expect(ids.sort()).toEqual(['a@s.whatsapp.net', 'b@s.whatsapp.net', 'c@s.whatsapp.net'])
+		const collectIds = async (type: 'session' | 'identity-key') => {
+			const out: string[] = []
+			for await (const id of state.keys.listIds!(type)) out.push(id)
+			return out.sort()
+		}
+
+		const [sessionIds, identityIds] = await Promise.all([collectIds('session'), collectIds('identity-key')])
+		expect(sessionIds).toEqual(['a@s.whatsapp.net', 'b@s.whatsapp.net', 'c@s.whatsapp.net'])
+		expect(identityIds).toEqual(['x@s.whatsapp.net'])
 
 		const seen = new Map<string, number>()
 		for await (const [id, value] of state.keys.list!('session')) {
@@ -143,11 +154,10 @@ describe('useSqliteAuthState', () => {
 		expect(seen.get('a@s.whatsapp.net')).toBe(0x01)
 		expect(seen.get('b@s.whatsapp.net')).toBe(0x02)
 		expect(seen.get('c@s.whatsapp.net')).toBe(0x03)
-		close()
 	})
 
 	it('clear() empties signal_keys but keeps creds', async () => {
-		const { state, saveCreds, close } = await useSqliteAuthState({ dbPath: ':memory:' })
+		const { state, saveCreds } = await openSqlite(':memory:')
 		state.creds.advSecretKey = 'still-here'
 		await saveCreds()
 
@@ -158,6 +168,5 @@ describe('useSqliteAuthState', () => {
 		const got = await state.keys.get('session', ['peer@s.whatsapp.net'])
 		expect(got).toEqual({})
 		expect(state.creds.advSecretKey).toBe('still-here')
-		close()
 	})
 })

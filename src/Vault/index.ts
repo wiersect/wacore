@@ -2,6 +2,7 @@ import { Boom } from '@hapi/boom'
 import { createCipheriv, createDecipheriv, randomBytes, scrypt as scryptCb, type ScryptOptions } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import { dirname } from 'node:path'
+import { proto } from 'protococktail'
 import type { AuthenticationCreds, AuthenticationState, SignalDataSet, SignalDataTypeMap } from '../Types'
 import { initAuthCreds } from '../Utils/auth-utils'
 import { BufferJSON } from '../Utils/generics'
@@ -12,6 +13,7 @@ const HEADER_LEN = 40 // 4 magic + 1 ver + 1 log2N + 1 r + 1 p + 32 salt
 const IV_LEN = 12
 const TAG_LEN = 16
 const MIN_VAULT_BYTES = HEADER_LEN + IV_LEN + TAG_LEN
+const MAX_SCRYPT_MEM_BYTES = 512 * 1024 * 1024
 
 export type VaultKdfOptions = {
 	/** CPU/memory cost power-of-two exponent (default: 14 -> N = 16384) */
@@ -45,6 +47,22 @@ type PersistedVaultData = {
 	keys: Record<string, Record<string, unknown>>
 }
 
+const assertValidKdfParams = (costLog2: number, r: number, p: number): void => {
+	const validInts = Number.isInteger(costLog2) && Number.isInteger(r) && Number.isInteger(p)
+	const inRange = costLog2 >= 10 && costLog2 <= 20 && r >= 1 && r <= 32 && p >= 1 && p <= 16
+	if (!validInts || !inRange || 128 * (1 << costLog2) * r > MAX_SCRYPT_MEM_BYTES) {
+		throw new Boom('Invalid vault container: corrupt or excessive KDF parameters', { statusCode: 400 })
+	}
+}
+
+const reviveSignalValue = (type: string, value: unknown): unknown => {
+	if (type === 'app-state-sync-key' && value !== null && value !== undefined) {
+		return proto.Message.AppStateSyncKeyData.fromObject(value)
+	}
+
+	return value
+}
+
 const deriveKey = (
 	passphrase: string | Buffer,
 	salt: Buffer,
@@ -55,7 +73,7 @@ const deriveKey = (
 			N: options.N,
 			r: options.r,
 			p: options.p,
-			maxmem: Math.max(64 * 1024 * 1024, 256 * options.N * options.r)
+			maxmem: Math.min(MAX_SCRYPT_MEM_BYTES + 64 * 1024 * 1024, Math.max(64 * 1024 * 1024, 256 * options.N * options.r))
 		}
 		scryptCb(passphrase, salt, 32, scryptOpts, (err, key) => {
 			if (err) {
@@ -87,9 +105,10 @@ export const encryptVaultPayload = async (
 	kdf: VaultKdfOptions = {}
 ): Promise<Buffer> => {
 	assertPassphrase(passphrase)
-	const costLog2 = Math.min(20, Math.max(10, kdf.costLog2 ?? 14))
-	const r = Math.min(32, Math.max(1, kdf.blockSize ?? 8))
-	const p = Math.min(16, Math.max(1, kdf.parallelization ?? 1))
+	const costLog2 = Math.min(20, Math.max(10, Math.floor(kdf.costLog2 ?? 14)))
+	const r = Math.min(32, Math.max(1, Math.floor(kdf.blockSize ?? 8)))
+	const p = Math.min(16, Math.max(1, Math.floor(kdf.parallelization ?? 1)))
+	assertValidKdfParams(costLog2, r, p)
 	const salt = randomBytes(32)
 	const iv = randomBytes(IV_LEN)
 
@@ -135,9 +154,7 @@ export const decryptVaultPayload = async (blob: Buffer, passphrase: string | Buf
 	const costLog2 = blob[5]!
 	const r = blob[6]!
 	const p = blob[7]!
-	if (costLog2 < 10 || costLog2 > 20 || r < 1 || p < 1) {
-		throw new Boom('Invalid vault container: corrupt KDF parameters', { statusCode: 400 })
-	}
+	assertValidKdfParams(costLog2, r, p)
 
 	const header = blob.subarray(0, HEADER_LEN)
 	const salt = blob.subarray(8, HEADER_LEN)
@@ -163,9 +180,14 @@ export const decryptVaultPayload = async (blob: Buffer, passphrase: string | Buf
 
 const atomicWriteFile = async (filePath: string, data: Buffer): Promise<void> => {
 	await fs.mkdir(dirname(filePath), { recursive: true })
-	const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
-	await fs.writeFile(tmpPath, data, { mode: 0o600 })
-	await fs.rename(tmpPath, filePath)
+	const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}.${randomBytes(6).toString('hex')}`
+	try {
+		await fs.writeFile(tmpPath, data, { mode: 0o600 })
+		await fs.rename(tmpPath, filePath)
+	} catch (error) {
+		await fs.unlink(tmpPath).catch(() => {})
+		throw error
+	}
 }
 
 /**
@@ -179,8 +201,12 @@ export const rotateVaultPassphrase = async (
 ): Promise<void> => {
 	const raw = await fs.readFile(filePath)
 	const plaintext = await decryptVaultPayload(raw, oldPassphrase)
-	const rotated = await encryptVaultPayload(plaintext, newPassphrase, kdf)
-	await atomicWriteFile(filePath, rotated)
+	try {
+		const rotated = await encryptVaultPayload(plaintext, newPassphrase, kdf)
+		await atomicWriteFile(filePath, rotated)
+	} finally {
+		plaintext.fill(0)
+	}
 }
 
 /**
@@ -200,7 +226,13 @@ export const useEncryptedVaultAuthState = async (
 	try {
 		const raw = await fs.readFile(filePath)
 		const plaintext = await decryptVaultPayload(raw, passphrase)
-		const parsed = JSON.parse(plaintext.toString('utf8'), BufferJSON.reviver) as PersistedVaultData
+		let parsed: PersistedVaultData
+		try {
+			parsed = JSON.parse(plaintext.toString('utf8'), BufferJSON.reviver) as PersistedVaultData
+		} finally {
+			plaintext.fill(0)
+		}
+
 		if (parsed.creds) {
 			creds = parsed.creds
 		}
@@ -209,7 +241,7 @@ export const useEncryptedVaultAuthState = async (
 			for (const [category, entries] of Object.entries(parsed.keys)) {
 				const bucket = new Map<string, unknown>()
 				for (const [id, value] of Object.entries(entries)) {
-					bucket.set(id, value)
+					bucket.set(id, reviveSignalValue(category, value))
 				}
 
 				buckets.set(category, bucket)
@@ -241,8 +273,12 @@ export const useEncryptedVaultAuthState = async (
 
 	const persistNow = async (): Promise<void> => {
 		const payload = serializePayload()
-		const encrypted = await encryptVaultPayload(payload, passphrase, kdf)
-		await atomicWriteFile(filePath, encrypted)
+		try {
+			const encrypted = await encryptVaultPayload(payload, passphrase, kdf)
+			await atomicWriteFile(filePath, encrypted)
+		} finally {
+			payload.fill(0)
+		}
 	}
 
 	const flush = async (): Promise<void> => {
@@ -257,11 +293,18 @@ export const useEncryptedVaultAuthState = async (
 		}
 
 		dirty = false
-		writeChain = writeChain.then(
-			() => persistNow(),
-			() => persistNow()
-		)
-		await writeChain
+		const run = async () => {
+			try {
+				await persistNow()
+			} catch (error) {
+				dirty = true
+				throw error
+			}
+		}
+
+		const next = writeChain.then(run, run)
+		writeChain = next.catch(() => {})
+		await next
 	}
 
 	const scheduleFlush = (): void => {
@@ -306,7 +349,7 @@ export const useEncryptedVaultAuthState = async (
 
 			for (const id of ids) {
 				if (bucket.has(id)) {
-					data[id] = bucket.get(id) as SignalDataTypeMap[T]
+					data[id] = reviveSignalValue(type, bucket.get(id)) as SignalDataTypeMap[T]
 				}
 			}
 
@@ -338,7 +381,7 @@ export const useEncryptedVaultAuthState = async (
 			}
 
 			for (const [id, value] of bucket.entries()) {
-				yield [id, value as SignalDataTypeMap[T]] as const
+				yield [id, reviveSignalValue(type, value) as SignalDataTypeMap[T]] as const
 			}
 		},
 		async *listIds(type) {
@@ -368,8 +411,8 @@ export const useEncryptedVaultAuthState = async (
 			return
 		}
 
-		closed = true
 		await flush()
+		closed = true
 	}
 
 	return {

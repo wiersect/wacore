@@ -62,10 +62,20 @@ const encodeBinaryNodeInner = (
 	}
 
 	const writeJid = ({ domainType, device, user, server }: FullJid) => {
-		if (typeof device !== 'undefined') {
+		if (
+			typeof device === 'number' &&
+			Number.isInteger(device) &&
+			device >= 0 &&
+			device <= 255 &&
+			(server === 's.whatsapp.net' ||
+				server === 'c.us' ||
+				server === 'lid' ||
+				server === 'hosted' ||
+				server === 'hosted.lid')
+		) {
 			pushByte(TAGS.AD_JID)
 			pushByte(domainType || 0)
-			pushByte(device || 0)
+			pushByte(device)
 			writeString(user)
 		} else {
 			pushByte(TAGS.JID_PAIR)
@@ -229,10 +239,8 @@ const encodeBinaryNodeInner = (
 	writeString(tag)
 
 	for (const key of validAttributes) {
-		if (typeof attrs[key] === 'string') {
-			writeString(key)
-			writeString(attrs[key])
-		}
+		writeString(key)
+		writeString(String(attrs[key]))
 	}
 
 	if (typeof content === 'string') {
@@ -241,9 +249,7 @@ const encodeBinaryNodeInner = (
 		writeByteLength(content.length)
 		pushBytes(content)
 	} else if (Array.isArray(content)) {
-		const validContent = content.filter(
-			item => item && (item.tag || Buffer.isBuffer(item) || item instanceof Uint8Array || typeof item === 'string')
-		)
+		const validContent = content.filter(item => item && typeof item === 'object' && 'tag' in item && Boolean(item.tag))
 		writeListStart(validContent.length)
 		for (const item of validContent) {
 			encodeBinaryNodeInner(item, opts, buffer)

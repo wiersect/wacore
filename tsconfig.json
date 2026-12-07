@@ -10,7 +10,6 @@
     "moduleDetection": "force",
 
     "lib": ["ES2020", "ESNext.Array", "DOM"],
-    "rootDir": "./src",
 
     // ESM Features
     "verbatimModuleSyntax": true,
@@ -34,6 +33,6 @@
     "allowJs": false,
     "checkJs": false,
   },
-  "include": ["src/**/*.ts"],
+  "include": ["src/**/*.ts", "Example/**/*.ts", "scripts/**/*.ts"],
   "exclude": ["node_modules"]
 }

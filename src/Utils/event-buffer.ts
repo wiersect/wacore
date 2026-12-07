@@ -75,6 +75,7 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 	const historyCache = new Set<string>()
 
 	let data = makeBufferData()
+	let deleteAllJids = new Set<string>()
 	let isBuffering = false
 	let bufferTimeout: NodeJS.Timeout | null = null
 	let flushPendingTimeout: NodeJS.Timeout | null = null // Add a specific timer for the debounced flush to prevent leak
@@ -90,6 +91,11 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 	})
 
 	function buffer() {
+		if (flushPendingTimeout) {
+			clearTimeout(flushPendingTimeout)
+			flushPendingTimeout = null
+		}
+
 		if (!isBuffering) {
 			logger.debug('Event buffer activated')
 			isBuffering = true
@@ -149,6 +155,8 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 		}
 
 		const consolidatedData = consolidateEvents(data)
+		const flushedDeleteAll = Array.from(deleteAllJids)
+		deleteAllJids = new Set()
 
 		// M6 fix: swap `data` to the new (empty) buffer BEFORE invoking the
 		// synchronous `ev.emit`. EventEmitter listeners run synchronously
@@ -158,8 +166,17 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 		// AFTER the emit, opening a silent lost-event window.
 		data = newData
 
+		if (!consolidatedData['messages.delete'] && flushedDeleteAll.length === 1) {
+			consolidatedData['messages.delete'] = { jid: flushedDeleteAll[0]!, all: true }
+			flushedDeleteAll.length = 0
+		}
+
 		if (Object.keys(consolidatedData).length) {
 			ev.emit('event', consolidatedData)
+		}
+
+		for (const jid of flushedDeleteAll) {
+			ev.emit('event', { 'messages.delete': { jid, all: true } })
 		}
 
 		logger.trace({ conditionalChatUpdatesLeft }, 'released buffered events')
@@ -170,7 +187,11 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 	return {
 		process(handler) {
 			const listener = async (map: BaileysEventData) => {
-				await handler(map)
+				try {
+					await handler(map)
+				} catch (err) {
+					logger.error({ err }, 'error in event buffer process handler')
+				}
 			}
 
 			ev.on('event', listener)
@@ -202,7 +223,7 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 			}
 
 			if (isBuffering && BUFFERABLE_EVENT_SET.has(event)) {
-				append(data, historyCache, event as BufferableEvent, evData, logger)
+				append(data, historyCache, deleteAllJids, event as BufferableEvent, evData, logger)
 				return true
 			}
 
@@ -217,25 +238,18 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 			return async (...args) => {
 				buffer()
 				try {
-					const result = await work(...args)
-					// If this is the only buffer, flush after a small delay
-					if (bufferCount === 1) {
-						setTimeout(() => {
-							if (isBuffering && bufferCount === 1) {
-								flush()
-							}
-						}, 100) // Small delay to allow nested buffers
-					}
-
-					return result
-				} catch (error) {
-					throw error
+					return await work(...args)
 				} finally {
 					bufferCount = Math.max(0, bufferCount - 1)
 					if (bufferCount === 0) {
 						// Only schedule ONE timeout, not 10,000
 						if (!flushPendingTimeout) {
-							flushPendingTimeout = setTimeout(flush, 100)
+							flushPendingTimeout = setTimeout(() => {
+								flushPendingTimeout = null
+								if (isBuffering && bufferCount === 0) {
+									flush()
+								}
+							}, 100)
 						}
 					}
 				}
@@ -258,6 +272,7 @@ export const makeEventBuffer = (logger: ILogger): BaileysBufferableEventEmitter 
 
 			// Clear history cache
 			historyCache.clear()
+			deleteAllJids.clear()
 			// Reset buffer data
 			data = makeBufferData()
 			isBuffering = false
@@ -295,6 +310,7 @@ const makeBufferData = (): BufferedEventData => {
 function append<E extends BufferableEvent>(
 	data: BufferedEventData,
 	historyCache: Set<string>,
+	deleteAllJids: Set<string>,
 	event: E,
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	eventData: any,
@@ -338,6 +354,20 @@ function append<E extends BufferableEvent>(
 					data.historySets.messages[key] = message
 					historyCache.add(key)
 				}
+			}
+
+			if (eventData.lidPnMappings?.length) {
+				const existing = data.historySets.lidPnMappings || []
+				const seen = new Set(existing.map(m => `${m.lid}:${m.pn}`))
+				for (const mapping of eventData.lidPnMappings) {
+					const key = `${mapping.lid}:${mapping.pn}`
+					if (!seen.has(key)) {
+						existing.push(mapping)
+						seen.add(key)
+					}
+				}
+
+				data.historySets.lidPnMappings = existing
 			}
 
 			data.historySets.empty = false
@@ -470,7 +500,13 @@ function append<E extends BufferableEvent>(
 				}
 
 				if (data.contactUpdates[contact.id]) {
-					upsert = Object.assign(data.contactUpdates[contact.id]!, trimUndefined(contact)) as Contact
+					upsert = Object.assign(data.contactUpdates[contact.id]!, trimUndefined(upsert)) as Contact
+					if (data.historySets.contacts[contact.id]) {
+						data.historySets.contacts[contact.id] = upsert
+					} else {
+						data.contactUpserts[contact.id] = upsert
+					}
+
 					delete data.contactUpdates[contact.id]
 				}
 			}
@@ -565,7 +601,31 @@ function append<E extends BufferableEvent>(
 					}
 				}
 			} else {
-				// TODO: add support
+				const { jid } = deleteData
+				deleteAllJids.add(jid)
+				for (const [keyStr, { message }] of Object.entries(data.messageUpserts)) {
+					if (message.key.remoteJid === jid) {
+						delete data.messageUpserts[keyStr]
+					}
+				}
+
+				for (const [keyStr, { key }] of Object.entries(data.messageUpdates)) {
+					if (key.remoteJid === jid) {
+						delete data.messageUpdates[keyStr]
+					}
+				}
+
+				for (const [keyStr, key] of Object.entries(data.messageDeletes)) {
+					if (key.remoteJid === jid) {
+						delete data.messageDeletes[keyStr]
+					}
+				}
+
+				for (const [keyStr, message] of Object.entries(data.historySets.messages)) {
+					if (message.key.remoteJid === jid) {
+						delete data.historySets.messages[keyStr]
+					}
+				}
 			}
 
 			break
@@ -602,9 +662,7 @@ function append<E extends BufferableEvent>(
 			for (const update of groupUpdates) {
 				const id = update.id!
 				const groupUpdate = data.groupUpdates[id] || {}
-				if (!data.groupUpdates[id]) {
-					data.groupUpdates[id] = Object.assign(groupUpdate, update)
-				}
+				data.groupUpdates[id] = Object.assign(groupUpdate, update)
 			}
 
 			break
@@ -657,6 +715,7 @@ function consolidateEvents(data: BufferedEventData) {
 			chats: Object.values(data.historySets.chats),
 			messages: Object.values(data.historySets.messages),
 			contacts: Object.values(data.historySets.contacts),
+			lidPnMappings: data.historySets.lidPnMappings,
 			pastParticipants: data.historySets.pastParticipants,
 			syncType: data.historySets.syncType,
 			progress: data.historySets.progress,

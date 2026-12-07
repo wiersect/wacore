@@ -77,7 +77,8 @@ for (const version of versions) {
 }
 
 const results = []
-const workers = Array.from({ length: Math.max(1, Number(values.jobs)) }, async () => {
+const jobs = Math.max(1, Number.parseInt(values.jobs, 10) || 4)
+const workers = Array.from({ length: jobs }, async () => {
 	while (queue.length) {
 		const version = queue.shift()
 		const result = await install(version)

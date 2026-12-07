@@ -1,11 +1,12 @@
 import { Boom } from '@hapi/boom'
-import { createHash } from 'crypto'
+import { createHash, timingSafeEqual } from 'crypto'
 import { proto } from 'protococktail'
 import {
 	KEY_BUNDLE_TYPE,
 	WA_ADV_ACCOUNT_SIG_PREFIX,
 	WA_ADV_DEVICE_SIG_PREFIX,
-	WA_ADV_HOSTED_ACCOUNT_SIG_PREFIX
+	WA_ADV_HOSTED_ACCOUNT_SIG_PREFIX,
+	WA_ADV_HOSTED_DEVICE_SIG_PREFIX
 } from '../Defaults'
 import type { AuthenticationCreds, SignalCreds, SocketConfig } from '../Types'
 import { type BinaryNode, getBinaryNodeChild, jidDecode, S_WHATSAPP_NET } from '../WABinary'
@@ -182,18 +183,21 @@ export const configureSuccessfulPairing = (
 	const lid = deviceNode.attrs.lid
 
 	const { details, hmac, accountType } = proto.ADVSignedDeviceIdentityHMAC.decode(deviceIdentityNode.content as Buffer)
+	if (!hmac || !details) {
+		throw new Boom('Invalid device-identity payload: missing hmac or details')
+	}
 
 	let hmacPrefix = Buffer.from([])
 	if (accountType !== undefined && accountType === proto.ADVEncryptionType.HOSTED) {
 		hmacPrefix = WA_ADV_HOSTED_ACCOUNT_SIG_PREFIX
 	}
 
-	const advSign = hmacSign(Buffer.concat([hmacPrefix, details!]), Buffer.from(advSecretKey, 'base64'))
-	if (Buffer.compare(hmac!, advSign) !== 0) {
+	const advSign = hmacSign(Buffer.concat([hmacPrefix, details]), Buffer.from(advSecretKey, 'base64'))
+	if (hmac.length !== advSign.length || !timingSafeEqual(hmac, advSign)) {
 		throw new Boom('Invalid account signature')
 	}
 
-	const account = proto.ADVSignedDeviceIdentity.decode(details!)
+	const account = proto.ADVSignedDeviceIdentity.decode(details)
 	const { accountSignatureKey, accountSignature, details: deviceDetails } = account
 
 	const deviceIdentity = proto.ADVDeviceIdentity.decode(deviceDetails!)
@@ -207,15 +211,19 @@ export const configureSuccessfulPairing = (
 		throw new Boom('Failed to verify account signature')
 	}
 
+	const deviceSignaturePrefix =
+		deviceIdentity.deviceType === proto.ADVEncryptionType.HOSTED
+			? WA_ADV_HOSTED_DEVICE_SIG_PREFIX
+			: WA_ADV_DEVICE_SIG_PREFIX
 	const deviceMsg = Buffer.concat([
-		WA_ADV_DEVICE_SIG_PREFIX,
+		deviceSignaturePrefix,
 		deviceDetails!,
 		signedIdentityKey.public,
 		accountSignatureKey!
 	])
 	account.deviceSignature = Curve.sign(signedIdentityKey.private, deviceMsg)
 
-	const identity = createSignalIdentity(lid!, accountSignatureKey!)
+	const identity = createSignalIdentity((lid || jid)!, accountSignatureKey!)
 	const accountEnc = encodeSignedDeviceIdentity(account, false)
 
 	const reply: BinaryNode = {
@@ -232,7 +240,7 @@ export const configureSuccessfulPairing = (
 				content: [
 					{
 						tag: 'device-identity',
-						attrs: { 'key-index': deviceIdentity.keyIndex!.toString() },
+						attrs: { 'key-index': (deviceIdentity.keyIndex ?? 0).toString() },
 						content: accountEnc
 					}
 				]

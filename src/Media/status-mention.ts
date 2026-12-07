@@ -57,24 +57,37 @@ export const sendStatusMentionMessage = async (
 		throw new Boom('Socket is not authenticated (missing creds.me.id)', { statusCode: 401 })
 	}
 
-	const normalizedTargets = [...new Set(targetJids.map(jid => jidNormalizedUser(jid)))]
-	const recipientSet = new Set<string>([jidNormalizedUser(userJid)])
+	const normalizedTargets = [...new Set(targetJids.map(jid => jidNormalizedUser(jid)).filter(Boolean))]
+	if (normalizedTargets.length === 0) {
+		throw new Boom('sendStatusMention requires at least 1 valid target JID', { statusCode: 400 })
+	}
+
+	const recipientSet = new Set<string>()
+	const addRecipient = (jid: string | undefined) => {
+		const normalized = jidNormalizedUser(jid)
+		if (normalized) {
+			recipientSet.add(normalized)
+		}
+	}
+
+	addRecipient(userJid)
 	for (const extra of options.statusJidList || []) {
-		recipientSet.add(jidNormalizedUser(extra))
+		addRecipient(extra)
 	}
 
 	for (const target of normalizedTargets) {
-		if (isJidGroup(target)) {
-			try {
-				const meta = await sock.groupMetadata(target)
-				for (const participant of meta.participants) {
-					recipientSet.add(jidNormalizedUser(participant.id))
-				}
-			} catch {
-				// Continue even if group metadata could not be fetched
-			}
-		} else {
+		if (!isJidGroup(target)) {
 			recipientSet.add(target)
+			continue
+		}
+
+		try {
+			const meta = await sock.groupMetadata(target)
+			for (const participant of meta.participants) {
+				addRecipient(participant.id)
+			}
+		} catch {
+			// Continue even if group metadata could not be fetched
 		}
 	}
 

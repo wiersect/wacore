@@ -5,11 +5,12 @@ import { Agent } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import P, { type Logger } from 'pino'
-import makeWASocket, {
+import {
 	type BaileysEventMap,
 	DisconnectReason,
 	jidNormalizedUser,
 	makeCacheableSignalKeyStore,
+	makeWASocket,
 	type proto,
 	useMultiFileAuthState
 } from '../../../index'
@@ -45,6 +46,7 @@ export interface TestClientOptions {
 interface ResolvedConfig {
 	socketUrl: string
 	authDir: string
+	resetAuth: boolean
 	pushName?: string
 	advSecretKey: string
 	logger: Logger
@@ -56,6 +58,7 @@ const uniquePushName = (prefix = 'baileys-e2e') => `${prefix}-${randomUUID()}`
 const resolveConfig = (opts: TestClientOptions): ResolvedConfig => ({
 	socketUrl: opts.socketUrl ?? process.env.SOCKET_URL ?? DEFAULT_SOCKET_URL,
 	authDir: opts.authDir ?? join(tmpdir(), `baileys-e2e-${randomUUID()}`),
+	resetAuth: opts.resetAuthDir ?? !opts.authDir,
 	pushName: opts.pushName,
 	advSecretKey: opts.advSecretKey ?? process.env.ADV_SECRET_KEY ?? DEFAULT_ADV_SECRET_KEY,
 	logger: P({ level: opts.logLevel ?? 'debug' }),
@@ -302,9 +305,11 @@ export class TestClient {
 	}
 
 	async cleanup(): Promise<void> {
-		// In-flight signal session writes can race with cleanup; leave the tmp dir in place
-		// (it's recreated fresh in connect()) so late writes don't ENOENT the test runner.
 		this.sock.ev.off('creds.update', this.saveCreds)
 		await safeEnd(this.sock)
+		this.config.agent.destroy()
+		if (this.config.resetAuth) {
+			await rm(this.config.authDir, { recursive: true, force: true }).catch(() => {})
+		}
 	}
 }

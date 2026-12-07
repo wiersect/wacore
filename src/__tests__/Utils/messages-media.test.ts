@@ -47,9 +47,12 @@ describe('uploadWithNodeHttp', () => {
 		await cleanupTempFile(tempFilePath)
 	})
 
-	afterEach(() => {
+	afterEach(async () => {
 		if (server) {
-			server.close()
+			const s = server
+			server = undefined as unknown as http.Server
+			s.closeAllConnections?.()
+			await new Promise<void>(resolve => s.close(() => resolve()))
 		}
 	})
 
@@ -347,24 +350,29 @@ describe('getWAUploadToServer', () => {
 			hosts: [{ hostname: 'upload.example.com', maxContentLengthBytes: 1024 }],
 			fetchDate: new Date()
 		}
+		const agent = new Agent()
 		const upload = getWAUploadToServer(
 			{
 				customUploadHosts: [],
-				fetchAgent: new Agent(),
+				fetchAgent: agent,
 				logger: createLogger(),
 				options: {}
 			} as Partial<SocketConfig> as SocketConfig,
 			async () => mediaConn
 		)
 
-		await expect(upload(tempFilePath, { fileEncSha256B64: 'abc123', mediaType: 'image' })).resolves.toEqual({
-			mediaUrl: 'https://example.com/media',
-			directPath: '/media',
-			meta_hmac: undefined,
-			fbid: undefined,
-			ts: undefined
-		})
-		expect(fetchInit?.dispatcher).toBeUndefined()
+		try {
+			await expect(upload(tempFilePath, { fileEncSha256B64: 'abc123', mediaType: 'image' })).resolves.toEqual({
+				mediaUrl: 'https://example.com/media',
+				directPath: '/media',
+				meta_hmac: undefined,
+				fbid: undefined,
+				ts: undefined
+			})
+			expect(fetchInit?.dispatcher).toBeUndefined()
+		} finally {
+			agent.destroy()
+		}
 	})
 })
 

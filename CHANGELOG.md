@@ -1,5 +1,34 @@
 # Changelog
 
+## 4.0.1 (2026-12-07)
+
+### Comprehensive Security, Protocol, ISO/IEC 18004 QR, Storage, Engine & Build Audit Release
+
+* **ISO/IEC 18004 QR Code Compliance (`@wiersect/wacore/qr`)**: Fixed format-information Copy 1/Copy 2 coordinates (bits 0..14), Dark Module preservation, and `[8, size - 8]` reservation so generated QR matrices decode bit-for-bit with zero Reed-Solomon errors on every scanner across Versions 1..12; added strict XML attribute escaping for SVG output.
+* **Cryptography, Binary Protocol & Reporting Security (`src/Utils`, `src/WABinary`, `src/WAM`, `src/WAUSync`)**:
+  * Hardened `aesDecryptGCM` with minimum 16-byte ciphertext validation and explicit `{ authTagLength: 16 }` to prevent short-tag forgery.
+  * Fixed unsigned 32-bit `readInt` in `WABinary/decode.ts` (eliminating negative `BINARY_32` cursor-rewind DoS) and added a 32 MiB `maxOutputLength` cap on zlib decompression.
+  * Replaced 32-bit bitwise varint decoding in `reporting-utils.ts` with `BigInt`-safe `decodeVarint` (preventing infinite loops on crafted 5-byte varints) and fixed `BufferJSON.reviver` so numeric JID maps are never corrupted into `Buffer` instances.
+  * Tightened `jidDecode` to validate known WhatsApp server domains (preserving email/URL strings containing `@`) and fixed `areJidsSameUser(undefined, undefined)` returning `false`.
+  * Fixed `WAM/encode.ts` non-final field flag (`FLAG_FIELD`), nullish event property filtering, 64-bit safe integers, `validate-connection.ts` hosted-device signature prefix & `timingSafeEqual`, and exported `UsyncBotProfileProtocol` + `UsyncLIDProtocol`.
+* **Socket, Signal & Media Pipeline Hardening (`src/Socket`, `src/Signal`, `src/Utils/messages*.ts`)**:
+  * Fixed WebSocket edge-routing `wss:` scheme, closed-socket query timer leaks, `uploadPreKeys` timeout cleanup, unconditional `ev.flush()` on `end()`, transactional `CB:success` device-list merging, group `senderKeyRecipients` own-device exclusion, and PN fallback in `assertSessions`.
+  * Fixed `messages-media.ts` first-chunk `< 16`-byte AES-CBC guard, `maxContentLength` double-counting, and `ffmpeg` execution timeout (`30s`), plus poll/event aggregation and `statusMentionMessage` unwrapping in `messages.ts`.
+* **Storage, Durable Outbox, Backup, Vault & Redis (`@wiersect/wacore/adapters`, `outbox`, `redis`, `backup`, `vault`, `persistence`)**:
+  * Fixed MySQL `LONGTEXT` column sizing, `AppStateSyncKeyData.fromObject` restoration across SQL/Document/Redis/Backup backends, SQLite keyset pagination & `creds.json*` preservation on `clear()`.
+  * Fixed `WiersectDurableOutbox` concurrent `processDue()` duplicate sends, startup crash recovery for stuck `'processing'` jobs, dead-letter `idempotencyKey` reuse, and `CircuitBreakerOpenError` half-open gating.
+  * Fixed `WiersectRespClient` IPv6 bracket stripping, full-frame consumption on RESP2 array errors, and `AUTH`/`SELECT` handshake ordering before concurrent commands.
+  * Added pre-`scrypt` KDF parameter caps and 256 MiB `gunzipSync` / 512 MiB payload limits in `Backup` and atomic retryable flush/temp-file writes in `Vault` and `WriteBehind`.
+* **HTTP Bridge, Dashboard, MCP, Client & Fleet (`@wiersect/wacore/bridge`, `dashboard`, `mcp`, `client`, `fleet`)**:
+  * Blocked local-file and private-IP SSRF vectors recursively on `POST /send/interactive`, enforced `Content-Type: application/json` (`415`) and SHA-256 `timingSafeEqual` auth, fixed `/mcp` auth delegation, and added `HttpOnly` cookie sessions + `Cache-Control: no-store` on `/dashboard`.
+  * Eliminated inline `onclick` XSS in Dashboard dead-letter rendering via `data-job-id` delegated listeners, wired real `sessionId` SSE streaming & JSON-RPC 2.0 batch/notification compliance in `WiersectMcpServer`, and centralized ingress dedup + firewall inspection across Router, Webhook, `onMessage`, and Fleet.
+* **Bot Engines, AI Hub, Loader, Scheduler, CLI & Build (`@wiersect/wacore/ai`, `loader`, `scheduler`, `commerce`, `rbac`, `economy`, `guard`, `workflows`, `crm`, `campaigns`, `i18n`, `cli`)**:
+  * Fixed `WiersectScheduler` 32-bit `setTimeout` overflow (>24.85 days) and strict POSIX cron parsing; fixed `WiersectPluginLoader` bare-specifier (`node:*`) and `import.meta` hot-reloading.
+  * Fixed `WiersectAiAgent` multi-turn leading `user` role retention, Anthropic & Gemini consecutive tool-result coalescing, and concurrency serialization; hardened Commerce stock/quantity validation, RBAC ban precedence, Economy `NaN`/negative guards, Guard URL/PII detection, and Workflow/CRM/Campaign/i18n edge cases.
+  * Pinned `"rootDir": "./src"` in `tsconfig.build.json` (ensuring compiled output lands cleanly in `lib/index.js` instead of `lib/src/`), fixed `wacore init` / `wacore mcp` / `wacore doctor` / `wacore vault inspect` CLI behavior, removed `.npmignore`, synced `package-lock.json` & `typedoc.json`, and resolved all Jest open-handle leaks across the full 98-suite test runner.
+
+---
+
 ## 4.0.0 (2026-12-07)
 
 ### Ultra-Wide Omnichannel, Automation, Security & Bot Ecosystem (44 Subpath Exports)

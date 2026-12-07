@@ -5,7 +5,7 @@ Users upgrading Baileys must keep their session: no relogin, no broken chats. Th
 There are three parts:
 
 1. **Fixtures.** `generate-fixtures.mjs` builds, with an old release's own code, the auth state of two synthetic parties (Alice and Bob) and saves it under `src/__tests__/fixtures/migration/<version>/`.
-2. **Matrix tests.** `src/__tests__/Migration/migration-matrix.test.ts` opens every fixture with the current build and checks that nothing was lost. It runs as part of `corepack pnpm test`.
+2. **Matrix tests.** `src/__tests__/Migration/migration-matrix.test.ts` opens every fixture with the current build and checks that nothing was lost. It runs as part of `npm test`.
 3. **Rollback check.** `check-rollback.mjs` lets the current build use and rewrite each 7.x fixture, then opens the result with the old release again. It needs the old packages at run time, so it is a script and not a jest test.
 
 ## What a fixture contains
@@ -51,18 +51,18 @@ Bugs that already shipped are listed in `src/__tests__/Migration/known-issues.ts
 
 ## Running it
 
-All commands run from `packages/baileys`. Pick any scratch directory for the old releases; all releases take about 600 MB.
+All commands run from the repository root. Pick any scratch directory for the old releases; all releases take about 600 MB.
 
 ```sh
 # 1. install the old releases (npm, --ignore-scripts, one prefix per version)
-node scripts/migration/install-versions.mjs --scratch ../../.migration-scratch
+node scripts/migration/install-versions.mjs --scratch ../.migration-scratch
 
-# 2. the matrix (also part of `corepack pnpm test`)
+# 2. the matrix (also part of `npm test`)
 node --experimental-vm-modules node_modules/jest/bin/jest.js src/__tests__/Migration
 
 # 3. the rollback check needs the current build
-corepack pnpm build
-node scripts/migration/check-rollback.mjs --scratch ../../.migration-scratch
+npm run build
+node scripts/migration/check-rollback.mjs --scratch ../.migration-scratch
 ```
 
 Step 2 needs only the committed fixtures, not the old releases.
@@ -70,8 +70,8 @@ Step 2 needs only the committed fixtures, not the old releases.
 To regenerate fixtures, all of them or a few:
 
 ```sh
-node scripts/migration/generate-fixtures.mjs --scratch ../../.migration-scratch
-node scripts/migration/generate-fixtures.mjs --scratch ../../.migration-scratch --versions 7.0.1,7.0.2
+node scripts/migration/generate-fixtures.mjs --scratch ../.migration-scratch
+node scripts/migration/generate-fixtures.mjs --scratch ../.migration-scratch --versions 7.0.1,7.0.2
 ```
 
 Keys are random, so regenerating rewrites every file. Only regenerate a version when its scenario changes, and commit the whole directory.

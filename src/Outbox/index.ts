@@ -19,6 +19,15 @@ export type CircuitBreakerOptions = {
 	onStateChange?: (from: CircuitBreakerState, to: CircuitBreakerState) => void
 }
 
+export class CircuitBreakerOpenError extends Boom {
+	readonly code = 'CIRCUIT_BREAKER_OPEN'
+	constructor(message = 'Circuit breaker is OPEN') {
+		super(message, { statusCode: 503 })
+		Object.setPrototypeOf(this, new.target.prototype)
+		this.name = 'CircuitBreakerOpenError'
+	}
+}
+
 /**
  * 3-state sliding circuit breaker protecting outbound WhatsApp delivery from cascading failures.
  */
@@ -26,6 +35,7 @@ export class WiersectCircuitBreaker {
 	private state: CircuitBreakerState = 'closed'
 	private consecutiveFailures = 0
 	private halfOpenSuccesses = 0
+	private halfOpenInFlight = false
 	private openedAt = 0
 	private readonly failureThreshold: number
 	private readonly resetTimeoutMs: number
@@ -81,8 +91,18 @@ export class WiersectCircuitBreaker {
 	}
 
 	async execute<T>(fn: () => Promise<T>): Promise<T> {
-		if (this.getState() === 'open') {
-			throw new Boom('Circuit breaker is OPEN', { statusCode: 503 })
+		const state = this.getState()
+		if (state === 'open') {
+			throw new CircuitBreakerOpenError('Circuit breaker is OPEN')
+		}
+
+		const isHalfOpenProbe = state === 'half-open'
+		if (isHalfOpenProbe) {
+			if (this.halfOpenInFlight) {
+				throw new CircuitBreakerOpenError('Circuit breaker is OPEN (half-open probe in flight)')
+			}
+
+			this.halfOpenInFlight = true
 		}
 
 		try {
@@ -92,6 +112,10 @@ export class WiersectCircuitBreaker {
 		} catch (error) {
 			this.recordFailure()
 			throw error
+		} finally {
+			if (isHalfOpenProbe) {
+				this.halfOpenInFlight = false
+			}
 		}
 	}
 
@@ -108,6 +132,7 @@ export class WiersectCircuitBreaker {
 	reset(): void {
 		this.consecutiveFailures = 0
 		this.halfOpenSuccesses = 0
+		this.halfOpenInFlight = false
 		this.openedAt = 0
 		this.transition('closed')
 	}
@@ -144,8 +169,6 @@ export class WiersectDedupGuard {
 		for (const [key, expiresAt] of this.seen.entries()) {
 			if (expiresAt <= now) {
 				this.seen.delete(key)
-			} else {
-				break
 			}
 		}
 
@@ -181,8 +204,15 @@ export class WiersectDedupGuard {
 			return true
 		}
 
-		if (this.has(key, now)) {
-			return false
+		const exp = this.seen.get(key)
+		if (exp !== undefined) {
+			if (exp > now) {
+				this.seen.delete(key)
+				this.seen.set(key, exp)
+				return false
+			}
+
+			this.seen.delete(key)
 		}
 
 		this.seen.set(key, now + this.ttlMs)
@@ -332,13 +362,14 @@ export const createSqliteOutboxStorage = async (dbPath: string): Promise<OutboxS
 		default: new (path: string) => SqliteDbLike
 	}
 	const Database = mod.default
-	if (dbPath !== ':memory:') {
+	if (dbPath && dbPath !== ':memory:' && !dbPath.startsWith('file:')) {
 		mkdirSync(dirname(dbPath), { recursive: true })
 	}
 
 	const db = new Database(dbPath)
 	db.pragma('journal_mode = WAL')
 	db.pragma('synchronous = NORMAL')
+	db.pragma('busy_timeout = 5000')
 	db.exec(`
 		CREATE TABLE IF NOT EXISTS wacore_outbox (
 			id TEXT PRIMARY KEY,
@@ -358,6 +389,9 @@ export const createSqliteOutboxStorage = async (dbPath: string): Promise<OutboxS
 		CREATE INDEX IF NOT EXISTS idx_wacore_outbox_due ON wacore_outbox (status, next_attempt_at);
 	`)
 
+	// Recover any jobs left in-flight by a prior process crash
+	db.prepare("UPDATE wacore_outbox SET status = 'pending', updated_at = ? WHERE status = 'processing'").run(Date.now())
+
 	const upsertStmt = db.prepare(`
 		INSERT INTO wacore_outbox (
 			id, idempotency_key, jid, content_json, options_json,
@@ -365,8 +399,12 @@ export const createSqliteOutboxStorage = async (dbPath: string): Promise<OutboxS
 			created_at, updated_at, sent_message_id, last_error
 		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
+			jid = excluded.jid,
+			content_json = excluded.content_json,
+			options_json = excluded.options_json,
 			status = excluded.status,
 			attempts = excluded.attempts,
+			max_attempts = excluded.max_attempts,
 			next_attempt_at = excluded.next_attempt_at,
 			updated_at = excluded.updated_at,
 			sent_message_id = excluded.sent_message_id,
@@ -482,16 +520,23 @@ export class WiersectDurableOutbox extends EventEmitter {
 	}
 
 	async enqueue(jid: string, content: AnyMessageContent, opts: EnqueueDurableOptions = {}): Promise<OutboxRecord> {
+		let reusedId: string | undefined
+		let createdAt: number | undefined
 		if (opts.idempotencyKey) {
 			const existing = await this.storage.findByIdempotencyKey(opts.idempotencyKey)
 			if (existing && existing.status !== 'dead') {
 				return existing
 			}
+
+			if (existing?.status === 'dead') {
+				reusedId = existing.id
+				createdAt = existing.createdAt
+			}
 		}
 
 		const now = Date.now()
 		const record: OutboxRecord = {
-			id: `outbox_${randomUUID()}`,
+			id: reusedId ?? `outbox_${randomUUID()}`,
 			idempotencyKey: opts.idempotencyKey,
 			jid,
 			content,
@@ -500,8 +545,10 @@ export class WiersectDurableOutbox extends EventEmitter {
 			attempts: 0,
 			maxAttempts: Math.max(1, opts.maxAttempts ?? this.defaultMaxAttempts),
 			nextAttemptAt: now,
-			createdAt: now,
-			updatedAt: now
+			createdAt: createdAt ?? now,
+			updatedAt: now,
+			sentMessageId: undefined,
+			lastError: undefined
 		}
 
 		await this.storage.put(record)
@@ -536,7 +583,13 @@ export class WiersectDurableOutbox extends EventEmitter {
 			return true
 		} catch (error) {
 			const errMsg = error instanceof Error ? error.message : String(error)
-			if (errMsg === 'Circuit breaker is OPEN') {
+			const isBreakerOpen =
+				error instanceof CircuitBreakerOpenError ||
+				(typeof error === 'object' &&
+					error !== null &&
+					'code' in error &&
+					(error as { code?: unknown }).code === 'CIRCUIT_BREAKER_OPEN')
+			if (isBreakerOpen) {
 				job.status = 'pending'
 				job.updatedAt = Date.now()
 				await this.storage.put(job)
@@ -562,24 +615,33 @@ export class WiersectDurableOutbox extends EventEmitter {
 		}
 	}
 
-	async processDue(now = Date.now()): Promise<number> {
+	async processDue(now?: number): Promise<number> {
 		if (this.paused || this.closed) {
 			return 0
 		}
 
-		if (this.draining) {
+		while (this.draining) {
 			await this.draining
+			if (this.paused || this.closed) {
+				return 0
+			}
 		}
 
 		let processed = 0
 		const run = async () => {
-			const due = await this.storage.listDue(now)
+			const effectiveNow = now ?? Date.now()
+			const due = await this.storage.listDue(effectiveNow)
 			for (const job of due) {
 				if (this.paused || this.closed) {
 					break
 				}
 
-				const cont = await this.deliverOne(job)
+				const latest = await this.storage.get(job.id)
+				if (latest?.status !== 'pending') {
+					continue
+				}
+
+				const cont = await this.deliverOne(latest)
 				if (!cont) {
 					break
 				}

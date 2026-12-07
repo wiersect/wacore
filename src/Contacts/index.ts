@@ -42,7 +42,9 @@ const escapeVCardText = (value: string): string =>
 	value.replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n').replace(/;/g, '\\;').replace(/,/g, '\\,')
 
 const unescapeVCardText = (value: string): string =>
-	value.replace(/\\n/gi, '\n').replace(/\\,/g, ',').replace(/\\;/g, ';').replace(/\\\\/g, '\\')
+	value.replace(/\\([\\nN,;])/g, (_, ch: string) => (ch === 'n' || ch === 'N' ? '\n' : ch))
+
+const stripLineBreaks = (value: string): string => value.replace(/[\r\n]+/g, '')
 
 const digitsOnly = (value: string): string => value.replace(/[^\d]/g, '')
 
@@ -73,10 +75,11 @@ export const buildVCard = (input: VCardInput): string => {
 
 	for (const entry of input.phones ?? []) {
 		const phoneObj: VCardPhone = typeof entry === 'string' ? { number: entry } : entry
-		const digits = digitsOnly(phoneObj.waid ?? phoneObj.number)
+		const cleanNumber = stripLineBreaks(phoneObj.number.trim())
+		const digits = digitsOnly(phoneObj.waid ?? cleanNumber)
 		const type = phoneObj.type ?? 'CELL'
 		const waidPart = digits ? `;waid=${digits}` : ''
-		lines.push(`TEL;type=${type};type=VOICE${waidPart}:${phoneObj.number.trim()}`)
+		lines.push(`TEL;type=${type};type=VOICE${waidPart}:${cleanNumber}`)
 	}
 
 	for (const email of input.emails ?? []) {
@@ -84,11 +87,11 @@ export const buildVCard = (input: VCardInput): string => {
 	}
 
 	for (const url of input.urls ?? []) {
-		lines.push(`URL:${escapeVCardText(url.trim())}`)
+		lines.push(`URL:${stripLineBreaks(url.trim())}`)
 	}
 
 	if (input.birthday) {
-		lines.push(`BDAY:${input.birthday.trim()}`)
+		lines.push(`BDAY:${stripLineBreaks(input.birthday.trim())}`)
 	}
 
 	if (input.note) {
@@ -110,7 +113,7 @@ export const parseVCard = (vcard: string): ParsedVCard => {
 		urls: []
 	}
 
-	const rawLines = vcard.replace(/\r\n[ \t]/g, '').split(/\r?\n/)
+	const rawLines = vcard.replace(/\r?\n[ \t]/g, '').split(/\r?\n/)
 	for (const line of rawLines) {
 		const colonIdx = line.indexOf(':')
 		if (colonIdx <= 0) {
@@ -145,7 +148,12 @@ export const parseVCard = (vcard: string): ParsedVCard => {
 				if (lowerKey === 'waid' && pVal) {
 					waid = digitsOnly(pVal)
 				} else if (lowerKey === 'type' && pVal) {
-					types.push(pVal.toUpperCase())
+					types.push(
+						...pVal
+							.split(',')
+							.map(token => token.trim().toUpperCase())
+							.filter(Boolean)
+					)
 				}
 			}
 

@@ -31,10 +31,157 @@ export type WiersectInspectorOptions = {
 	redactSecrets?: boolean
 }
 
-const SENSITIVE_KEY_REGEX =
-	/passphrase|password|secret|token|apikey|api_key|authorization|auth|enckey|mackey|privatekey/i
+const SENSITIVE_EXACT_WORDS = new Set([
+	'passphrase',
+	'password',
+	'passwd',
+	'pwd',
+	'secret',
+	'secrets',
+	'apikey',
+	'authorization',
+	'auth',
+	'enckey',
+	'mackey',
+	'privatekey',
+	'private',
+	'cookie',
+	'cookies',
+	'bearer',
+	'credential',
+	'credentials',
+	'creds',
+	'jwt'
+])
 
-const redactValue = (value: unknown, depth: number): unknown => {
+const METRIC_SUFFIX_WORDS = new Set(['count', 'length', 'size', 'limit', 'max', 'min', 'total', 'used', 'remaining'])
+
+const KEY_PREFIX_WORDS = new Set([
+	'api',
+	'enc',
+	'mac',
+	'noise',
+	'identity',
+	'pre',
+	'ephemeral',
+	'private',
+	'secret',
+	'signing',
+	'session',
+	'master',
+	'encryption',
+	'cipher',
+	'media',
+	'app'
+])
+
+const SENSITIVE_JOINED_KEYS = new Set([
+	'apikey',
+	'enckey',
+	'mackey',
+	'privatekey',
+	'pairingcode',
+	'noisekey',
+	'signedidentitykey',
+	'signedprekey',
+	'pairingephemeralkeypair'
+])
+
+const splitKeyWords = (key: string): string[] =>
+	key
+		.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+		.replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter(Boolean)
+
+const isSensitiveKey = (key: string): boolean => {
+	const words = splitKeyWords(key)
+	if (words.length === 0) {
+		return false
+	}
+
+	if (SENSITIVE_JOINED_KEYS.has(words.join(''))) {
+		return true
+	}
+
+	const hasMetricWord = words.some(w => METRIC_SUFFIX_WORDS.has(w))
+	for (let i = 0; i < words.length; i++) {
+		const word = words[i]!
+		if (SENSITIVE_EXACT_WORDS.has(word)) {
+			return true
+		}
+
+		if (word === 'token' && !hasMetricWord) {
+			return true
+		}
+
+		if (word === 'key' && i > 0 && KEY_PREFIX_WORDS.has(words[i - 1]!)) {
+			return true
+		}
+
+		if (word === 'code' && i > 0 && words[i - 1] === 'pairing') {
+			return true
+		}
+	}
+
+	return false
+}
+
+const truncateString = (value: string): string => (value.length > 512 ? `${value.slice(0, 512)}...` : value)
+
+const redactError = (value: Error, depth: number, seen: WeakSet<object>): Record<string, unknown> => {
+	const errObj: Record<string, unknown> = {
+		name: value.name,
+		message: truncateString(value.message)
+	}
+	if (value.stack) {
+		errObj.stack = truncateString(value.stack)
+	}
+
+	if ('cause' in value && value.cause !== undefined) {
+		errObj.cause = redactValue(value.cause, depth + 1, seen)
+	}
+
+	for (const [k, v] of Object.entries(value)) {
+		errObj[k] = isSensitiveKey(k) ? '[REDACTED]' : redactValue(v, depth + 1, seen)
+	}
+
+	return errObj
+}
+
+const redactMap = (value: Map<unknown, unknown>, depth: number, seen: WeakSet<object>): Record<string, unknown> => {
+	const entries: [unknown, unknown][] = []
+	let count = 0
+	for (const [k, v] of value.entries()) {
+		if (count >= 32) {
+			break
+		}
+
+		const redactedVal = typeof k === 'string' && isSensitiveKey(k) ? '[REDACTED]' : redactValue(v, depth + 1, seen)
+		entries.push([redactValue(k, depth + 1, seen), redactedVal])
+		count++
+	}
+
+	return { type: 'Map', size: value.size, entries }
+}
+
+const redactSet = (value: Set<unknown>, depth: number, seen: WeakSet<object>): Record<string, unknown> => {
+	const values: unknown[] = []
+	let count = 0
+	for (const item of value.values()) {
+		if (count >= 32) {
+			break
+		}
+
+		values.push(redactValue(item, depth + 1, seen))
+		count++
+	}
+
+	return { type: 'Set', size: value.size, values }
+}
+
+const redactValue = (value: unknown, depth: number, seen: WeakSet<object>): unknown => {
 	if (depth > 5) {
 		return '[TRUNCATED]'
 	}
@@ -43,28 +190,61 @@ const redactValue = (value: unknown, depth: number): unknown => {
 		return value
 	}
 
-	if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
-		return `[Binary ${value.byteLength}B]`
+	if (typeof value === 'bigint') {
+		return value.toString()
 	}
 
 	if (typeof value === 'string') {
-		return value.length > 512 ? `${value.slice(0, 512)}...` : value
+		return truncateString(value)
 	}
 
 	if (typeof value !== 'object') {
 		return value
 	}
 
-	if (Array.isArray(value)) {
-		return value.slice(0, 32).map(item => redactValue(item, depth + 1))
+	if (Buffer.isBuffer(value) || value instanceof Uint8Array) {
+		return `[Binary ${value.byteLength}B]`
 	}
 
-	const out: Record<string, unknown> = {}
-	for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-		out[k] = SENSITIVE_KEY_REGEX.test(k) ? '[REDACTED]' : redactValue(v, depth + 1)
+	if (value instanceof Date) {
+		return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString()
 	}
 
-	return out
+	if (value instanceof RegExp) {
+		return value.toString()
+	}
+
+	if (seen.has(value)) {
+		return '[Circular]'
+	}
+
+	seen.add(value)
+	try {
+		if (value instanceof Error) {
+			return redactError(value, depth, seen)
+		}
+
+		if (value instanceof Map) {
+			return redactMap(value, depth, seen)
+		}
+
+		if (value instanceof Set) {
+			return redactSet(value, depth, seen)
+		}
+
+		if (Array.isArray(value)) {
+			return value.slice(0, 32).map(item => redactValue(item, depth + 1, seen))
+		}
+
+		const out: Record<string, unknown> = {}
+		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+			out[k] = isSensitiveKey(k) ? '[REDACTED]' : redactValue(v, depth + 1, seen)
+		}
+
+		return out
+	} finally {
+		seen.delete(value)
+	}
 }
 
 /**
@@ -72,11 +252,23 @@ const redactValue = (value: unknown, depth: number): unknown => {
  * and truncating oversized strings or binary payloads.
  */
 export const redactSensitiveData = <T extends Record<string, unknown>>(input: T): Record<string, unknown> => {
-	return redactValue(input, 0) as Record<string, unknown>
+	return redactValue(input, 0, new WeakSet<object>()) as Record<string, unknown>
 }
 
-const normalizeGuardDecision = (decision: FirewallGuardDecision): { allowed: boolean; reason?: string } => {
-	return typeof decision === 'boolean' ? { allowed: decision } : decision
+const normalizeGuardDecision = (decision: unknown): { allowed: boolean; reason?: string } => {
+	if (typeof decision === 'boolean') {
+		return { allowed: decision }
+	}
+
+	if (decision && typeof decision === 'object' && typeof (decision as { allowed?: unknown }).allowed === 'boolean') {
+		const rec = decision as { allowed: boolean; reason?: unknown }
+		return {
+			allowed: rec.allowed,
+			...(typeof rec.reason === 'string' ? { reason: rec.reason } : {})
+		}
+	}
+
+	return { allowed: false, reason: 'Invalid firewall guard decision' }
 }
 
 /**
@@ -137,7 +329,16 @@ export class WiersectInspector {
 
 	async evaluateOutbound(ctx: { jid: string; content: AnyMessageContent }): Promise<void> {
 		for (const [name, guard] of this.outboundGuards.entries()) {
-			const decision = normalizeGuardDecision(await guard(ctx))
+			let decision: { allowed: boolean; reason?: string }
+			try {
+				decision = normalizeGuardDecision(await guard(ctx))
+			} catch (err) {
+				decision = {
+					allowed: false,
+					reason: err instanceof Error ? err.message : 'Guard threw an error'
+				}
+			}
+
 			if (!decision.allowed) {
 				const reason = decision.reason ?? 'Policy rejected outbound message'
 				this.record('message.blocked', `Outbound blocked by "${name}": ${reason}`, {
@@ -156,7 +357,16 @@ export class WiersectInspector {
 
 	async evaluateInbound(msg: WAMessage): Promise<boolean> {
 		for (const [name, guard] of this.inboundGuards.entries()) {
-			const decision = normalizeGuardDecision(await guard(msg))
+			let decision: { allowed: boolean; reason?: string }
+			try {
+				decision = normalizeGuardDecision(await guard(msg))
+			} catch (err) {
+				decision = {
+					allowed: false,
+					reason: err instanceof Error ? err.message : 'Guard threw an error'
+				}
+			}
+
 			if (!decision.allowed) {
 				this.record('message.blocked', `Inbound blocked by "${name}"`, {
 					jid: msg.key?.remoteJid ?? undefined,

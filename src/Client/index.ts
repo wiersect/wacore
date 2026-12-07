@@ -18,7 +18,8 @@ import {
 	awaitPollVote,
 	type AwaitPollVoteOptions,
 	createMessageCollector,
-	type MessageCollectorOptions
+	type MessageCollectorOptions,
+	type WiersectMessageCollector
 } from '../Collector'
 import { createWiersectCoordinators, type WiersectCoordinators } from '../Coordinators'
 import { DEFAULT_CONNECTION_CONFIG } from '../Defaults'
@@ -65,6 +66,8 @@ import { createWiersectTelemetry, WiersectTelemetry } from '../Telemetry'
 import type {
 	AnyMessageContent,
 	AuthenticationState,
+	BaileysEventMap,
+	GroupMetadata,
 	MiscMessageGenerationOptions,
 	ParticipantAction,
 	PollMessageOptions,
@@ -90,6 +93,7 @@ export type OfflineTransportOverrides = {
 		participants: string[],
 		action: ParticipantAction
 	) => Promise<{ status: string; jid: string; content?: unknown }[]>
+	groupMetadata?: (jid: string) => Promise<GroupMetadata>
 	sendPresenceUpdate?: (type: WAPresence, toJid?: string) => Promise<void>
 }
 
@@ -324,6 +328,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	}
 
 	const shouldUseSmartReconnect = Boolean(autoReconnect)
+	const hasManagedReconnect = shouldUseSmartReconnect || Boolean(baseSocketConfig.reconnect)
 	const reconnectPolicy = shouldUseSmartReconnect
 		? createSmartReconnectPolicy(typeof autoReconnect === 'object' ? autoReconnect : {})
 		: baseSocketConfig.reconnect
@@ -337,7 +342,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 					cachedGroupMetadata: baseSocketConfig.cachedGroupMetadata ?? store.cachedGroupMetadata
 				}
 			: {}),
-		...(shouldUseSmartReconnect
+		...(hasManagedReconnect
 			? {
 					autoConnect: false,
 					reconnect: reconnectPolicy
@@ -355,6 +360,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	const effectiveReadMessages = offlineTransport?.readMessages ?? sock.readMessages
 	const effectiveGroupParticipantsUpdate = (offlineTransport?.groupParticipantsUpdate ??
 		sock.groupParticipantsUpdate) as typeof sock.groupParticipantsUpdate
+	const effectiveGroupMetadata = offlineTransport?.groupMetadata ?? sock.groupMetadata
 	const effectiveSendPresenceUpdate = offlineTransport?.sendPresenceUpdate ?? sock.sendPresenceUpdate
 
 	const queuedSendMessage = async (
@@ -421,20 +427,36 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		}
 	)
 
-	const unbindRouter =
-		routerOption !== false
-			? router.bind({
-					...serializerContext,
-					ev: sock.ev
+	let closed = false
+
+	const unbindWebhookEvents = (() => {
+		if (!webhook) {
+			return undefined
+		}
+
+		const onConnection = (update: BaileysEventMap['connection.update']) => {
+			void webhook
+				.emitEvent('connection.update', {
+					connection: update.connection,
+					isNewLogin: update.isNewLogin,
+					hasQr: Boolean(update.qr)
 				})
-			: undefined
+				.catch(() => {})
+		}
 
-	const unbindWebhook = webhook?.bind({
-		...serializerContext,
-		ev: sock.ev
-	})
+		const onCall = (calls: BaileysEventMap['call']) => {
+			void webhook.emitEvent('call.received', calls).catch(() => {})
+		}
 
-	const pluginTeardowns: PluginTeardown[] = []
+		sock.ev.on('connection.update', onConnection)
+		sock.ev.on('call', onCall)
+		return () => {
+			sock.ev.off('connection.update', onConnection)
+			sock.ev.off('call', onCall)
+		}
+	})()
+
+	const pluginTeardowns = new Map<string, PluginTeardown>()
 	const registeredPlugins = new Set<string>()
 
 	const sendSticker = (
@@ -447,23 +469,51 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	const pluginHost = {
 		...serializerContext,
 		ev: sock.ev,
+		router,
 		rejectCall: effectiveRejectCall,
 		groupParticipantsUpdate: effectiveGroupParticipantsUpdate,
-		groupMetadata: sock.groupMetadata,
+		groupMetadata: effectiveGroupMetadata,
 		sendSticker,
 		store
 	}
 
 	const register = async (plugin: WiersectPlugin): Promise<void> => {
-		if (registeredPlugins.has(plugin.name)) {
+		if (closed || registeredPlugins.has(plugin.name)) {
 			return
 		}
 
 		registeredPlugins.add(plugin.name)
-		const teardown = await plugin.setup(pluginHost)
-		if (typeof teardown === 'function') {
-			pluginTeardowns.push(teardown)
+		let teardown: PluginTeardown | void
+		try {
+			teardown = await plugin.setup(pluginHost)
+		} catch (err) {
+			registeredPlugins.delete(plugin.name)
+			throw err
 		}
+
+		if (closed || !registeredPlugins.has(plugin.name)) {
+			registeredPlugins.delete(plugin.name)
+			if (typeof teardown === 'function') {
+				await Promise.resolve(teardown()).catch(() => {})
+			}
+
+			return
+		}
+
+		if (typeof teardown === 'function') {
+			pluginTeardowns.set(plugin.name, teardown)
+		}
+	}
+
+	const unregister = async (pluginName: string): Promise<boolean> => {
+		const existed = registeredPlugins.delete(pluginName)
+		const teardown = pluginTeardowns.get(pluginName)
+		pluginTeardowns.delete(pluginName)
+		if (teardown) {
+			await Promise.resolve(teardown())
+		}
+
+		return existed || Boolean(teardown)
 	}
 
 	if (initialPlugins?.length) {
@@ -476,53 +526,109 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 
 	const serialize = (msg: WAMessage): SerializedMessage => serializeMessage(serializerContext, msg)
 
+	type RegisteredMessageListener = {
+		listener: (msg: SerializedMessage) => void | Promise<void>
+		includeSelf: boolean
+		includeStatus: boolean
+		notifyOnly: boolean
+	}
+	const messageListeners = new Set<RegisteredMessageListener>()
+
+	const dispatchInboundMessage = async (raw: WAMessage, isNotify: boolean): Promise<void> => {
+		if (inspector && !(await inspector.evaluateInbound(raw))) {
+			return
+		}
+
+		const serialized = serialize(raw)
+
+		if (isNotify && routerOption !== false && router.hasRoutes) {
+			void router.dispatch(serializerContext, raw).catch(err => {
+				telemetry?.recordError()
+				resolvedConfig.logger.error({ err, messageId: serialized.id }, 'Unhandled error in WiersectRouter')
+			})
+		}
+
+		if (isNotify && webhook && !raw.key.fromMe) {
+			const summary = {
+				id: serialized.id,
+				chat: serialized.chat,
+				sender: serialized.sender,
+				pushName: serialized.pushName,
+				isGroup: serialized.isGroup,
+				type: serialized.type,
+				text: serialized.text,
+				button: serialized.button,
+				timestamp: serialized.timestamp
+			}
+			void webhook.emitEvent(serialized.button ? 'button.clicked' : 'message.received', summary).catch(() => {})
+		}
+
+		for (const entry of [...messageListeners]) {
+			if (entry.notifyOnly && !isNotify) {
+				continue
+			}
+
+			if (!entry.includeSelf && raw.key.fromMe) {
+				continue
+			}
+
+			if (!entry.includeStatus && serialized.isStatus) {
+				continue
+			}
+
+			void Promise.resolve()
+				.then(() => entry.listener(serialized))
+				.catch(err => {
+					telemetry?.recordError()
+					resolvedConfig.logger.error({ err, messageId: serialized.id }, 'Unhandled error in onMessage listener')
+				})
+		}
+	}
+
+	const onInboundMessages = ({ messages, type }: BaileysEventMap['messages.upsert']) => {
+		const isNotify = type === 'notify'
+		const hasRouterWork = isNotify && routerOption !== false && router.hasRoutes
+		const hasWebhookWork = isNotify && Boolean(webhook)
+		const hasListenerWork = Array.from(messageListeners).some(l => !l.notifyOnly || isNotify)
+		if (!hasRouterWork && !hasWebhookWork && !hasListenerWork) {
+			return
+		}
+
+		for (const raw of messages) {
+			if (!raw.message) {
+				continue
+			}
+
+			if (dedup && raw.key.id) {
+				const dedupKey = `${raw.key.remoteJid ?? ''}:${raw.key.fromMe ? 1 : 0}:${raw.key.id}`
+				if (!dedup.checkAndMark(dedupKey)) {
+					continue
+				}
+			}
+
+			void dispatchInboundMessage(raw, isNotify).catch(err => {
+				telemetry?.recordError()
+				resolvedConfig.logger.error({ err, messageId: raw.key.id }, 'Unhandled error in inbound message dispatcher')
+			})
+		}
+	}
+
+	sock.ev.on('messages.upsert', onInboundMessages)
+
 	const onMessage = (
 		listener: (msg: SerializedMessage) => void | Promise<void>,
 		opts: OnMessageOptions = {}
 	): (() => void) => {
-		const includeSelf = opts.includeSelf ?? false
-		const includeStatus = opts.includeStatus ?? false
-		const notifyOnly = opts.notifyOnly ?? true
-
-		const handler = ({ messages, type }: { messages: WAMessage[]; type: string }) => {
-			if (notifyOnly && type !== 'notify') {
-				return
-			}
-
-			for (const raw of messages) {
-				if (!raw.message) {
-					continue
-				}
-
-				if (!includeSelf && raw.key.fromMe) {
-					continue
-				}
-
-				if (dedup && raw.key.id && !dedup.checkAndMark(raw.key.id)) {
-					continue
-				}
-
-				const serialized = serialize(raw)
-				if (!includeStatus && serialized.isStatus) {
-					continue
-				}
-
-				void (async () => {
-					if (inspector && !(await inspector.evaluateInbound(raw))) {
-						return
-					}
-
-					await listener(serialized)
-				})().catch(err => {
-					telemetry?.recordError()
-					resolvedConfig.logger.error({ err, messageId: serialized.id }, 'Unhandled error in onMessage listener')
-				})
-			}
+		const entry: RegisteredMessageListener = {
+			listener,
+			includeSelf: opts.includeSelf ?? false,
+			includeStatus: opts.includeStatus ?? false,
+			notifyOnly: opts.notifyOnly ?? true
 		}
 
-		sock.ev.on('messages.upsert', handler)
+		messageListeners.add(entry)
 		return () => {
-			sock.ev.off('messages.upsert', handler)
+			messageListeners.delete(entry)
 		}
 	}
 
@@ -533,7 +639,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		sendStatusMentionMessage(
 			{
 				authState: sock.authState,
-				groupMetadata: sock.groupMetadata,
+				groupMetadata: effectiveGroupMetadata,
 				sendMessage: queuedSendMessage,
 				relayMessage: sock.relayMessage
 			},
@@ -607,15 +713,55 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	const customPairing = (phoneNumber: string, customCode?: string, options?: CustomPairingCodeOptions) =>
 		requestCustomPairingCode(sock, phoneNumber, customCode, options)
 
-	const createCollector = (jid: string, options?: MessageCollectorOptions) =>
-		createMessageCollector(sock.ev, jid, options)
+	const activeCollectors = new Set<WiersectMessageCollector>()
+	const activeWaiterAborts = new Set<() => void>()
 
-	const waitNextMessage = (jid: string, options?: AwaitMessageOptions) => awaitMessage(sock.ev, jid, options)
+	const withCloseSignal = <T>(
+		userSignal: AbortSignal | undefined,
+		run: (signal: AbortSignal) => Promise<T>
+	): Promise<T> => {
+		const ctrl = new AbortController()
+		const abortNow = () => {
+			if (!ctrl.signal.aborted) {
+				ctrl.abort()
+			}
+		}
 
-	const waitNextButton = (jid: string, options?: AwaitButtonOptions) => awaitButton(sock.ev, jid, options)
+		if (closed || userSignal?.aborted) {
+			abortNow()
+			return run(ctrl.signal)
+		}
+
+		activeWaiterAborts.add(abortNow)
+		userSignal?.addEventListener('abort', abortNow, { once: true })
+		return run(ctrl.signal).finally(() => {
+			activeWaiterAborts.delete(abortNow)
+			userSignal?.removeEventListener('abort', abortNow)
+		})
+	}
+
+	const createCollector = (jid: string, options?: MessageCollectorOptions) => {
+		const collector = createMessageCollector(sock.ev, jid, options)
+		if (closed) {
+			collector.stop('client_closed')
+			return collector
+		}
+
+		activeCollectors.add(collector)
+		collector.once('end', () => {
+			activeCollectors.delete(collector)
+		})
+		return collector
+	}
+
+	const waitNextMessage = (jid: string, options?: AwaitMessageOptions) =>
+		withCloseSignal(options?.signal, signal => awaitMessage(sock.ev, jid, { ...options, signal }))
+
+	const waitNextButton = (jid: string, options?: AwaitButtonOptions) =>
+		withCloseSignal(options?.signal, signal => awaitButton(sock.ev, jid, { ...options, signal }))
 
 	const waitNextPollVote = (pollKeyOrMsg: WAMessageKey | WAMessage, options?: AwaitPollVoteOptions) =>
-		awaitPollVote(sock.ev, pollKeyOrMsg, options)
+		withCloseSignal(options?.signal, signal => awaitPollVote(sock.ev, pollKeyOrMsg, { ...options, signal }))
 
 	const coordinators: WiersectCoordinators = createWiersectCoordinators({
 		...sock,
@@ -623,6 +769,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		rejectCall: effectiveRejectCall,
 		readMessages: effectiveReadMessages,
 		groupParticipantsUpdate: effectiveGroupParticipantsUpdate,
+		groupMetadata: effectiveGroupMetadata,
 		sendPresenceUpdate: effectiveSendPresenceUpdate,
 		sendAlbum,
 		sendSticker,
@@ -690,22 +837,41 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			)
 		: undefined
 
-	sock.registerSocketEndHandler(() => {
+	sock.registerSocketEndHandler(async () => {
+		closed = true
+		sock.ev.off('messages.upsert', onInboundMessages)
+		messageListeners.clear()
 		unbindStore?.()
 		unbindTelemetry?.()
 		unbindInspector?.()
-		unbindRouter?.()
-		unbindWebhook?.()
+		unbindWebhookEvents?.()
 		store?.stopAutoSave?.()
-		store?.close?.()
 		scheduler.stopAll()
 		sendQueue.clear('Client closed')
-		void outbox?.close().catch(() => {})
-		void mcp?.stopHttp().catch(() => {})
-		void bridge?.stop().catch(() => {})
-		for (const teardown of pluginTeardowns.splice(0, pluginTeardowns.length)) {
-			void Promise.resolve(teardown()).catch(() => {})
+
+		for (const collector of [...activeCollectors]) {
+			collector.stop('client_closed')
 		}
+
+		activeCollectors.clear()
+
+		for (const abortWaiter of [...activeWaiterAborts]) {
+			abortWaiter()
+		}
+
+		activeWaiterAborts.clear()
+
+		const teardowns = Array.from(pluginTeardowns.values())
+		pluginTeardowns.clear()
+		registeredPlugins.clear()
+
+		await Promise.allSettled([
+			Promise.resolve().then(() => store?.close?.()),
+			Promise.resolve().then(() => outbox?.close()),
+			Promise.resolve().then(() => mcp?.stopHttp()),
+			Promise.resolve().then(() => bridge?.stop()),
+			...teardowns.map(teardown => Promise.resolve().then(() => teardown()))
+		])
 	})
 
 	const client = Object.defineProperties(
@@ -715,6 +881,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			rejectCall: effectiveRejectCall,
 			readMessages: effectiveReadMessages,
 			groupParticipantsUpdate: effectiveGroupParticipantsUpdate,
+			groupMetadata: effectiveGroupMetadata,
 			sendPresenceUpdate: effectiveSendPresenceUpdate,
 			store,
 			sendQueue,
@@ -739,6 +906,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			statusCoordinator: coordinators.status,
 			business: coordinators.business,
 			register,
+			unregister,
 			sendDurable,
 			broadcast,
 			serialize,
@@ -796,6 +964,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		readonly statusCoordinator: WiersectCoordinators['status']
 		readonly business: WiersectCoordinators['business']
 		register: typeof register
+		unregister: typeof unregister
 		sendDurable: typeof sendDurable
 		broadcast: typeof broadcast
 		serialize: typeof serialize
@@ -817,11 +986,9 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		awaitPollVote: typeof waitNextPollVote
 	}
 
-	if (shouldUseSmartReconnect && baseSocketConfig.autoConnect !== false) {
-		queueMicrotask(() => {
-			void client.connect().catch(err => {
-				resolvedConfig.logger.debug({ err }, 'autoReconnect initial connect ended')
-			})
+	if (hasManagedReconnect && baseSocketConfig.autoConnect !== false) {
+		void client.connect().catch(err => {
+			resolvedConfig.logger.debug({ err }, 'autoReconnect initial connect ended')
 		})
 	}
 
@@ -846,79 +1013,116 @@ export const connectWiersect = async (config: WiersectConnectConfig = {}): Promi
 	const { session, auth: directAuth, store: storeOption, ...clientOptions } = config
 
 	let authHandle: WiersectAuthHandle | undefined
-	let authState: AuthenticationState
-	let sessionBackend: ConnectedWiersectClient['sessionBackend'] = 'custom'
+	let createdStore: WiersectStoreContract | undefined
+	try {
+		let authState: AuthenticationState
+		let sessionBackend: ConnectedWiersectClient['sessionBackend'] = 'custom'
 
-	if (directAuth) {
-		authState = directAuth
-	} else {
-		authHandle = await useWiersectAuthState(session ?? './wiersect-session')
-		authState = authHandle.state
-		sessionBackend = authHandle.backend
-	}
-
-	let resolvedStoreOption: WiersectClientConfig['store']
-	if (typeof storeOption === 'string') {
-		if (/^rediss?:\/\//i.test(storeOption)) {
-			resolvedStoreOption = createWiersectRedisStore({ url: storeOption })
-		} else if (SQLITE_EXTS.has(extname(storeOption).toLowerCase())) {
-			resolvedStoreOption = await createWiersectSqliteStore({ dbPath: storeOption })
+		if (directAuth) {
+			authState = directAuth
 		} else {
-			resolvedStoreOption = createWiersectStore({ filePath: storeOption })
-		}
-	} else if (
-		typeof storeOption === 'object' &&
-		storeOption !== null &&
-		'sqlitePath' in storeOption &&
-		typeof storeOption.sqlitePath === 'string'
-	) {
-		resolvedStoreOption = await createWiersectSqliteStore({
-			dbPath: storeOption.sqlitePath,
-			maxMessagesPerChat: storeOption.maxMessagesPerChat
-		})
-	} else {
-		resolvedStoreOption = storeOption
-	}
-
-	const client = createWiersectClient({
-		...clientOptions,
-		auth: authState,
-		store: resolvedStoreOption
-	})
-
-	let sessionClosed = false
-	const closeSession = async (): Promise<void> => {
-		if (sessionClosed) {
-			return
+			authHandle = await useWiersectAuthState(session ?? './wiersect-session')
+			authState = authHandle.state
+			sessionBackend = authHandle.backend
 		}
 
-		sessionClosed = true
-		if (onCredsUpdate) {
-			client.ev.off('creds.update', onCredsUpdate)
-		}
-
-		await authHandle?.close()
-	}
-
-	const managedAuth = authHandle
-	const onCredsUpdate = managedAuth
-		? () => {
-				void managedAuth.saveCreds().catch(() => {})
+		let resolvedStoreOption: WiersectClientConfig['store']
+		if (typeof storeOption === 'string') {
+			if (/^rediss?:\/\//i.test(storeOption)) {
+				createdStore = createWiersectRedisStore({ url: storeOption })
+				resolvedStoreOption = createdStore
+			} else if (SQLITE_EXTS.has(extname(storeOption).toLowerCase())) {
+				createdStore = await createWiersectSqliteStore({ dbPath: storeOption })
+				resolvedStoreOption = createdStore
+			} else {
+				createdStore = createWiersectStore({ filePath: storeOption })
+				resolvedStoreOption = createdStore
 			}
-		: undefined
+		} else if (
+			typeof storeOption === 'object' &&
+			storeOption !== null &&
+			'sqlitePath' in storeOption &&
+			typeof storeOption.sqlitePath === 'string'
+		) {
+			createdStore = await createWiersectSqliteStore({
+				dbPath: storeOption.sqlitePath,
+				maxMessagesPerChat: storeOption.maxMessagesPerChat
+			})
+			resolvedStoreOption = createdStore
+		} else {
+			resolvedStoreOption = storeOption
+		}
 
-	if (onCredsUpdate) {
-		client.ev.on('creds.update', onCredsUpdate)
+		const effectiveAutoReconnect =
+			config.autoConnect !== false && !config.reconnect && config.autoReconnect === undefined
+				? true
+				: clientOptions.autoReconnect
+
+		const client = createWiersectClient({
+			...clientOptions,
+			...(effectiveAutoReconnect !== undefined ? { autoReconnect: effectiveAutoReconnect } : {}),
+			auth: authState,
+			store: resolvedStoreOption
+		})
+
+		const managedAuth = authHandle
+		let saveChain: Promise<void> = Promise.resolve()
+		let closeSessionPromise: Promise<void> | undefined
+
+		const onCredsUpdate = managedAuth
+			? () => {
+					if (closeSessionPromise) {
+						return
+					}
+
+					saveChain = saveChain
+						.then(() => {
+							if (closeSessionPromise) {
+								return
+							}
+
+							return managedAuth.saveCreds()
+						})
+						.catch(err => {
+							clientOptions.logger?.warn({ err }, 'Failed to persist updated creds')
+						})
+				}
+			: undefined
+
+		const closeSession = (): Promise<void> => {
+			if (!closeSessionPromise) {
+				closeSessionPromise = (async () => {
+					if (onCredsUpdate) {
+						client.ev.off('creds.update', onCredsUpdate)
+					}
+
+					await saveChain
+					await managedAuth?.close()
+				})()
+			}
+
+			return closeSessionPromise
+		}
+
+		if (onCredsUpdate) {
+			client.ev.on('creds.update', onCredsUpdate)
+		}
+
+		client.registerSocketEndHandler(async () => {
+			await closeSession().catch(() => {})
+		})
+
+		return Object.assign(client, {
+			closeSession,
+			sessionBackend
+		})
+	} catch (error) {
+		await Promise.allSettled([
+			Promise.resolve().then(() => createdStore?.close?.()),
+			Promise.resolve().then(() => authHandle?.close())
+		])
+		throw error
 	}
-
-	client.registerSocketEndHandler(() => {
-		void closeSession().catch(() => {})
-	})
-
-	return Object.assign(client, {
-		closeSession,
-		sessionBackend
-	})
 }
 
 export const createWiersectSocket = createWiersectClient

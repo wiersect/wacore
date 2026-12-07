@@ -3,6 +3,7 @@ import { proto } from 'protococktail'
 import type { WAMessageContent, WAMessageKey } from '../Types'
 import type { BinaryNode } from '../WABinary'
 import { hkdf } from './crypto'
+import { normalizeMessageContent } from './messages'
 
 export type ReportingField = {
 	f: number
@@ -96,11 +97,15 @@ const WIRE = {
 	FIXED32: 5
 } as const
 
-export const shouldIncludeReportingToken = (message: proto.IMessage): boolean =>
-	!message.reactionMessage &&
-	!message.encReactionMessage &&
-	!message.encEventResponseMessage &&
-	!message.pollUpdateMessage
+export const shouldIncludeReportingToken = (message: proto.IMessage): boolean => {
+	const unwrapped = normalizeMessageContent(message) || message
+	return (
+		!unwrapped.reactionMessage &&
+		!unwrapped.encReactionMessage &&
+		!unwrapped.encEventResponseMessage &&
+		!unwrapped.pollUpdateMessage
+	)
+}
 
 const generateMsgSecretKey = (
 	modificationType: string,
@@ -109,14 +114,7 @@ const generateMsgSecretKey = (
 	modificationSender: string,
 	origMsgSecret: Uint8Array
 ) => {
-	const useCaseSecret = Buffer.concat([
-		Buffer.from(origMsgId, 'utf8'),
-		Buffer.from(origMsgSender, 'utf8'),
-		Buffer.from(modificationSender, 'utf8'),
-		Buffer.from(modificationType, 'utf8')
-	])
-
-	return hkdf(origMsgSecret, 32, { info: useCaseSecret.toString('latin1') })
+	return hkdf(origMsgSecret, 32, { info: origMsgId + origMsgSender + modificationSender + modificationType })
 }
 
 type FieldBytes = { num: number; bytes: Buffer }
@@ -127,11 +125,11 @@ const extractReportingTokenContent = (data: Buffer, cfg: Map<number, CompiledRep
 
 	while (i < data.length) {
 		const tag = decodeVarint(data, i)
-		if (!tag.ok) {
+		if (!tag.ok || tag.value <= 0 || tag.value > 0xffffffff) {
 			return null
 		}
 
-		const fieldNum = tag.value >> 3
+		const fieldNum = tag.value >>> 3
 		const wireType = tag.value & 0x7
 
 		const fieldStart = i
@@ -225,7 +223,7 @@ const extractReportingTokenContent = (data: Buffer, cfg: Map<number, CompiledRep
 
 			const valStart = i + len.bytes
 			const valEnd = valStart + len.value
-			if (valEnd > data.length) {
+			if (len.value < 0 || valEnd > data.length) {
 				return null
 			}
 
@@ -271,23 +269,33 @@ const extractReportingTokenContent = (data: Buffer, cfg: Map<number, CompiledRep
 
 type Varint = { value: number; bytes: number; ok: boolean }
 
+const MAX_SAFE_VARINT = BigInt(Number.MAX_SAFE_INTEGER)
+
 const decodeVarint = (buffer: Buffer, offset: number): Varint => {
-	let value = 0
+	let value = 0n
 	let bytes = 0
-	let shift = 0
+	let shift = 0n
 
 	while (offset + bytes < buffer.length) {
 		const current = buffer[offset + bytes]!
-		value |= (current & 0x7f) << shift
+		if (shift === 63n && (current & 0x7f) > 1) {
+			return { value: 0, bytes: 0, ok: false }
+		}
+
+		value |= BigInt(current & 0x7f) << shift
 		bytes++
 
 		if ((current & 0x80) === 0) {
-			return { value, bytes, ok: true }
+			return {
+				value: value <= MAX_SAFE_VARINT ? Number(value) : -1,
+				bytes,
+				ok: true
+			}
 		}
 
-		shift += 7
+		shift += 7n
 
-		if (shift > 35) {
+		if (shift > 63n) {
 			return { value: 0, bytes: 0, ok: false }
 		}
 	}

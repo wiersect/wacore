@@ -19,6 +19,10 @@ import { requestWaWebVersion } from './wa-web-version'
 export const BufferJSON = {
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	replacer: (k: any, value: any) => {
+		if (value?.type === 'Buffer' && typeof value.data === 'string') {
+			return value
+		}
+
 		if (Buffer.isBuffer(value) || value instanceof Uint8Array || value?.type === 'Buffer') {
 			return { type: 'Buffer', data: Buffer.from(value?.data || value).toString('base64') }
 		}
@@ -28,15 +32,21 @@ export const BufferJSON = {
 
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	reviver: (_: any, value: any) => {
-		if (typeof value === 'object' && value !== null && value.type === 'Buffer' && typeof value.data === 'string') {
-			return Buffer.from(value.data, 'base64')
+		if (typeof value === 'object' && value !== null && value.type === 'Buffer') {
+			if (typeof value.data === 'string') {
+				return Buffer.from(value.data, 'base64')
+			}
+
+			if (Array.isArray(value.data)) {
+				return Buffer.from(value.data)
+			}
 		}
 
 		if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
 			const keys = Object.keys(value)
-			if (keys.length > 0 && keys.every(k => !isNaN(parseInt(k, 10)))) {
+			if (keys.length > 0 && keys.every((k, idx) => k === String(idx))) {
 				const values = Object.values(value)
-				if (values.every(v => typeof v === 'number')) {
+				if (values.every((v): v is number => typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 255)) {
 					return Buffer.from(values)
 				}
 			}
@@ -66,8 +76,8 @@ export const unpadRandomMax16 = (e: Uint8Array | Buffer) => {
 		throw new Error('unpadPkcs7 given empty bytes')
 	}
 
-	var r = t[t.length - 1]!
-	if (r > t.length) {
+	const r = t[t.length - 1]!
+	if (r === 0 || r > 16 || r > t.length) {
 		throw new Error(`unpad given ${t.length} bytes, but pad is ${r}`)
 	}
 
@@ -76,8 +86,8 @@ export const unpadRandomMax16 = (e: Uint8Array | Buffer) => {
 
 // code is inspired by whatsmeow
 export const generateParticipantHashV2 = (participants: string[]): string => {
-	participants.sort()
-	const sha256Hash = sha256(Buffer.from(participants.join(''))).toString('base64')
+	const sorted = [...participants].sort()
+	const sha256Hash = sha256(Buffer.from(sorted.join(''))).toString('base64')
 	return '2:' + sha256Hash.slice(0, 6)
 }
 
@@ -188,8 +198,9 @@ export const generateMessageIDV2 = (userId?: string): string => {
 	if (userId) {
 		const id = jidDecode(userId)
 		if (id?.user) {
-			data.write(id.user, 8)
-			data.write('@c.us', 8 + id.user.length)
+			const userBytes = Buffer.from(id.user, 'utf8').subarray(0, 20)
+			userBytes.copy(data, 8)
+			data.write('@c.us', 8 + userBytes.length)
 		}
 	}
 
@@ -207,6 +218,11 @@ export function bindWaitForEvent<T extends keyof BaileysEventMap>(ev: BaileysEve
 	return async (check: (u: BaileysEventMap[T]) => Promise<boolean | undefined>, timeoutMs?: number) => {
 		let listener: (item: BaileysEventMap[T]) => void
 		let closeListener: (state: Partial<ConnectionState>) => void
+		const cleanup = () => {
+			ev.off(event, listener)
+			ev.off('connection.update', closeListener)
+		}
+
 		await promiseTimeout<void>(timeoutMs, (resolve, reject) => {
 			closeListener = ({ connection, lastDisconnect }) => {
 				if (connection === 'close') {
@@ -218,16 +234,18 @@ export function bindWaitForEvent<T extends keyof BaileysEventMap>(ev: BaileysEve
 
 			ev.on('connection.update', closeListener)
 			listener = async update => {
-				if (await check(update)) {
-					resolve()
+				try {
+					if (await check(update)) {
+						resolve()
+					}
+				} catch (err) {
+					cleanup()
+					reject(err)
 				}
 			}
 
 			ev.on(event, listener)
-		}).finally(() => {
-			ev.off(event, listener)
-			ev.off('connection.update', closeListener)
-		})
+		}).finally(cleanup)
 	}
 }
 
@@ -244,7 +262,8 @@ export const fetchLatestWiersectVersion = async (options: RequestInit & { source
 			const response = await fetch(sourceUrl, {
 				dispatcher: requestOptions.dispatcher,
 				method: 'GET',
-				headers: requestOptions.headers
+				headers: requestOptions.headers,
+				signal: requestOptions.signal
 			})
 			if (!response.ok) {
 				throw new Boom(`Failed to fetch latest Wiersect WA version: ${response.statusText}`, {

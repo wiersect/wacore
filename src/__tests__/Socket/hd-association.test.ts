@@ -88,8 +88,13 @@ describe('sending associated messages', () => {
 		await sock.userDevicesCache.set('11111', [])
 	})
 
+	const cleanupSockets = () => {
+		for (const [close] of registerConnectionEndHandler.mock.calls.splice(0)) close()
+		for (const [cleanup] of registerSocketEndHandler.mock.calls.splice(0)) cleanup()
+	}
+
 	afterEach(() => {
-		for (const [cleanup] of registerSocketEndHandler.mock.calls) cleanup()
+		cleanupSockets()
 		jest.resetAllMocks()
 		jest.restoreAllMocks()
 		jest.useRealTimers()
@@ -320,6 +325,7 @@ describe('sending associated messages', () => {
 	})
 
 	it.each([undefined, 0])('keeps waiting for a parent ACK with a query timeout of %s', async timeout => {
+		cleanupSockets()
 		jest.useFakeTimers({ doNotFake: ['nextTick'] })
 		sock = makeSocket(timeout)
 		const parent = await sock.sendMessage(group, { image: standard }, { messageId: 'parent' })
@@ -337,6 +343,7 @@ describe('sending associated messages', () => {
 	})
 
 	it('keeps a child waiting past the parent entry retention until its own deadline', async () => {
+		cleanupSockets()
 		jest.useFakeTimers({ doNotFake: ['nextTick'] })
 		sock = makeSocket(100)
 		const parent = await sock.sendMessage(group, { image: standard }, { messageId: 'parent' })
@@ -396,6 +403,7 @@ describe('sending associated messages', () => {
 	})
 
 	it.each([undefined, '400'])('rejects the HD child if the parent ACK fails with %s', async error => {
+		cleanupSockets()
 		jest.useFakeTimers({ doNotFake: ['nextTick'] })
 		sock = makeSocket(100)
 		await sock.sendMessage(group, { image: standard }, { messageId: 'parent' })

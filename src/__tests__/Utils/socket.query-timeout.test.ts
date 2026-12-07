@@ -1,54 +1,97 @@
-/**
- * M9 — `query()` swallows timeouts as `undefined`. CLOSED in Stage 8.
- *
- * Production fix landed in `src/Socket/socket.ts:waitForMessage` — on timeout
- * the function now throws a typed `Boom` with `statusCode: timedOut` and
- * `data: { msgId, timeoutMs }`. Callers can `catch` with narrowing instead of
- * dereferencing `undefined`.
- *
- * The fix also adds in-flight tag tracking + duplicate-response logging so
- * server stutters surface as a structured warning instead of silently
- * dropping the later response.
- *
- * These tests pin the contract via a faithful stand-in that mirrors the
- * production `waitForMessage` shape — full socket plumbing isn't reachable
- * from a unit test.
- */
 import { Boom } from '@hapi/boom'
+import { jest } from '@jest/globals'
+import P from 'pino'
+import { DEFAULT_CONNECTION_CONFIG } from '../../Defaults'
+import { AbstractSocketClient } from '../../Socket/Client/types'
+import { initAuthCreds } from '../../Utils/auth-utils'
 
-/** A faithful stand-in for the new `waitForMessage` behavior. */
-const waitForMessage = async <T>(work: Promise<T>, timeoutMs: number, msgId = 'iq-1'): Promise<T> => {
-	const timeout = new Promise<never>((_, reject) =>
-		setTimeout(() => {
-			reject(
-				new Boom(`Timed out waiting for response to query ${msgId}`, {
-					statusCode: 408,
-					data: { msgId, timeoutMs }
-				})
-			)
-		}, timeoutMs)
-	)
-	return Promise.race([work, timeout])
+class HangingSocketClient extends AbstractSocketClient {
+	open = true
+	get isOpen() {
+		return this.open
+	}
+	get isClosed() {
+		return !this.open
+	}
+	get isClosing() {
+		return false
+	}
+	get isConnecting() {
+		return false
+	}
+	connect() {}
+	close() {
+		this.open = false
+		this.emit('close')
+	}
+	send(_str: string | Uint8Array, cb?: (err?: Error) => void) {
+		cb?.()
+		return true
+	}
 }
 
-describe('socket query — timeout behavior (M9)', () => {
-	it('a timed-out query throws a typed timeout error rather than resolving undefined', async () => {
-		await expect(waitForMessage(new Promise(() => {}), 25)).rejects.toBeInstanceOf(Boom)
-	})
+jest.unstable_mockModule('../../Socket/Client/index', () => ({
+	AbstractSocketClient,
+	WebSocketClient: HangingSocketClient
+}))
 
-	it('the thrown error includes the msgId and timeoutMs in its data payload', async () => {
+const { makeSocket } = await import('../../Socket/socket')
+
+describe('socket query — real timeout & cleanup behavior (M9)', () => {
+	it('throws a typed 408 Boom containing msgId and timeoutMs when a query times out', async () => {
+		const sock = makeSocket({
+			...DEFAULT_CONNECTION_CONFIG,
+			auth: {
+				creds: initAuthCreds(),
+				keys: {
+					get: async () => ({}),
+					set: async () => {}
+				}
+			},
+			autoConnect: false,
+			defaultQueryTimeoutMs: 40,
+			logger: P({ level: 'silent' })
+		})
+
 		try {
-			await waitForMessage(new Promise(() => {}), 25, 'tag-xyz')
-			throw new Error('expected throw')
-		} catch (err) {
-			expect(err).toBeInstanceOf(Boom)
-			const boom = err as Boom
+			let thrown: unknown
+			try {
+				await sock.query({ tag: 'iq', attrs: { id: 'tag-xyz', type: 'get', to: 's.whatsapp.net' } }, 40)
+			} catch (err) {
+				thrown = err
+			}
+
+			expect(thrown).toBeInstanceOf(Boom)
+			const boom = thrown as Boom
 			expect(boom.output.statusCode).toBe(408)
-			expect(boom.data).toEqual({ msgId: 'tag-xyz', timeoutMs: 25 })
+			expect(boom.data).toMatchObject({ msgId: 'tag-xyz', timeoutMs: 40 })
+		} finally {
+			await sock.end(undefined)
 		}
 	})
 
-	it.todo(
-		'duplicate responses to the same tag log a structured warning — covered by the in-flight tag tracking in socket.ts; integration test requires a full mock socket'
-	)
+	it('cleans up waitForMessage immediately without leaking timers when ws is closed', async () => {
+		const sock = makeSocket({
+			...DEFAULT_CONNECTION_CONFIG,
+			auth: {
+				creds: initAuthCreds(),
+				keys: {
+					get: async () => ({}),
+					set: async () => {}
+				}
+			},
+			autoConnect: false,
+			defaultQueryTimeoutMs: 60_000,
+			logger: P({ level: 'silent' })
+		})
+		;(sock.ws as unknown as HangingSocketClient).open = false
+
+		try {
+			await expect(
+				sock.query({ tag: 'iq', attrs: { id: 'closed-tag', type: 'get', to: 's.whatsapp.net' } }, 60_000)
+			).rejects.toThrow()
+		} finally {
+			await sock.end(undefined)
+		}
+	})
 })

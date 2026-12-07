@@ -31,7 +31,7 @@ describe('handleIdentityChange — in-flight refresh tracking (M11)', () => {
 		// second invocation even after the debounce has expired. Window
 		// widened (50ms / 300ms / 120ms gap) for stability under full-suite
 		// scheduling pressure.
-		const debounceCache = new NodeCache<boolean>({ stdTTL: 0.05, useClones: false })
+		const debounceCache = new NodeCache<boolean>({ stdTTL: 0.05, useClones: false, checkperiod: 0 })
 		const inFlightRefreshes = new Set<string>()
 		let assertCalls = 0
 		const assertSessions = async () => {
@@ -68,7 +68,7 @@ describe('handleIdentityChange — in-flight refresh tracking (M11)', () => {
 	})
 
 	it('different jids do not block each other (per-jid granularity)', async () => {
-		const debounceCache = new NodeCache<boolean>({ stdTTL: 1, useClones: false })
+		const debounceCache = new NodeCache<boolean>({ stdTTL: 1, useClones: false, checkperiod: 0 })
 		const inFlightRefreshes = new Set<string>()
 		let activeRefreshes = 0
 		let maxConcurrency = 0
@@ -101,7 +101,7 @@ describe('handleIdentityChange — in-flight refresh tracking (M11)', () => {
 	})
 
 	it('releases the in-flight marker on assertSessions failure', async () => {
-		const debounceCache = new NodeCache<boolean>({ stdTTL: 1, useClones: false })
+		const debounceCache = new NodeCache<boolean>({ stdTTL: 1, useClones: false, checkperiod: 0 })
 		const inFlightRefreshes = new Set<string>()
 		let attempt = 0
 		const assertSessions = async () => {
@@ -131,7 +131,7 @@ describe('handleIdentityChange — in-flight refresh tracking (M11)', () => {
 	})
 
 	it('keeps the guard for 7.0.x callers that pass no inFlightRefreshes', async () => {
-		const debounceCache = new NodeCache<boolean>({ stdTTL: 0.05, useClones: false })
+		const debounceCache = new NodeCache<boolean>({ stdTTL: 0.05, useClones: false, checkperiod: 0 })
 		let assertCalls = 0
 		const ctx = {
 			meId: 'me@s.whatsapp.net',

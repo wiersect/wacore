@@ -1,5 +1,5 @@
 import { Boom } from '@hapi/boom'
-import type { proto } from 'protococktail'
+import { proto } from 'protococktail'
 import { extractMessageText } from '../Serializer'
 import type { WiersectStoreContract } from '../Store/sqlite-store'
 import type {
@@ -56,6 +56,54 @@ export type SqlStoredMessageSummary = {
 }
 
 const VALID_PREFIX_REGEX = /^[A-Za-z0-9_]+$/
+const SQL_UPSERT_CHUNK_ROWS = 500
+const SQL_IN_CHUNK_IDS = 1000
+const HTTP_KV_CONCURRENCY = 20
+
+const parseSignalPayload = <T extends keyof SignalDataTypeMap>(type: T, raw: string): SignalDataTypeMap[T] => {
+	let value: unknown = JSON.parse(raw, BufferJSON.reviver)
+	if (type === 'app-state-sync-key' && value !== null && value !== undefined) {
+		value = proto.Message.AppStateSyncKeyData.fromObject(value)
+	}
+
+	return value as SignalDataTypeMap[T]
+}
+
+const applyGroupParticipantsUpdate = (
+	existing: GroupMetadata,
+	{ participants, action }: BaileysEventMap['group-participants.update']
+): GroupMetadata => {
+	const affectedIds = new Set(participants.map(p => jidNormalizedUser(p.id) || p.id))
+	let nextParticipants = (existing.participants ?? []).slice()
+	if (action === 'add') {
+		const existingIds = new Set(nextParticipants.map(p => jidNormalizedUser(p.id) || p.id))
+		for (const participant of participants) {
+			const normalizedId = jidNormalizedUser(participant.id) || participant.id
+			if (!existingIds.has(normalizedId)) {
+				existingIds.add(normalizedId)
+				nextParticipants.push({ ...participant })
+			}
+		}
+	} else if (action === 'remove') {
+		nextParticipants = nextParticipants.filter(p => !affectedIds.has(jidNormalizedUser(p.id) || p.id))
+	} else if (action === 'promote' || action === 'demote') {
+		const adminRole = action === 'promote' ? 'admin' : null
+		nextParticipants = nextParticipants.map(participant =>
+			affectedIds.has(jidNormalizedUser(participant.id) || participant.id)
+				? { ...participant, admin: adminRole }
+				: participant
+		)
+	}
+
+	return { ...existing, participants: nextParticipants }
+}
+
+const runInChunks = async <T>(items: T[], chunkSize: number, fn: (item: T) => Promise<void>): Promise<void> => {
+	for (let offset = 0; offset < items.length; offset += chunkSize) {
+		const chunk = items.slice(offset, offset + chunkSize)
+		await Promise.all(chunk.map(item => fn(item)))
+	}
+}
 
 const assertSafePrefix = (prefix: string): string => {
 	if (!VALID_PREFIX_REGEX.test(prefix)) {
@@ -151,13 +199,15 @@ export const useSqlAuthState = async (
 	const prefix = assertSafePrefix(options.tablePrefix ?? 'wacore_')
 	const table = `${prefix}auth_kv`
 
+	const textType = dialect === 'mysql' ? 'LONGTEXT' : 'TEXT'
+
 	if (options.autoCreateTables !== false) {
 		await executor.query(
 			`CREATE TABLE IF NOT EXISTS ${table} (
 				session_id VARCHAR(128) NOT NULL,
 				category VARCHAR(64) NOT NULL,
 				item_id VARCHAR(255) NOT NULL,
-				payload TEXT NOT NULL,
+				payload ${textType} NOT NULL,
 				updated_at BIGINT NOT NULL,
 				PRIMARY KEY (session_id, category, item_id)
 			)`
@@ -187,14 +237,17 @@ export const useSqlAuthState = async (
 				return data
 			}
 
-			const inPlaceholders = makePlaceholders(dialect, ids.length, 3)
-			const sql = `SELECT item_id, payload FROM ${table} WHERE session_id = ${makePlaceholder(dialect, 1)} AND category = ${makePlaceholder(dialect, 2)} AND item_id IN (${inPlaceholders})`
-			const res = await executor.query(sql, [sessionId, type, ...ids])
-			for (const row of extractRows(res)) {
-				const itemId = row.item_id
-				const payload = row.payload
-				if (typeof itemId === 'string' && typeof payload === 'string') {
-					data[itemId] = JSON.parse(payload, BufferJSON.reviver) as SignalDataTypeMap[T]
+			for (let offset = 0; offset < ids.length; offset += SQL_IN_CHUNK_IDS) {
+				const chunk = ids.slice(offset, offset + SQL_IN_CHUNK_IDS)
+				const inPlaceholders = makePlaceholders(dialect, chunk.length, 3)
+				const sql = `SELECT item_id, payload FROM ${table} WHERE session_id = ${makePlaceholder(dialect, 1)} AND category = ${makePlaceholder(dialect, 2)} AND item_id IN (${inPlaceholders})`
+				const res = await executor.query(sql, [sessionId, type, ...chunk])
+				for (const row of extractRows(res)) {
+					const itemId = row.item_id
+					const payload = row.payload
+					if (typeof itemId === 'string' && typeof payload === 'string') {
+						data[itemId] = parseSignalPayload(type, payload)
+					}
 				}
 			}
 
@@ -224,14 +277,19 @@ export const useSqlAuthState = async (
 				}
 			}
 
-			if (upsertCount > 0) {
-				await executor.query(buildAuthUpsertSql(dialect, table, upsertCount), upsertParams)
+			for (let offset = 0; offset < upsertCount; offset += SQL_UPSERT_CHUNK_ROWS) {
+				const chunkRows = Math.min(SQL_UPSERT_CHUNK_ROWS, upsertCount - offset)
+				const chunkParams = upsertParams.slice(offset * 5, (offset + chunkRows) * 5)
+				await executor.query(buildAuthUpsertSql(dialect, table, chunkRows), chunkParams)
 			}
 
 			for (const [category, delIds] of deletesByCategory.entries()) {
-				const inPlaceholders = makePlaceholders(dialect, delIds.length, 3)
-				const sql = `DELETE FROM ${table} WHERE session_id = ${makePlaceholder(dialect, 1)} AND category = ${makePlaceholder(dialect, 2)} AND item_id IN (${inPlaceholders})`
-				await executor.query(sql, [sessionId, category, ...delIds])
+				for (let offset = 0; offset < delIds.length; offset += SQL_IN_CHUNK_IDS) {
+					const chunk = delIds.slice(offset, offset + SQL_IN_CHUNK_IDS)
+					const inPlaceholders = makePlaceholders(dialect, chunk.length, 3)
+					const sql = `DELETE FROM ${table} WHERE session_id = ${makePlaceholder(dialect, 1)} AND category = ${makePlaceholder(dialect, 2)} AND item_id IN (${inPlaceholders})`
+					await executor.query(sql, [sessionId, category, ...chunk])
+				}
 			}
 		},
 		async *list<T extends keyof SignalDataTypeMap>(type: T) {
@@ -239,7 +297,7 @@ export const useSqlAuthState = async (
 			const res = await executor.query(sql, [sessionId, type])
 			for (const row of extractRows(res)) {
 				if (typeof row.item_id === 'string' && typeof row.payload === 'string') {
-					yield [row.item_id, JSON.parse(row.payload, BufferJSON.reviver) as SignalDataTypeMap[T]] as const
+					yield [row.item_id, parseSignalPayload(type, row.payload)] as const
 				}
 			}
 		},
@@ -296,6 +354,7 @@ export class WiersectSqlStore implements WiersectStoreContract {
 	}
 
 	async ensureSchema(): Promise<void> {
+		const textType = this.dialect === 'mysql' ? 'LONGTEXT' : 'TEXT'
 		await this.executor.query(
 			`CREATE TABLE IF NOT EXISTS ${this.messagesTable} (
 				session_id VARCHAR(128) NOT NULL,
@@ -303,8 +362,8 @@ export class WiersectSqlStore implements WiersectStoreContract {
 				msg_id VARCHAR(128) NOT NULL,
 				sender_jid VARCHAR(128),
 				timestamp_sec BIGINT NOT NULL,
-				text_body TEXT NOT NULL,
-				raw_json TEXT NOT NULL,
+				text_body ${textType} NOT NULL,
+				raw_json ${textType} NOT NULL,
 				PRIMARY KEY (session_id, chat_jid, msg_id)
 			)`
 		)
@@ -313,7 +372,7 @@ export class WiersectSqlStore implements WiersectStoreContract {
 				session_id VARCHAR(128) NOT NULL,
 				group_jid VARCHAR(128) NOT NULL,
 				subject TEXT NOT NULL,
-				raw_json TEXT NOT NULL,
+				raw_json ${textType} NOT NULL,
 				PRIMARY KEY (session_id, group_jid)
 			)`
 		)
@@ -336,6 +395,22 @@ export class WiersectSqlStore implements WiersectStoreContract {
 			}
 
 			this.l1Messages.delete(oldest)
+		}
+	}
+
+	private putL1Group(groupJid: string, meta: GroupMetadata): void {
+		if (this.l1Groups.has(groupJid)) {
+			this.l1Groups.delete(groupJid)
+		}
+
+		this.l1Groups.set(groupJid, meta)
+		while (this.l1Groups.size > this.l1CacheSize) {
+			const oldest = this.l1Groups.keys().next().value
+			if (oldest === undefined) {
+				break
+			}
+
+			this.l1Groups.delete(oldest)
 		}
 	}
 
@@ -372,7 +447,7 @@ export class WiersectSqlStore implements WiersectStoreContract {
 		}
 
 		const groupJid = jidNormalizedUser(meta.id) || meta.id
-		this.l1Groups.set(groupJid, meta)
+		this.putL1Group(groupJid, meta)
 
 		const ph = makePlaceholders(this.dialect, 4)
 		const suffix =
@@ -384,6 +459,61 @@ export class WiersectSqlStore implements WiersectStoreContract {
 			`INSERT INTO ${this.groupsTable} (session_id, group_jid, subject, raw_json) VALUES (${ph}) ${suffix}`,
 			[this.sessionId, groupJid, meta.subject ?? '', JSON.stringify(meta, BufferJSON.replacer)]
 		)
+	}
+
+	async deleteMessage(jid: string, id: string): Promise<void> {
+		const chatJid = jidNormalizedUser(jid) || jid
+		this.l1Messages.delete(this.cacheKey(chatJid, id))
+		await this.executor.query(
+			`DELETE FROM ${this.messagesTable} WHERE session_id = ${makePlaceholder(this.dialect, 1)} AND chat_jid = ${makePlaceholder(this.dialect, 2)} AND msg_id = ${makePlaceholder(this.dialect, 3)}`,
+			[this.sessionId, chatJid, id]
+		)
+	}
+
+	async deleteChatMessages(jid: string): Promise<void> {
+		const chatJid = jidNormalizedUser(jid) || jid
+		const prefix = `${chatJid}::`
+		for (const key of Array.from(this.l1Messages.keys())) {
+			if (key.startsWith(prefix)) {
+				this.l1Messages.delete(key)
+			}
+		}
+
+		await this.executor.query(
+			`DELETE FROM ${this.messagesTable} WHERE session_id = ${makePlaceholder(this.dialect, 1)} AND chat_jid = ${makePlaceholder(this.dialect, 2)}`,
+			[this.sessionId, chatJid]
+		)
+	}
+
+	private async updateMessage(key: WAMessageKey, update: Partial<WAMessage>): Promise<void> {
+		if (!key.remoteJid || !key.id) {
+			return
+		}
+
+		const existing = await this.loadMessageAsync(key.remoteJid, key.id)
+		if (existing) {
+			await this.upsertMessage({ ...existing, ...update, key: { ...existing.key, ...key } })
+		}
+	}
+
+	private async updateGroupMetadata(update: Partial<GroupMetadata>): Promise<void> {
+		if (!update.id) {
+			return
+		}
+
+		const existing = await this.cachedGroupMetadata(update.id)
+		if (existing) {
+			await this.upsertGroupMetadata({ ...existing, ...update, id: existing.id })
+		}
+	}
+
+	private async updateGroupParticipants(event: BaileysEventMap['group-participants.update']): Promise<void> {
+		const existing = await this.cachedGroupMetadata(event.id)
+		if (!existing) {
+			return
+		}
+
+		await this.upsertGroupMetadata(applyGroupParticipantsUpdate(existing, event))
 	}
 
 	loadMessage(jid: string, id: string): WAMessage | undefined {
@@ -439,7 +569,7 @@ export class WiersectSqlStore implements WiersectStoreContract {
 		}
 
 		const parsed = JSON.parse(raw, BufferJSON.reviver) as GroupMetadata
-		this.l1Groups.set(groupJid, parsed)
+		this.putL1Group(groupJid, parsed)
 		return parsed
 	}
 
@@ -461,10 +591,16 @@ export class WiersectSqlStore implements WiersectStoreContract {
 	}
 
 	async searchMessages(query: string, opts: { chatJid?: string; limit?: number } = {}): Promise<WAMessage[]> {
+		const trimmed = query.trim()
+		if (!trimmed) {
+			return []
+		}
+
 		const safeLimit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 25)))
-		const pattern = `%${query.toLowerCase()}%`
+		const escaped = trimmed.toLowerCase().replace(/[\\%_]/g, '\\$&')
+		const pattern = `%${escaped}%`
 		const params: unknown[] = [this.sessionId, pattern]
-		let sql = `SELECT raw_json FROM ${this.messagesTable} WHERE session_id = ${makePlaceholder(this.dialect, 1)} AND LOWER(text_body) LIKE ${makePlaceholder(this.dialect, 2)}`
+		let sql = `SELECT raw_json FROM ${this.messagesTable} WHERE session_id = ${makePlaceholder(this.dialect, 1)} AND LOWER(text_body) LIKE ${makePlaceholder(this.dialect, 2)} ESCAPE '\\'`
 
 		if (opts.chatJid) {
 			params.push(jidNormalizedUser(opts.chatJid) || opts.chatJid)
@@ -493,8 +629,38 @@ export class WiersectSqlStore implements WiersectStoreContract {
 		}
 
 		const onHistory = ({ messages }: BaileysEventMap['messaging-history.set']) => {
-			for (const msg of messages) {
-				void this.upsertMessage(msg).catch(() => {})
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const msg = messages[i]
+				if (msg) {
+					void this.upsertMessage(msg).catch(() => {})
+				}
+			}
+		}
+
+		const onMessagesUpdate = (updates: BaileysEventMap['messages.update']) => {
+			for (const { key, update } of updates) {
+				void this.updateMessage(key, update).catch(() => {})
+			}
+		}
+
+		const onMessagesDelete = (item: BaileysEventMap['messages.delete']) => {
+			if ('all' in item && item.all) {
+				void this.deleteChatMessages(item.jid).catch(() => {})
+				return
+			}
+
+			if ('keys' in item) {
+				for (const key of item.keys) {
+					if (key.remoteJid && key.id) {
+						void this.deleteMessage(key.remoteJid, key.id).catch(() => {})
+					}
+				}
+			}
+		}
+
+		const onChatsDelete = (jids: BaileysEventMap['chats.delete']) => {
+			for (const jid of jids) {
+				void this.deleteChatMessages(jid).catch(() => {})
 			}
 		}
 
@@ -504,14 +670,34 @@ export class WiersectSqlStore implements WiersectStoreContract {
 			}
 		}
 
+		const onGroupsUpdate = (updates: BaileysEventMap['groups.update']) => {
+			for (const update of updates) {
+				void this.updateGroupMetadata(update).catch(() => {})
+			}
+		}
+
+		const onGroupParticipantsUpdate = (event: BaileysEventMap['group-participants.update']) => {
+			void this.updateGroupParticipants(event).catch(() => {})
+		}
+
 		ev.on('messages.upsert', onUpsert)
 		ev.on('messaging-history.set', onHistory)
+		ev.on('messages.update', onMessagesUpdate)
+		ev.on('messages.delete', onMessagesDelete)
+		ev.on('chats.delete', onChatsDelete)
 		ev.on('groups.upsert', onGroups)
+		ev.on('groups.update', onGroupsUpdate)
+		ev.on('group-participants.update', onGroupParticipantsUpdate)
 
 		return () => {
 			ev.off('messages.upsert', onUpsert)
 			ev.off('messaging-history.set', onHistory)
+			ev.off('messages.update', onMessagesUpdate)
+			ev.off('messages.delete', onMessagesDelete)
+			ev.off('chats.delete', onChatsDelete)
 			ev.off('groups.upsert', onGroups)
+			ev.off('groups.update', onGroupsUpdate)
+			ev.off('group-participants.update', onGroupParticipantsUpdate)
 		}
 	}
 
@@ -609,7 +795,7 @@ export const useDocumentAuthState = async (
 			const docs = await resolveDocumentCursor(collection.find({ sessionId, category: type, itemId: { $in: ids } }))
 			for (const doc of docs) {
 				if (typeof doc.itemId === 'string' && typeof doc.payload === 'string') {
-					data[doc.itemId] = JSON.parse(doc.payload, BufferJSON.reviver) as SignalDataTypeMap[T]
+					data[doc.itemId] = parseSignalPayload(type, doc.payload)
 				}
 			}
 
@@ -653,7 +839,7 @@ export const useDocumentAuthState = async (
 			const docs = await resolveDocumentCursor(collection.find({ sessionId, category: type }))
 			for (const doc of docs) {
 				if (typeof doc.itemId === 'string' && typeof doc.payload === 'string') {
-					yield [doc.itemId, JSON.parse(doc.payload, BufferJSON.reviver) as SignalDataTypeMap[T]] as const
+					yield [doc.itemId, parseSignalPayload(type, doc.payload)] as const
 				}
 			}
 		},
@@ -683,6 +869,8 @@ export type DocumentStoreOptions = {
 	messagesCollection: DocumentCollection
 	groupsCollection: DocumentCollection
 	sessionId?: string
+	/** Warm in-memory L1 cache bound for messages and groups (default: `500`) */
+	l1CacheSize?: number
 	close?: () => Promise<void> | void
 }
 
@@ -694,13 +882,16 @@ export class WiersectDocumentStore implements WiersectStoreContract {
 	private readonly messagesCollection: DocumentCollection
 	private readonly groupsCollection: DocumentCollection
 	private readonly sessionId: string
+	private readonly l1CacheSize: number
 	private readonly onClose?: () => Promise<void> | void
 	private readonly l1Messages = new Map<string, WAMessage>()
+	private readonly l1Groups = new Map<string, GroupMetadata>()
 
 	constructor(options: DocumentStoreOptions) {
 		this.messagesCollection = options.messagesCollection
 		this.groupsCollection = options.groupsCollection
 		this.sessionId = options.sessionId ?? 'default'
+		this.l1CacheSize = Math.max(20, options.l1CacheSize ?? 500)
 		this.onClose = options.close
 	}
 
@@ -708,8 +899,58 @@ export class WiersectDocumentStore implements WiersectStoreContract {
 		return `${jidNormalizedUser(jid) || jid}::${id}`
 	}
 
+	private putL1Message(key: string, msg: WAMessage): void {
+		if (this.l1Messages.has(key)) {
+			this.l1Messages.delete(key)
+		}
+
+		this.l1Messages.set(key, msg)
+		while (this.l1Messages.size > this.l1CacheSize) {
+			const oldest = this.l1Messages.keys().next().value
+			if (oldest === undefined) {
+				break
+			}
+
+			this.l1Messages.delete(oldest)
+		}
+	}
+
+	private putL1Group(groupJid: string, meta: GroupMetadata): void {
+		if (this.l1Groups.has(groupJid)) {
+			this.l1Groups.delete(groupJid)
+		}
+
+		this.l1Groups.set(groupJid, meta)
+		while (this.l1Groups.size > this.l1CacheSize) {
+			const oldest = this.l1Groups.keys().next().value
+			if (oldest === undefined) {
+				break
+			}
+
+			this.l1Groups.delete(oldest)
+		}
+	}
+
 	loadMessage(jid: string, id: string): WAMessage | undefined {
 		return this.l1Messages.get(this.cacheKey(jid, id))
+	}
+
+	async loadMessageAsync(jid: string, id: string): Promise<WAMessage | undefined> {
+		const chatJid = jidNormalizedUser(jid) || jid
+		const key = this.cacheKey(chatJid, id)
+		const cached = this.l1Messages.get(key)
+		if (cached) {
+			return cached
+		}
+
+		const doc = await this.messagesCollection.findOne({ sessionId: this.sessionId, chatJid, msgId: id })
+		if (typeof doc?.rawJson !== 'string') {
+			return undefined
+		}
+
+		const parsed = JSON.parse(doc.rawJson, BufferJSON.reviver) as WAMessage
+		this.putL1Message(key, parsed)
+		return parsed
 	}
 
 	async upsertMessage(msg: WAMessage): Promise<void> {
@@ -720,7 +961,7 @@ export class WiersectDocumentStore implements WiersectStoreContract {
 		}
 
 		const chatJid = jidNormalizedUser(rawJid) || rawJid
-		this.l1Messages.set(this.cacheKey(chatJid, msgId), msg)
+		this.putL1Message(this.cacheKey(chatJid, msgId), msg)
 		const textBody = extractMessageText(msg.message)
 		const timestamp = toTimestampSec(msg.messageTimestamp)
 		await this.messagesCollection.updateOne(
@@ -745,6 +986,7 @@ export class WiersectDocumentStore implements WiersectStoreContract {
 		}
 
 		const groupJid = jidNormalizedUser(meta.id) || meta.id
+		this.putL1Group(groupJid, meta)
 		await this.groupsCollection.updateOne(
 			{ sessionId: this.sessionId, groupJid },
 			{
@@ -759,28 +1001,79 @@ export class WiersectDocumentStore implements WiersectStoreContract {
 		)
 	}
 
+	async deleteMessage(jid: string, id: string): Promise<void> {
+		const chatJid = jidNormalizedUser(jid) || jid
+		this.l1Messages.delete(this.cacheKey(chatJid, id))
+		await this.messagesCollection.deleteMany({ sessionId: this.sessionId, chatJid, msgId: id })
+	}
+
+	async deleteChatMessages(jid: string): Promise<void> {
+		const chatJid = jidNormalizedUser(jid) || jid
+		const prefix = `${chatJid}::`
+		for (const key of Array.from(this.l1Messages.keys())) {
+			if (key.startsWith(prefix)) {
+				this.l1Messages.delete(key)
+			}
+		}
+
+		await this.messagesCollection.deleteMany({ sessionId: this.sessionId, chatJid })
+	}
+
+	private async updateMessage(key: WAMessageKey, update: Partial<WAMessage>): Promise<void> {
+		if (!key.remoteJid || !key.id) {
+			return
+		}
+
+		const existing = await this.loadMessageAsync(key.remoteJid, key.id)
+		if (existing) {
+			await this.upsertMessage({ ...existing, ...update, key: { ...existing.key, ...key } })
+		}
+	}
+
+	private async updateGroupMetadata(update: Partial<GroupMetadata>): Promise<void> {
+		if (!update.id) {
+			return
+		}
+
+		const existing = await this.cachedGroupMetadata(update.id)
+		if (existing) {
+			await this.upsertGroupMetadata({ ...existing, ...update, id: existing.id })
+		}
+	}
+
+	private async updateGroupParticipants(event: BaileysEventMap['group-participants.update']): Promise<void> {
+		const existing = await this.cachedGroupMetadata(event.id)
+		if (!existing) {
+			return
+		}
+
+		await this.upsertGroupMetadata(applyGroupParticipantsUpdate(existing, event))
+	}
+
 	getMessage = async (key: WAMessageKey): Promise<proto.IMessage | undefined> => {
 		if (!key.remoteJid || !key.id) {
 			return undefined
 		}
 
-		const chatJid = jidNormalizedUser(key.remoteJid) || key.remoteJid
-		const doc = await this.messagesCollection.findOne({ sessionId: this.sessionId, chatJid, msgId: key.id })
-		if (typeof doc?.rawJson !== 'string') {
-			return undefined
-		}
-
-		return (JSON.parse(doc.rawJson, BufferJSON.reviver) as WAMessage).message ?? undefined
+		const stored = await this.loadMessageAsync(key.remoteJid, key.id)
+		return stored?.message ?? undefined
 	}
 
 	cachedGroupMetadata = async (jid: string): Promise<GroupMetadata | undefined> => {
 		const groupJid = jidNormalizedUser(jid) || jid
+		const cached = this.l1Groups.get(groupJid)
+		if (cached) {
+			return cached
+		}
+
 		const doc = await this.groupsCollection.findOne({ sessionId: this.sessionId, groupJid })
 		if (typeof doc?.rawJson !== 'string') {
 			return undefined
 		}
 
-		return JSON.parse(doc.rawJson, BufferJSON.reviver) as GroupMetadata
+		const parsed = JSON.parse(doc.rawJson, BufferJSON.reviver) as GroupMetadata
+		this.putL1Group(groupJid, parsed)
+		return parsed
 	}
 
 	async getChatHistory(jid: string, limit = 50): Promise<WAMessage[]> {
@@ -794,12 +1087,17 @@ export class WiersectDocumentStore implements WiersectStoreContract {
 	}
 
 	async searchMessages(query: string, opts: { chatJid?: string; limit?: number } = {}): Promise<WAMessage[]> {
+		const trimmed = query.trim()
+		if (!trimmed) {
+			return []
+		}
+
 		const filter: Record<string, unknown> = { sessionId: this.sessionId }
 		if (opts.chatJid) {
 			filter.chatJid = jidNormalizedUser(opts.chatJid) || opts.chatJid
 		}
 
-		const needle = query.toLowerCase()
+		const needle = trimmed.toLowerCase()
 		const docs = await resolveDocumentCursor(this.messagesCollection.find(filter))
 		return docs
 			.filter(d => typeof d.textBody === 'string' && d.textBody.toLowerCase().includes(needle))
@@ -816,21 +1114,81 @@ export class WiersectDocumentStore implements WiersectStoreContract {
 			}
 		}
 
+		const onHistory = ({ messages }: BaileysEventMap['messaging-history.set']) => {
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const msg = messages[i]
+				if (msg) {
+					void this.upsertMessage(msg).catch(() => {})
+				}
+			}
+		}
+
+		const onMessagesUpdate = (updates: BaileysEventMap['messages.update']) => {
+			for (const { key, update } of updates) {
+				void this.updateMessage(key, update).catch(() => {})
+			}
+		}
+
+		const onMessagesDelete = (item: BaileysEventMap['messages.delete']) => {
+			if ('all' in item && item.all) {
+				void this.deleteChatMessages(item.jid).catch(() => {})
+				return
+			}
+
+			if ('keys' in item) {
+				for (const key of item.keys) {
+					if (key.remoteJid && key.id) {
+						void this.deleteMessage(key.remoteJid, key.id).catch(() => {})
+					}
+				}
+			}
+		}
+
+		const onChatsDelete = (jids: BaileysEventMap['chats.delete']) => {
+			for (const jid of jids) {
+				void this.deleteChatMessages(jid).catch(() => {})
+			}
+		}
+
 		const onGroups = (groups: BaileysEventMap['groups.upsert']) => {
 			for (const group of groups) {
 				void this.upsertGroupMetadata(group).catch(() => {})
 			}
 		}
 
+		const onGroupsUpdate = (updates: BaileysEventMap['groups.update']) => {
+			for (const update of updates) {
+				void this.updateGroupMetadata(update).catch(() => {})
+			}
+		}
+
+		const onGroupParticipantsUpdate = (event: BaileysEventMap['group-participants.update']) => {
+			void this.updateGroupParticipants(event).catch(() => {})
+		}
+
 		ev.on('messages.upsert', onUpsert)
+		ev.on('messaging-history.set', onHistory)
+		ev.on('messages.update', onMessagesUpdate)
+		ev.on('messages.delete', onMessagesDelete)
+		ev.on('chats.delete', onChatsDelete)
 		ev.on('groups.upsert', onGroups)
+		ev.on('groups.update', onGroupsUpdate)
+		ev.on('group-participants.update', onGroupParticipantsUpdate)
 		return () => {
 			ev.off('messages.upsert', onUpsert)
+			ev.off('messaging-history.set', onHistory)
+			ev.off('messages.update', onMessagesUpdate)
+			ev.off('messages.delete', onMessagesDelete)
+			ev.off('chats.delete', onChatsDelete)
 			ev.off('groups.upsert', onGroups)
+			ev.off('groups.update', onGroupsUpdate)
+			ev.off('group-participants.update', onGroupParticipantsUpdate)
 		}
 	}
 
 	close(): void {
+		this.l1Messages.clear()
+		this.l1Groups.clear()
 		void Promise.resolve(this.onClose?.()).catch(() => {})
 	}
 }
@@ -892,9 +1250,15 @@ export const useHttpKvAuthState = async (
 		}
 
 		try {
-			const parsed = JSON.parse(text) as { value?: unknown }
-			if (parsed && typeof parsed === 'object' && typeof parsed.value === 'string') {
-				return parsed.value
+			const parsed = JSON.parse(text) as Record<string, unknown>
+			if (parsed && typeof parsed === 'object' && 'value' in parsed) {
+				if (parsed.value === null || parsed.value === undefined) {
+					return null
+				}
+
+				if (typeof parsed.value === 'string') {
+					return parsed.value
+				}
 			}
 		} catch {
 			return text
@@ -926,8 +1290,12 @@ export const useHttpKvAuthState = async (
 			method: 'GET',
 			headers: buildHeaders()
 		})
-		if (!res.ok) {
+		if (res.status === 404) {
 			return []
+		}
+
+		if (!res.ok) {
+			throw new Boom(`HTTP KV LIST failed (${res.status})`, { statusCode: res.status })
 		}
 
 		const body = (await res.json()) as { keys?: unknown }
@@ -946,18 +1314,16 @@ export const useHttpKvAuthState = async (
 	const keys: AuthenticationState['keys'] = {
 		get: async <T extends keyof SignalDataTypeMap>(type: T, ids: string[]) => {
 			const data: { [id: string]: SignalDataTypeMap[T] } = {}
-			await Promise.all(
-				ids.map(async id => {
-					const raw = await kvGet(itemKey(type, id))
-					if (raw !== null) {
-						data[id] = JSON.parse(raw, BufferJSON.reviver) as SignalDataTypeMap[T]
-					}
-				})
-			)
+			await runInChunks(ids, HTTP_KV_CONCURRENCY, async id => {
+				const raw = await kvGet(itemKey(type, id))
+				if (raw !== null) {
+					data[id] = parseSignalPayload(type, raw)
+				}
+			})
 			return data
 		},
 		set: async (data: SignalDataSet) => {
-			const ops: Promise<void>[] = []
+			const ops: Array<() => Promise<void>> = []
 			for (const category of Object.keys(data) as (keyof SignalDataTypeMap)[]) {
 				const entries = data[category]
 				if (!entries) {
@@ -966,13 +1332,16 @@ export const useHttpKvAuthState = async (
 
 				for (const [id, value] of Object.entries(entries)) {
 					const k = itemKey(category, id)
-					ops.push(
-						value === null || value === undefined ? kvDelete(k) : kvPut(k, JSON.stringify(value, BufferJSON.replacer))
-					)
+					if (value === null || value === undefined) {
+						ops.push(() => kvDelete(k))
+					} else {
+						const encoded = JSON.stringify(value, BufferJSON.replacer)
+						ops.push(() => kvPut(k, encoded))
+					}
 				}
 			}
 
-			await Promise.all(ops)
+			await runInChunks(ops, HTTP_KV_CONCURRENCY, op => op())
 		},
 		async *list<T extends keyof SignalDataTypeMap>(type: T) {
 			const prefix = categoryPrefix(type)
@@ -981,7 +1350,7 @@ export const useHttpKvAuthState = async (
 				const raw = await kvGet(fullKey)
 				if (raw !== null) {
 					const id = fullKey.startsWith(prefix) ? fullKey.slice(prefix.length) : fullKey
-					yield [id, JSON.parse(raw, BufferJSON.reviver) as SignalDataTypeMap[T]] as const
+					yield [id, parseSignalPayload(type, raw)] as const
 				}
 			}
 		},
@@ -994,7 +1363,7 @@ export const useHttpKvAuthState = async (
 		},
 		clear: async () => {
 			const fullKeys = await kvList(`${namespace}:key:`)
-			await Promise.all(fullKeys.map(k => kvDelete(k)))
+			await runInChunks(fullKeys, HTTP_KV_CONCURRENCY, k => kvDelete(k))
 		}
 	}
 

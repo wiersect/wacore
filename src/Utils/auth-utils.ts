@@ -71,8 +71,9 @@ export function makeCacheableSignalKeyStore(
 	_cache?: CacheStore
 ): SignalKeyStore {
 	const lruCache = new LRUCache<string, SignalDataTypeMap[keyof SignalDataTypeMap]>({
+		max: 50_000,
 		ttl: DEFAULT_CACHE_TTLS.SIGNAL_STORE * 1000,
-		ttlAutopurge: true
+		ttlAutopurge: false
 	})
 
 	const cache: CacheStore = _cache ?? {
@@ -244,13 +245,14 @@ export const addTransactionCapability = (
 
 		logger.trace('committing transaction')
 
-		for (let attempt = 0; attempt < maxCommitRetries; attempt++) {
+		const maxAttempts = Math.max(1, maxCommitRetries)
+		for (let attempt = 0; attempt < maxAttempts; attempt++) {
 			try {
 				await state.set(mutations)
 				logger.trace({ mutationCount: Object.keys(mutations).length }, 'committed transaction')
 				return
 			} catch (error) {
-				const retriesLeft = maxCommitRetries - attempt - 1
+				const retriesLeft = maxAttempts - attempt - 1
 				logger.warn(`failed to commit mutations, retries left=${retriesLeft}`)
 
 				if (retriesLeft === 0) {
@@ -373,15 +375,15 @@ export const addTransactionCapability = (
 			for (const key_ in data) {
 				const key = key_ as keyof SignalDataTypeMap
 
-				// Ensure structures exist
+				// Ensure cache structure exists
 				ctx.cache[key] = ctx.cache[key] || ({} as any)
-				ctx.mutations[key] = ctx.mutations[key] || ({} as any)
 
 				// Special handling for pre-keys
 				if (key === 'pre-key') {
 					await preKeyManager.processOperations(data, key, ctx.cache, ctx.mutations, true)
 				} else {
 					// Normal key types
+					ctx.mutations[key] = ctx.mutations[key] || ({} as any)
 					Object.assign(ctx.cache[key]!, data[key])
 					Object.assign(ctx.mutations[key]!, data[key])
 				}

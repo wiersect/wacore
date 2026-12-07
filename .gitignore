@@ -3,12 +3,14 @@ node_modules/
 lib/
 coverage/
 docs/
+release-assets/
 *.tgz
 *.tsbuildinfo
 
 # Logs & OS artifacts
 *.log
 npm-debug.log*
+wa-logs.txt
 .DS_Store
 Thumbs.db
 
@@ -18,7 +20,10 @@ Thumbs.db
 *.db
 *.db-wal
 *.db-shm
+*.vault
+*.wbkp
+data/
 session*/
 wiersect-session*/
-auth_info*/
+*auth_info*/
 wiersect-store*.json

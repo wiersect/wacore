@@ -10,8 +10,21 @@ import type {
 	WAMessage,
 	WAMessageKey
 } from '../Types'
-import { delay } from '../Utils/generics'
 import { STORIES_JID } from '../WABinary'
+
+const MAX_PRESENCE_SIMULATION_MS = 60_000
+
+const sleepUnrefBounded = (durationMs: number): Promise<void> => {
+	if (!Number.isFinite(durationMs) || durationMs <= 0) {
+		return Promise.resolve()
+	}
+
+	const clamped = Math.min(MAX_PRESENCE_SIMULATION_MS, Math.floor(durationMs))
+	return new Promise<void>(resolve => {
+		const timer = setTimeout(resolve, clamped)
+		timer.unref?.()
+	})
+}
 
 export type RawCommunitiesSocket = ReturnType<typeof makeCommunitiesSocket>
 
@@ -219,27 +232,27 @@ export const createWiersectCoordinators = (host: CoordinatorHost) => {
 		paused: (jid: string) => host.sendPresenceUpdate('paused', jid),
 		simulateTyping: async (jid: string, durationMs = 1_200) => {
 			await host.sendPresenceUpdate('composing', jid)
-			if (durationMs > 0) {
-				await delay(durationMs)
+			try {
+				await sleepUnrefBounded(durationMs)
+			} finally {
+				await host.sendPresenceUpdate('paused', jid)
 			}
-
-			await host.sendPresenceUpdate('paused', jid)
 		},
 		simulateRecording: async (jid: string, durationMs = 1_500) => {
 			await host.sendPresenceUpdate('recording', jid)
-			if (durationMs > 0) {
-				await delay(durationMs)
+			try {
+				await sleepUnrefBounded(durationMs)
+			} finally {
+				await host.sendPresenceUpdate('paused', jid)
 			}
-
-			await host.sendPresenceUpdate('paused', jid)
 		}
 	}
 
 	const status = {
 		sendText: (text: string, options?: MiscMessageGenerationOptions) =>
-			host.sendMessage(STORIES_JID, { text }, { broadcast: true, ...options }),
+			host.sendMessage(STORIES_JID, { text }, { ...options, broadcast: true }),
 		sendMedia: (content: AnyMessageContent, options?: MiscMessageGenerationOptions) =>
-			host.sendMessage(STORIES_JID, content, { broadcast: true, ...options }),
+			host.sendMessage(STORIES_JID, content, { ...options, broadcast: true }),
 		sendMention: (targetJids: string[], content: AnyMessageContent, options?: StatusMentionOptions) =>
 			host.sendStatusMention(targetJids, content, options)
 	}

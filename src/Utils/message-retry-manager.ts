@@ -66,12 +66,14 @@ export class MessageRetryManager {
 	private recentMessagesMap = new LRUCache<string, RecentMessage>({
 		max: RECENT_MESSAGES_SIZE,
 		ttl: 5 * 60 * 1000,
-		ttlAutopurge: true,
+		ttlAutopurge: false,
 		dispose: (_value: RecentMessage, key: string) => {
 			const separatorIndex = key.lastIndexOf(MESSAGE_KEY_SEPARATOR)
 			if (separatorIndex > -1) {
 				const messageId = key.slice(separatorIndex + MESSAGE_KEY_SEPARATOR.length)
-				this.messageKeyIndex.delete(messageId)
+				if (this.messageKeyIndex.get(messageId) === key) {
+					this.messageKeyIndex.delete(messageId)
+				}
 			}
 		}
 	})
@@ -82,19 +84,19 @@ export class MessageRetryManager {
 		// bound. 10k entries × ~32 bytes per jid + timestamp = ~320 KB ceiling.
 		max: 10_000,
 		ttl: RECREATE_SESSION_TIMEOUT * 2,
-		ttlAutopurge: true
+		ttlAutopurge: false
 	})
 	private retryCounters = new LRUCache<string, number>({
 		// M12: bound the cache (see sessionRecreateHistory above).
 		max: 10_000,
 		ttl: 15 * 60 * 1000,
-		ttlAutopurge: true,
+		ttlAutopurge: false,
 		updateAgeOnGet: true
 	}) // 15 minutes TTL
 	private baseKeys = new LRUCache<string, Uint8Array>({
 		max: 1024,
 		ttl: 15 * 60 * 1000,
-		ttlAutopurge: true
+		ttlAutopurge: false
 	})
 	private pendingPhoneRequests: PendingPhoneRequest = {}
 	private readonly maxMsgRetryCount: number = 5
@@ -290,11 +292,13 @@ export class MessageRetryManager {
 		// Cancel any existing request for this message
 		this.cancelPendingPhoneRequest(messageId)
 
-		this.pendingPhoneRequests[messageId] = setTimeout(() => {
+		const timer = setTimeout(() => {
 			delete this.pendingPhoneRequests[messageId]
 			this.statistics.phoneRequests++
 			callback()
 		}, delay)
+		timer.unref?.()
+		this.pendingPhoneRequests[messageId] = timer
 
 		this.logger.debug(`Scheduled phone request for message ${messageId} with ${delay}ms delay`)
 	}

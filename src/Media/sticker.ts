@@ -214,14 +214,17 @@ export const injectStickerExif = (webpBuffer: Buffer, meta: StickerMetadata = {}
 		updatedVp8x[0] = (updatedVp8x[0] ?? 0) | 0x08 // set EXIF flag
 		finalChunks = existingChunks.map((chunk, idx) => (idx === vp8xIndex ? { id: 'VP8X', data: updatedVp8x } : chunk))
 	} else {
-		const { width, height } = extractCanvasDimensions(existingChunks)
-		const hasAlpha = existingChunks.some(c => c.id === 'ALPH')
-		const hasAnim = existingChunks.some(c => c.id === 'ANIM')
+		const sanitizedChunks = existingChunks.filter(c => c.id !== 'VP8X')
+		const { width, height } = extractCanvasDimensions(sanitizedChunks)
+		const vp8l = sanitizedChunks.find(c => c.id === 'VP8L')
+		const hasVp8lAlpha = Boolean(vp8l && vp8l.data.length >= 5 && vp8l.data[0] === 0x2f && (vp8l.data[4]! & 0x10) !== 0)
+		const hasAlpha = hasVp8lAlpha || sanitizedChunks.some(c => c.id === 'ALPH')
+		const hasAnim = sanitizedChunks.some(c => c.id === 'ANIM')
 		const vp8xData = Buffer.alloc(10)
 		vp8xData[0] = 0x08 | (hasAlpha ? 0x10 : 0) | (hasAnim ? 0x02 : 0)
 		vp8xData.writeUIntLE(Math.max(1, width) - 1, 4, 3)
 		vp8xData.writeUIntLE(Math.max(1, height) - 1, 7, 3)
-		finalChunks = [{ id: 'VP8X', data: vp8xData }, ...existingChunks]
+		finalChunks = [{ id: 'VP8X', data: vp8xData }, ...sanitizedChunks]
 	}
 
 	finalChunks.push({ id: 'EXIF', data: exifPayload })

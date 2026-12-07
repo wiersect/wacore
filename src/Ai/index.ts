@@ -1,5 +1,6 @@
 import { Boom } from '@hapi/boom'
 import type { RouterContext, RouterHandler, RouterMiddleware } from '../Router'
+import { areJidsSameUser } from '../WABinary'
 
 export type AiRole = 'system' | 'user' | 'assistant' | 'tool'
 
@@ -57,11 +58,20 @@ export type OpenAiCompatibleOptions = {
 	baseUrl?: string
 	model?: string
 	headers?: Record<string, string>
+	timeoutMs?: number
 	fetchImpl?: typeof fetch
 }
 
-const safeJsonParseObject = (raw: string | undefined): Record<string, unknown> => {
+const safeJsonParseObject = (raw: unknown): Record<string, unknown> => {
 	if (!raw) {
+		return {}
+	}
+
+	if (typeof raw === 'object' && !Array.isArray(raw)) {
+		return raw as Record<string, unknown>
+	}
+
+	if (typeof raw !== 'string') {
 		return {}
 	}
 
@@ -70,6 +80,25 @@ const safeJsonParseObject = (raw: string | undefined): Record<string, unknown> =
 		return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {}
 	} catch {
 		return {}
+	}
+}
+
+const fetchWithTimeout = async (
+	fetchFn: typeof fetch,
+	url: string,
+	init: RequestInit,
+	timeoutMs?: number
+): Promise<Response> => {
+	if (timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+		return fetchFn(url, init)
+	}
+
+	const controller = new AbortController()
+	const timer = setTimeout(() => controller.abort(), timeoutMs)
+	try {
+		return await fetchFn(url, { ...init, signal: controller.signal })
+	} finally {
+		clearTimeout(timer)
 	}
 }
 
@@ -95,13 +124,16 @@ const formatOpenAiMessage = (msg: AiMessage): Record<string, unknown> => {
 	}
 
 	if (msg.image) {
-		return {
-			role: msg.role,
-			content: [
-				{ type: 'text', text: msg.content },
-				{ type: 'image_url', image_url: { url: `data:${msg.image.mimeType};base64,${msg.image.dataBase64}` } }
-			]
+		const content: Record<string, unknown>[] = []
+		if (msg.content) {
+			content.push({ type: 'text', text: msg.content })
 		}
+
+		content.push({
+			type: 'image_url',
+			image_url: { url: `data:${msg.image.mimeType};base64,${msg.image.dataBase64}` }
+		})
+		return { role: msg.role, content }
 	}
 
 	return { role: msg.role, content: msg.content }
@@ -135,15 +167,20 @@ export const openaiCompatibleProvider = (options: OpenAiCompatibleOptions = {}):
 			}))
 		}
 
-		const res = await fetchFn(`${baseUrl}/chat/completions`, {
-			method: 'POST',
-			headers: {
-				'Content-Type': 'application/json',
-				...(options.apiKey ? { Authorization: `Bearer ${options.apiKey}` } : {}),
-				...(options.headers ?? {})
+		const res = await fetchWithTimeout(
+			fetchFn,
+			`${baseUrl}/chat/completions`,
+			{
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					...(options.apiKey ? { Authorization: `Bearer ${options.apiKey}` } : {}),
+					...(options.headers ?? {})
+				},
+				body: JSON.stringify(payload)
 			},
-			body: JSON.stringify(payload)
-		})
+			options.timeoutMs
+		)
 
 		if (!res.ok) {
 			const errText = await res.text().catch(() => '')
@@ -154,7 +191,10 @@ export const openaiCompatibleProvider = (options: OpenAiCompatibleOptions = {}):
 			choices?: Array<{
 				message?: {
 					content?: string | null
-					tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>
+					tool_calls?: Array<{
+						id?: string
+						function?: { name?: string; arguments?: string | Record<string, unknown> }
+					}>
 				}
 			}>
 			usage?: { prompt_tokens?: number; completion_tokens?: number }
@@ -183,6 +223,7 @@ export type GeminiProviderOptions = {
 	apiKey: string
 	model?: string
 	baseUrl?: string
+	timeoutMs?: number
 	fetchImpl?: typeof fetch
 }
 
@@ -197,19 +238,29 @@ export const geminiProvider = (options: GeminiProviderOptions): AiCompletionProv
 
 	return async req => {
 		const systemParts: { text: string }[] = []
-		const contents: Record<string, unknown>[] = []
+		const contents: Array<{ role: 'user' | 'model'; parts: Record<string, unknown>[] }> = []
 
 		for (const msg of req.messages) {
 			if (msg.role === 'system') {
-				systemParts.push({ text: msg.content })
+				if (msg.content) {
+					systemParts.push({ text: msg.content })
+				}
+
 				continue
 			}
 
 			if (msg.role === 'tool') {
-				contents.push({
-					role: 'user',
-					parts: [{ functionResponse: { name: msg.name ?? 'tool', response: { result: msg.content } } }]
-				})
+				const part: Record<string, unknown> = {
+					functionResponse: { name: msg.name ?? 'tool', response: { result: msg.content } }
+				}
+				const prev = contents[contents.length - 1]
+				const firstPrevPart = prev?.parts[0]
+				if (prev?.role === 'user' && firstPrevPart && 'functionResponse' in firstPrevPart) {
+					prev.parts.push(part)
+				} else {
+					contents.push({ role: 'user', parts: [part] })
+				}
+
 				continue
 			}
 
@@ -226,6 +277,10 @@ export const geminiProvider = (options: GeminiProviderOptions): AiCompletionProv
 				for (const tc of msg.toolCalls) {
 					parts.push({ functionCall: { name: tc.name, args: tc.arguments } })
 				}
+			}
+
+			if (parts.length === 0) {
+				continue
 			}
 
 			contents.push({ role: msg.role === 'assistant' ? 'model' : 'user', parts })
@@ -258,11 +313,16 @@ export const geminiProvider = (options: GeminiProviderOptions): AiCompletionProv
 		}
 
 		const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(options.apiKey)}`
-		const res = await fetchFn(url, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify(body)
-		})
+		const res = await fetchWithTimeout(
+			fetchFn,
+			url,
+			{
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(body)
+			},
+			options.timeoutMs
+		)
 
 		if (!res.ok) {
 			const errText = await res.text().catch(() => '')
@@ -318,6 +378,7 @@ export type AnthropicProviderOptions = {
 	model?: string
 	baseUrl?: string
 	maxTokens?: number
+	timeoutMs?: number
 	fetchImpl?: typeof fetch
 }
 
@@ -332,19 +393,30 @@ export const anthropicProvider = (options: AnthropicProviderOptions): AiCompleti
 
 	return async req => {
 		const systemLines: string[] = []
-		const messages: Record<string, unknown>[] = []
+		const messages: Array<{ role: 'user' | 'assistant'; content: string | Record<string, unknown>[] }> = []
 
 		for (const msg of req.messages) {
 			if (msg.role === 'system') {
-				systemLines.push(msg.content)
+				if (msg.content) {
+					systemLines.push(msg.content)
+				}
+
 				continue
 			}
 
 			if (msg.role === 'tool') {
-				messages.push({
-					role: 'user',
-					content: [{ type: 'tool_result', tool_use_id: msg.toolCallId ?? 'tool_0', content: msg.content }]
-				})
+				const block: Record<string, unknown> = {
+					type: 'tool_result',
+					tool_use_id: msg.toolCallId ?? 'tool_0',
+					content: msg.content
+				}
+				const prev = messages[messages.length - 1]
+				if (prev?.role === 'user' && Array.isArray(prev.content) && prev.content[0]?.type === 'tool_result') {
+					prev.content.push(block)
+				} else {
+					messages.push({ role: 'user', content: [block] })
+				}
+
 				continue
 			}
 
@@ -363,20 +435,25 @@ export const anthropicProvider = (options: AnthropicProviderOptions): AiCompleti
 			}
 
 			if (msg.image) {
-				messages.push({
-					role: msg.role,
-					content: [
-						{
-							type: 'image',
-							source: { type: 'base64', media_type: msg.image.mimeType, data: msg.image.dataBase64 }
-						},
-						{ type: 'text', text: msg.content }
-					]
-				})
+				const blocks: Record<string, unknown>[] = [
+					{
+						type: 'image',
+						source: { type: 'base64', media_type: msg.image.mimeType, data: msg.image.dataBase64 }
+					}
+				]
+				if (msg.content) {
+					blocks.push({ type: 'text', text: msg.content })
+				}
+
+				messages.push({ role: msg.role === 'assistant' ? 'assistant' : 'user', content: blocks })
 				continue
 			}
 
-			messages.push({ role: msg.role, content: msg.content })
+			if (!msg.content) {
+				continue
+			}
+
+			messages.push({ role: msg.role === 'assistant' ? 'assistant' : 'user', content: msg.content })
 		}
 
 		const payload: Record<string, unknown> = {
@@ -396,15 +473,20 @@ export const anthropicProvider = (options: AnthropicProviderOptions): AiCompleti
 				: {})
 		}
 
-		const res = await fetchFn(`${baseUrl}/messages`, {
-			method: 'POST',
-			headers: {
-				'Content-Type': 'application/json',
-				'x-api-key': options.apiKey,
-				'anthropic-version': '2023-06-01'
+		const res = await fetchWithTimeout(
+			fetchFn,
+			`${baseUrl}/messages`,
+			{
+				method: 'POST',
+				headers: {
+					'Content-Type': 'application/json',
+					'x-api-key': options.apiKey,
+					'anthropic-version': '2023-06-01'
+				},
+				body: JSON.stringify(payload)
 			},
-			body: JSON.stringify(payload)
-		})
+			options.timeoutMs
+		)
 
 		if (!res.ok) {
 			const errText = await res.text().catch(() => '')
@@ -493,6 +575,10 @@ export class WiersectConversationMemory {
 			messages.shift()
 		}
 
+		while (messages[0] && messages[0].role !== 'user') {
+			messages.shift()
+		}
+
 		this.sessions.delete(sessionKey)
 		this.sessions.set(sessionKey, { messages, expiresAt: now + this.ttlMs })
 
@@ -545,6 +631,16 @@ export type AiMiddlewareOptions = {
 	enableVision?: boolean
 }
 
+const isBotMentioned = (ctx: RouterContext): boolean => {
+	const me = ctx.client.authState?.creds?.me
+	const botJids = [me?.id, me?.lid].filter((j): j is string => Boolean(j))
+	if (botJids.length === 0 || ctx.mentions.length === 0) {
+		return false
+	}
+
+	return ctx.mentions.some(mention => botJids.some(botJid => areJidsSameUser(mention, botJid)))
+}
+
 /**
  * Turnkey conversational AI agent for `@wiersect/wacore` with sliding-window per-chat memory,
  * automatic multi-round tool/function calling, and 1-line `WiersectRouter` middleware integration.
@@ -555,6 +651,7 @@ export class WiersectAiAgent {
 	private readonly systemPrompt?: string
 	private readonly memoryScope: 'user' | 'chat'
 	private readonly tools = new Map<string, AiToolSpec>()
+	private readonly sessionLocks = new Map<string, Promise<void>>()
 	private readonly maxToolRounds: number
 	private readonly temperature?: number
 	private readonly maxTokens?: number
@@ -598,89 +695,116 @@ export class WiersectAiAgent {
 		}))
 	}
 
+	private async runWithSessionLock<T>(sessionKey: string, task: () => Promise<T>): Promise<T> {
+		const prev = this.sessionLocks.get(sessionKey) ?? Promise.resolve()
+		let release!: () => void
+		const current = new Promise<void>(resolve => {
+			release = resolve
+		})
+		const chained = prev.then(() => current)
+		this.sessionLocks.set(sessionKey, chained)
+
+		await prev
+		try {
+			return await task()
+		} finally {
+			release()
+			if (this.sessionLocks.get(sessionKey) === chained) {
+				this.sessionLocks.delete(sessionKey)
+			}
+		}
+	}
+
 	async chat(
 		sessionKey: string,
 		userText: string,
 		opts: { image?: AiImageInput; routerCtx?: RouterContext } = {}
 	): Promise<string> {
-		const trimmed = userText.trim()
-		if (this.resetKeywords.has(trimmed.toLowerCase())) {
-			this.memory.clear(sessionKey)
-			return this.resetReply
-		}
-
-		const userMsg: AiMessage = {
-			role: 'user',
-			content: trimmed,
-			...(opts.image ? { image: opts.image } : {})
-		}
-		this.memory.append(sessionKey, userMsg)
-
-		const workingMessages: AiMessage[] = [
-			...(this.systemPrompt ? [{ role: 'system' as const, content: this.systemPrompt }] : []),
-			...this.memory.getHistory(sessionKey)
-		]
-
-		const toolDefs = this.getToolDefinitions()
-		let finalText = ''
-
-		for (let round = 0; round < this.maxToolRounds; round++) {
-			const res = await this.provider({
-				messages: workingMessages,
-				tools: toolDefs,
-				temperature: this.temperature,
-				maxTokens: this.maxTokens
-			})
-
-			if (!res.toolCalls?.length) {
-				finalText = res.text
-				this.memory.append(sessionKey, { role: 'assistant', content: finalText })
-				return finalText
+		return this.runWithSessionLock(sessionKey, async () => {
+			const trimmed = userText.trim()
+			if (this.resetKeywords.has(trimmed.toLowerCase())) {
+				this.memory.clear(sessionKey)
+				return this.resetReply
 			}
 
-			workingMessages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls })
+			const userMsg: AiMessage = {
+				role: 'user',
+				content: trimmed,
+				...(opts.image ? { image: opts.image } : {})
+			}
 
-			for (const call of res.toolCalls) {
-				const spec = this.tools.get(call.name)
-				let toolOutput: string
-				if (!spec) {
-					toolOutput = JSON.stringify({ error: `Unknown tool: ${call.name}` })
-				} else {
-					try {
-						const raw = await spec.execute(call.arguments, opts.routerCtx)
-						toolOutput = typeof raw === 'string' ? raw : JSON.stringify(raw)
-					} catch (error) {
-						toolOutput = JSON.stringify({ error: error instanceof Error ? error.message : String(error) })
-					}
+			const workingMessages: AiMessage[] = [
+				...(this.systemPrompt ? [{ role: 'system' as const, content: this.systemPrompt }] : []),
+				...this.memory.getHistory(sessionKey),
+				userMsg
+			]
+
+			const toolDefs = this.getToolDefinitions()
+			let finalText = ''
+
+			for (let round = 0; round < this.maxToolRounds; round++) {
+				const res = await this.provider({
+					messages: workingMessages,
+					tools: toolDefs,
+					temperature: this.temperature,
+					maxTokens: this.maxTokens
+				})
+
+				if (!res.toolCalls?.length) {
+					finalText = res.text
+					break
 				}
 
-				workingMessages.push({
-					role: 'tool',
-					toolCallId: call.id,
-					name: call.name,
-					content: toolOutput
-				})
+				workingMessages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls })
+
+				for (const call of res.toolCalls) {
+					const toolOutput = await this.executeToolCall(call, opts.routerCtx)
+					workingMessages.push({
+						role: 'tool',
+						toolCallId: call.id,
+						name: call.name,
+						content: toolOutput
+					})
+				}
 			}
+
+			if (finalText) {
+				this.memory.append(sessionKey, userMsg)
+				this.memory.append(sessionKey, { role: 'assistant', content: finalText })
+			}
+
+			return finalText
+		})
+	}
+
+	private async executeToolCall(call: AiToolCall, routerCtx?: RouterContext): Promise<string> {
+		const spec = this.tools.get(call.name)
+		if (!spec) {
+			return JSON.stringify({ error: `Unknown tool: ${call.name}` })
 		}
 
-		this.memory.append(sessionKey, { role: 'assistant', content: finalText })
-		return finalText
+		try {
+			const raw = await spec.execute(call.arguments, routerCtx)
+			return typeof raw === 'string' ? raw : (JSON.stringify(raw ?? null) ?? 'null')
+		} catch (error) {
+			return JSON.stringify({ error: error instanceof Error ? error.message : String(error) })
+		}
 	}
 
 	commandHandler(opts: { enableVision?: boolean } = {}): RouterHandler {
 		return async ctx => {
 			const prompt = ctx.argText.trim()
-			if (!prompt) {
-				await ctx.reply('Kirim pesan setelah perintah AI.')
-				return
-			}
-
 			let image: AiImageInput | undefined
 			if (opts.enableVision && ctx.type === 'imageMessage') {
 				const buf = await ctx.download().catch(() => undefined)
 				if (buf) {
 					image = { mimeType: ctx.mimetype ?? 'image/jpeg', dataBase64: buf.toString('base64') }
 				}
+			}
+
+			if (!prompt && !image) {
+				await ctx.reply('Kirim pesan setelah perintah AI.')
+				return
 			}
 
 			const reply = await this.chat(this.resolveSessionKey(ctx), prompt, { image, routerCtx: ctx })
@@ -696,45 +820,65 @@ export class WiersectAiAgent {
 		const ignorePrefixes = opts.ignoreCommandPrefixes ?? ['!', '.', '/']
 
 		return async (ctx, next) => {
-			const rawText = ctx.text.trim()
-			if (!rawText) {
+			if (ctx.buttonId) {
 				await next()
 				return
 			}
 
-			if (this.resetKeywords.has(rawText.toLowerCase())) {
+			const rawText = ctx.text.trim()
+			const isVisionImage = Boolean(opts.enableVision && ctx.type === 'imageMessage')
+			if (!rawText && !isVisionImage) {
+				await next()
+				return
+			}
+
+			const groupEligible = !mentionOnlyInGroups || Boolean(ctx.quoted?.fromMe) || isBotMentioned(ctx)
+			const canResetInGroup = opts.triggerPrefix
+				? rawText.toLowerCase().startsWith(opts.triggerPrefix.toLowerCase())
+				: groupEligible
+
+			if (rawText && this.resetKeywords.has(rawText.toLowerCase())) {
+				if (ctx.isGroup && !canResetInGroup) {
+					await next()
+					return
+				}
+
 				const reply = await this.chat(this.resolveSessionKey(ctx), rawText, { routerCtx: ctx })
 				await ctx.reply(reply)
 				return
 			}
 
-			let prompt: string | undefined
+			let prompt = ''
+			let matched = false
 			if (opts.triggerPrefix) {
 				if (rawText.toLowerCase().startsWith(opts.triggerPrefix.toLowerCase())) {
 					prompt = rawText.slice(opts.triggerPrefix.length).trim()
+					matched = Boolean(prompt || isVisionImage)
 				}
 			} else {
-				const isOtherCmd = ignorePrefixes.some(p => rawText.startsWith(p))
-				if (!isOtherCmd) {
-					if (!ctx.isGroup && privateAutoReply) {
-						prompt = rawText
-					} else if (ctx.isGroup && (!mentionOnlyInGroups || ctx.quoted?.fromMe)) {
-						prompt = rawText
-					}
+				const isOtherCmd = rawText.length > 0 && ignorePrefixes.some(p => rawText.startsWith(p))
+				if (!isOtherCmd && ((!ctx.isGroup && privateAutoReply) || (ctx.isGroup && groupEligible))) {
+					prompt = rawText
+					matched = Boolean(prompt || isVisionImage)
 				}
 			}
 
-			if (!prompt) {
+			if (!matched) {
 				await next()
 				return
 			}
 
 			let image: AiImageInput | undefined
-			if (opts.enableVision && ctx.type === 'imageMessage') {
+			if (isVisionImage) {
 				const buf = await ctx.download().catch(() => undefined)
 				if (buf) {
 					image = { mimeType: ctx.mimetype ?? 'image/jpeg', dataBase64: buf.toString('base64') }
 				}
+			}
+
+			if (!prompt && !image) {
+				await next()
+				return
 			}
 
 			const reply = await this.chat(this.resolveSessionKey(ctx), prompt, { image, routerCtx: ctx })

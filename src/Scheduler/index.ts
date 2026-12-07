@@ -38,6 +38,9 @@ export type BroadcastResult = {
 
 type CronFieldMatcher = (value: number) => boolean
 
+const CRON_UINT_RE = /^\d+$/
+const MAX_TIMEOUT_MS = 2_147_483_647
+
 const parseCronField = (field: string, min: number, max: number, fieldName: string): CronFieldMatcher => {
 	const parts = field.split(',').map(p => p.trim())
 	const allowed = new Set<number>()
@@ -47,10 +50,27 @@ const parseCronField = (field: string, min: number, max: number, fieldName: stri
 			throw new Boom(`Invalid empty segment in cron ${fieldName} field: "${field}"`, { statusCode: 400 })
 		}
 
-		const [rangePart, stepPart] = part.split('/')
-		const step = stepPart !== undefined ? Number(stepPart) : 1
-		if (!Number.isInteger(step) || step <= 0) {
+		const slashParts = part.split('/')
+		if (slashParts.length > 2) {
 			throw new Boom(`Invalid step in cron ${fieldName} field: "${part}"`, { statusCode: 400 })
+		}
+
+		const rangePart = slashParts[0]!
+		const stepPart = slashParts[1]
+		if (!rangePart) {
+			throw new Boom(`Invalid range in cron ${fieldName} field: "${part}"`, { statusCode: 400 })
+		}
+
+		let step = 1
+		if (stepPart !== undefined) {
+			if (!CRON_UINT_RE.test(stepPart)) {
+				throw new Boom(`Invalid step in cron ${fieldName} field: "${part}"`, { statusCode: 400 })
+			}
+
+			step = Number(stepPart)
+			if (!Number.isInteger(step) || step <= 0) {
+				throw new Boom(`Invalid step in cron ${fieldName} field: "${part}"`, { statusCode: 400 })
+			}
 		}
 
 		let start = min
@@ -59,14 +79,22 @@ const parseCronField = (field: string, min: number, max: number, fieldName: stri
 		if (rangePart === '*') {
 			start = min
 			end = max
-		} else if (rangePart!.includes('-')) {
-			const [rawStart, rawEnd] = rangePart!.split('-')
-			start = Number(rawStart)
-			end = Number(rawEnd)
+		} else if (rangePart.includes('-')) {
+			const dashParts = rangePart.split('-')
+			if (dashParts.length !== 2 || !CRON_UINT_RE.test(dashParts[0]!) || !CRON_UINT_RE.test(dashParts[1]!)) {
+				throw new Boom(`Invalid range in cron ${fieldName} field: "${part}"`, { statusCode: 400 })
+			}
+
+			start = Number(dashParts[0])
+			end = Number(dashParts[1])
 			if (!Number.isInteger(start) || !Number.isInteger(end) || start < min || end > max || start > end) {
 				throw new Boom(`Invalid range in cron ${fieldName} field: "${part}"`, { statusCode: 400 })
 			}
 		} else {
+			if (!CRON_UINT_RE.test(rangePart)) {
+				throw new Boom(`Invalid value in cron ${fieldName} field: "${part}"`, { statusCode: 400 })
+			}
+
 			const exact = Number(rangePart)
 			if (!Number.isInteger(exact) || exact < min || exact > max) {
 				throw new Boom(`Invalid value in cron ${fieldName} field: "${part}"`, { statusCode: 400 })
@@ -92,22 +120,22 @@ const compileCron = (expr: string) => {
 		})
 	}
 
+	const domField = fields[2]!
+	const dowField = fields[4]!
 	const matchMinute = parseCronField(fields[0]!, 0, 59, 'minute')
 	const matchHour = parseCronField(fields[1]!, 0, 23, 'hour')
-	const matchDom = parseCronField(fields[2]!, 1, 31, 'dayOfMonth')
+	const matchDom = parseCronField(domField, 1, 31, 'dayOfMonth')
 	const matchMonth = parseCronField(fields[3]!, 1, 12, 'month')
-	const matchDow = parseCronField(fields[4]!, 0, 7, 'dayOfWeek')
+	const matchDow = parseCronField(dowField, 0, 7, 'dayOfWeek')
+	const domIsWildcard = domField === '*'
+	const dowIsWildcard = dowField === '*'
 
 	return (date: Date): boolean => {
+		const domMatches = matchDom(date.getDate())
 		const dow = date.getDay() // 0 = Sunday
 		const dowMatches = matchDow(dow) || (dow === 0 && matchDow(7))
-		return (
-			matchMinute(date.getMinutes()) &&
-			matchHour(date.getHours()) &&
-			matchDom(date.getDate()) &&
-			matchMonth(date.getMonth() + 1) &&
-			dowMatches
-		)
+		const dayMatches = !domIsWildcard && !dowIsWildcard ? domMatches || dowMatches : domMatches && dowMatches
+		return matchMinute(date.getMinutes()) && matchHour(date.getHours()) && matchMonth(date.getMonth() + 1) && dayMatches
 	}
 }
 
@@ -130,7 +158,7 @@ type CronJobEntry = {
 type OnceJobEntry = {
 	id: string
 	runAtIso: string
-	timer: ReturnType<typeof setTimeout>
+	timer?: ReturnType<typeof setTimeout>
 }
 
 /**
@@ -200,22 +228,51 @@ export class WiersectScheduler {
 	}
 
 	scheduleOnce(id: string, runAt: Date | number, handler: () => void | Promise<void>): this {
-		this.cancel(id)
 		const targetMs = typeof runAt === 'number' ? runAt : runAt.getTime()
-		const delayMs = Math.max(0, targetMs - Date.now())
-		const timer = setTimeout(() => {
-			this.onceJobs.delete(id)
-			void Promise.resolve(handler()).catch(error => {
-				this.onError?.(id, error)
-			})
-		}, delayMs)
-		timer.unref?.()
+		if (!Number.isFinite(targetMs) || Number.isNaN(new Date(targetMs).getTime())) {
+			throw new Boom(`Invalid schedule timestamp for job "${id}"`, { statusCode: 400 })
+		}
 
-		this.onceJobs.set(id, {
+		this.cancel(id)
+		const entry: OnceJobEntry = {
 			id,
-			runAtIso: new Date(targetMs).toISOString(),
-			timer
-		})
+			runAtIso: new Date(targetMs).toISOString()
+		}
+
+		const arm = () => {
+			const remaining = targetMs - Date.now()
+			if (remaining > MAX_TIMEOUT_MS) {
+				const hopTimer = setTimeout(() => {
+					if (this.onceJobs.get(id) !== entry) {
+						return
+					}
+
+					arm()
+				}, MAX_TIMEOUT_MS)
+				hopTimer.unref?.()
+				entry.timer = hopTimer
+				return
+			}
+
+			const timer = setTimeout(
+				() => {
+					if (this.onceJobs.get(id) !== entry) {
+						return
+					}
+
+					this.onceJobs.delete(id)
+					void Promise.resolve(handler()).catch(error => {
+						this.onError?.(id, error)
+					})
+				},
+				Math.max(0, remaining)
+			)
+			timer.unref?.()
+			entry.timer = timer
+		}
+
+		this.onceJobs.set(id, entry)
+		arm()
 		return this
 	}
 
@@ -298,7 +355,10 @@ export class WiersectScheduler {
 
 		const once = this.onceJobs.get(id)
 		if (once) {
-			clearTimeout(once.timer)
+			if (once.timer) {
+				clearTimeout(once.timer)
+			}
+
 			this.onceJobs.delete(id)
 			removed = true
 		}
@@ -321,7 +381,9 @@ export class WiersectScheduler {
 
 	stopAll(): void {
 		for (const once of this.onceJobs.values()) {
-			clearTimeout(once.timer)
+			if (once.timer) {
+				clearTimeout(once.timer)
+			}
 		}
 
 		this.onceJobs.clear()

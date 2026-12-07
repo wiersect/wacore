@@ -123,6 +123,19 @@ export class WiersectStage {
 		this.sessions.clear()
 	}
 
+	private sweepExpiredSessions(now = Date.now()): void {
+		if (this.ttlMs <= 0 || this.sessions.size === 0) {
+			return
+		}
+
+		for (const [key, existing] of this.sessions) {
+			if (now - existing.updatedAt > this.ttlMs) {
+				this.sessions.delete(key)
+				this.onTimeout?.(key, existing.sceneId)
+			}
+		}
+	}
+
 	private readValidSession(key: string): ActiveSceneSession | undefined {
 		const existing = this.sessions.get(key)
 		if (!existing) {
@@ -140,6 +153,7 @@ export class WiersectStage {
 
 	middleware(): RouterMiddleware {
 		return async (baseCtx, next) => {
+			this.sweepExpiredSessions()
 			const sessionKey = this.getSessionKey(baseCtx.chat, baseCtx.sender)
 			let session = this.readValidSession(sessionKey)
 

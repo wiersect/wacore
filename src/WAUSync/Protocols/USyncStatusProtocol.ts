@@ -23,7 +23,13 @@ export class USyncStatusProtocol implements USyncQueryProtocol {
 	parser(node: BinaryNode): StatusData | undefined {
 		if (node.tag === 'status') {
 			assertNodeErrorFree(node)
-			let status: string | null = node?.content?.toString() ?? null
+			let status: string | null = null
+			if (typeof node.content === 'string') {
+				status = node.content
+			} else if (Buffer.isBuffer(node.content) || node.content instanceof Uint8Array) {
+				status = Buffer.from(node.content).toString('utf-8')
+			}
+
 			const setAt = new Date(+(node?.attrs.t || 0) * 1000)
 			if (!status) {
 				if (node.attrs?.code && +node.attrs.code === 401) {

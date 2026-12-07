@@ -4,12 +4,12 @@
 // the current build sent, and keep the conversation going.
 //
 // Needs the old releases installed (install-versions.mjs) and the current
-// package built (`corepack pnpm build`), since it runs both side by side.
+// package built (`npm run build`), since it runs both side by side.
 //
 // Usage:
 //   node scripts/migration/check-rollback.mjs --scratch <dir> [--versions 7.0.1,7.0.2]
 // Options:
-//   --current <dir>             current package dir (default: packages/baileys)
+//   --current <dir>             current package dir (default: repository root)
 //   --fixtures <dir>            fixtures root (default: src/__tests__/fixtures/migration)
 //   --work-dir <dir>            where fixture copies are written (default: os tmpdir)
 //   --signal-repository <file>  module whose `makeLibSignalRepository` replaces the
@@ -173,7 +173,7 @@ const main = async () => {
 	try {
 		current = await loadBaileys(resolve(values.current), overrides)
 	} catch (err) {
-		console.error(`could not load the current build from ${values.current}; run \`corepack pnpm build\` first`)
+		console.error(`could not load the current build from ${values.current}; run \`npm run build\` first`)
 		throw err
 	}
 
