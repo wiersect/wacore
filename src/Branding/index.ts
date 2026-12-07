@@ -2,7 +2,7 @@ import P from 'pino'
 import type { ILogger } from '../Utils/logger'
 
 export const WIERSECT_NAME = '@wiersect/wacore'
-export const WIERSECT_VERSION = '1.0.0'
+export const WIERSECT_VERSION = '2.0.0'
 
 export type WiersectBannerOptions = {
 	title?: string
@@ -12,10 +12,10 @@ export type WiersectBannerOptions = {
 }
 
 const DEFAULT_FEATURES = [
-	'Interactive UI (Buttons, List, Carousel, Album, Status Mention)',
-	'8-Char Custom Pairing Code & Phone Normalizer',
-	'Built-in Anti-Spam Send Queue & Typing Simulation',
-	'Bounded Memory/File Store, Smart Reconnect & Collectors'
+	'Interactive UI + Fluent Builders, Sticker EXIF, Album & Status Mention',
+	'AES-256-GCM Encrypted Session Vault, SQLite FTS Store & 8-Char Pairing',
+	'Message Serializer, Middleware Router, Wizard Scenes & Shield Plugins',
+	'Priority Anti-Spam Send Queue, Cron Broadcaster, Fleet, Webhooks & Prometheus'
 ]
 
 const padRight = (text: string, width: number) =>

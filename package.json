@@ -1,8 +1,8 @@
 {
   "name": "@wiersect/wacore",
   "type": "module",
-  "version": "1.0.0",
-  "description": "Wiersect WhatsApp Multi-Device Engine — modular WebSocket core with Interactive UI, Album & Status Mention, Custom Pairing, Anti-Spam Queue, Memory Store, and Collectors",
+  "version": "2.0.0",
+  "description": "Wiersect WhatsApp Multi-Device Platform — Modular Engine with AES-256-GCM Encrypted Session Vault, SQLite FTS Store, Interactive UI & Fluent Builders, Zero-Dep Sticker EXIF, Wizard Scenes, Multi-Bot Fleet, Signed Webhooks & REST Bridge, Shield Plugins, Cron Broadcaster, Priority Anti-Spam Queue & Prometheus Telemetry",
   "keywords": [
     "whatsapp",
     "whatsapp-api",
@@ -73,6 +73,34 @@
     "./session": {
       "types": "./lib/Session/index.d.ts",
       "default": "./lib/Session/index.js"
+    },
+    "./vault": {
+      "types": "./lib/Vault/index.d.ts",
+      "default": "./lib/Vault/index.js"
+    },
+    "./telemetry": {
+      "types": "./lib/Telemetry/index.d.ts",
+      "default": "./lib/Telemetry/index.js"
+    },
+    "./scenes": {
+      "types": "./lib/Scenes/index.d.ts",
+      "default": "./lib/Scenes/index.js"
+    },
+    "./scheduler": {
+      "types": "./lib/Scheduler/index.d.ts",
+      "default": "./lib/Scheduler/index.js"
+    },
+    "./plugins": {
+      "types": "./lib/Plugins/index.d.ts",
+      "default": "./lib/Plugins/index.js"
+    },
+    "./bridge": {
+      "types": "./lib/Bridge/index.d.ts",
+      "default": "./lib/Bridge/index.js"
+    },
+    "./fleet": {
+      "types": "./lib/Fleet/index.d.ts",
+      "default": "./lib/Fleet/index.js"
     },
     "./client": {
       "types": "./lib/Client/index.d.ts",

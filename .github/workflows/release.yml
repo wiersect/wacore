@@ -45,7 +45,7 @@ jobs:
       - name: Upload assets to GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "${{ github.ref_name }} — Initial Release"
+          name: "${{ github.ref_name }}"
           generate_release_notes: true
           files: |
             release-assets/wiersect-wacore-*.tgz

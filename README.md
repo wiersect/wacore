@@ -1,44 +1,22 @@
 # @wiersect/wacore
 
-Modular WhatsApp Multi-Device WebSocket engine built for modern bots and automation — combining a clean core protocol with Interactive UI + Fluent Builders, Albums, Zero-Dependency Sticker EXIF, Status Mentions, Custom 8-Char Pairing Codes, Unified SQLite/Folder/Memory Sessions, Message Serializer, Middleware/Command Router, Anti-Spam Send Queue, Bounded Memory/File Store, Smart Reconnect, and Async Collectors.
+Modular, zero-backdoor **WhatsApp Multi-Device TypeScript Platform (v2.0.0)** — built for production bots, multi-account fleets, and automation backends with **20 ESM subpath exports** and zero bloat.
 
-> Built with respect for open-source licensing. See [LICENSE](./LICENSE) and [NOTICE.md](./NOTICE.md) for full MIT attribution.
-
----
-
-## Highlights
-
-- **Zero Backdoors / Clean Source**: No hidden channel auto-follow calls, no obfuscated payloads, no external promo hooks.
-- **Unified Session & One-Liner Boot (`connectWiersect`)**: Pass `':memory:'`, `'./session.db'` (single-file WAL SQLite with automatic multi-file migration), or `'./session'` (folder) — auto-wires `creds.update` and clean teardown.
-- **Message Serializer (`@wiersect/wacore/serializer`)**: Unwraps `ephemeral`, `viewOnce`, and `edited` wrappers into `m.text`, `m.sender`, `m.quoted`, `m.buttonId`, `m.reply()`, `m.react()`, `m.edit()`, `m.delete()`, `m.pin()`, `m.unpin()`, and `m.download()`.
-- **Composable Router (`@wiersect/wacore/router`)**: Built-in `WiersectRouter` supporting `use(middleware)`, `command()`, `action()` (button click routing), `hears()`, `onMedia()`, `onError()`, `generateHelpText()`, and `Filters` (`groupOnly`, `privateOnly`, `fromUsers`, `cooldown`).
-- **Complete Interactive Engine (`@wiersect/wacore/interactive`)**: Native Flow, Legacy Buttons, List Messages, Carousel Cards, Template Buttons, `<biz>` / `<bot biz_bot="1">` stanza injection, `getButtonResponse`, plus declarative `Buttons`, `createSections`, `createInteractive`, and `createCarousel`.
-- **Rich Media Suite (`@wiersect/wacore/media`)**:
-  - **Sticker & EXIF Engine**: Pure Buffer RIFF/WebP `EXIF` injection & extraction (zero native muxer deps) + optional `sharp` raster-to-512x512 WebP conversion (`client.sendSticker`).
-  - **Multi-Item Albums**: `client.sendAlbum` or `client.sendMessage(jid, { album: [...] })`.
-  - **Status Mentions**: `client.sendStatusMention` for private chats and groups.
-- **8-Char Custom Pairing & Branding**: `Browsers.wiersect('Chrome')` (pairing-safe companion platform ID), `requestCustomPairingCode`, ASCII startup banner, and structured Pino engine logger.
-- **Anti-Spam Queue, Store, Smart Reconnect & Collectors**: `WiersectSendQueue` pacing + typing simulation, bounded `WiersectMemoryStore` with atomic JSON persistence, `createSmartReconnectPolicy` (instant `515` retry + exponential backoff), and `awaitMessage` / `awaitButton` / `awaitPollVote`.
+> Distributed under the **MIT License**. See [LICENSE](./LICENSE) and [NOTICE.md](./NOTICE.md) for full upstream attribution.
 
 ---
 
-## Modular Subpath Exports
+## What's Inside (v2.0.0)
 
-| Import Path | Contents |
-| --- | --- |
-| `@wiersect/wacore` | Full API + `createWiersectClient`, `connectWiersect`, `makeWASocket` (alias) |
-| `@wiersect/wacore/client` | `createWiersectClient`, `connectWiersect`, `WiersectClient` |
-| `@wiersect/wacore/session` | `useWiersectAuthState`, `useMemoryAuthState` |
-| `@wiersect/wacore/serializer` | `serializeMessage`, `unwrapMessageContent`, `extractMessageText` |
-| `@wiersect/wacore/router` | `WiersectRouter`, `createWiersectRouter`, `Filters` |
-| `@wiersect/wacore/interactive` | `Buttons`, `createSections`, `createInteractive`, `createCarousel`, `getButtonResponse` |
-| `@wiersect/wacore/media` | `sendAlbumMessage`, `sendStatusMentionMessage`, `sendStickerMessage`, `injectStickerExif`, `extractStickerExif` |
-| `@wiersect/wacore/branding` | `renderWiersectBanner`, `printWiersectBanner`, `formatPairingBanner`, `createWiersectLogger` |
-| `@wiersect/wacore/pairing` | `requestCustomPairingCode`, `normalizePhoneNumber`, `normalizeCustomPairingCode` |
-| `@wiersect/wacore/queue` | `WiersectSendQueue` |
-| `@wiersect/wacore/store` | `WiersectMemoryStore`, `createWiersectStore` |
-| `@wiersect/wacore/collector` | `createMessageCollector`, `awaitMessage`, `awaitButton`, `awaitPollVote`, `parsePollVotes` |
-| `@wiersect/wacore/lifecycle` | `createSmartReconnectPolicy` |
+- **Encrypted Session Vault (`@wiersect/wacore/vault`)**: Zero-dependency `scrypt` + `AES-256-GCM` authenticated binary vault (`WVAC` v2 with header AAD binding, atomic writes, key zeroization, passphrase rotation & folder migration).
+- **SQLite Persistent Store (`@wiersect/wacore/store`)**: Both bounded JSON `WiersectMemoryStore` and WAL-mode `WiersectSqliteStore` (`searchMessages`, `getChatHistory`, `getStats`, `getMessage` retry decryption).
+- **Conversational Wizard Scenes (`@wiersect/wacore/scenes`)**: Multi-step `createWizardScene` + `createWiersectStage` with per-user state, TTL expiration, cancel escapes, and seamless router integration.
+- **Multi-Account Fleet (`@wiersect/wacore/fleet`)**: Run & orchestrate multiple WhatsApp numbers in one process with a unified event bus, `round-robin` / `least-busy` load balancing, and automatic failover.
+- **Signed Webhooks & Embedded REST Bridge (`@wiersect/wacore/bridge`)**: `HMAC-SHA256` signed outbound webhooks (`timingSafeEqual` verification, retries, dead-letter) + zero-dep `node:http` REST/Health/Prometheus server (`/health`, `/metrics`, `/send/text`, `/send/interactive`, `/send/sticker`).
+- **Plugin System & Shield Plugins (`@wiersect/wacore/plugins`)**: `defineWiersectPlugin` + built-in `antiCallPlugin`, `moderationPlugin` (anti-group-link, banned regex, sliding-window anti-flood with delete/warn/kick), and `autoReadPlugin`.
+- **5-Field Cron & Broadcast Scheduler (`@wiersect/wacore/scheduler`)**: Pure zero-dep cron matcher (`scheduleCron`, `scheduleOnce`, `scheduleMessage`) and safe jitter-paced `client.broadcast()`.
+- **Priority Anti-Spam Queue & Prometheus Telemetry (`@wiersect/wacore/queue`, `@wiersect/wacore/telemetry`)**: `high`/`normal`/`low` lanes, per-chat cooldowns, exponential retry backoff, latency percentiles (`p50`/`p95`), and `toPrometheusText()`.
+- **Interactive UI, Fluent Builders, Sticker EXIF, Albums & Status Mentions**: `Buttons`, `createSections`, `createInteractive`, `createCarousel`, pure Buffer RIFF/WebP Sticker EXIF engine (`sendSticker`), `sendAlbum`, `sendStatusMention`, `serializeMessage`, `WiersectRouter`, 8-char custom pairing, and `awaitMessage`/`awaitButton`/`awaitPollVote`.
 
 ---
 
@@ -46,7 +24,7 @@ Modular WhatsApp Multi-Device WebSocket engine built for modern bots and automat
 
 ```bash
 # Install directly from the GitHub Release tarball (recommended)
-npm install https://github.com/wiersect/wacore/releases/download/v1.0.0/wiersect-wacore-1.0.0.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v2.0.0/wiersect-wacore-2.0.0.tgz
 
 # Or from npm (once published)
 npm install @wiersect/wacore
@@ -54,68 +32,97 @@ npm install @wiersect/wacore
 
 ---
 
-## Quick Start
+## Modular Subpath Exports (20 Entrypoints)
+
+| Import Path | Highlights |
+| --- | --- |
+| `@wiersect/wacore` | Full platform API + `connectWiersect`, `createWiersectClient`, `makeWASocket` |
+| `@wiersect/wacore/client` | `connectWiersect`, `createWiersectClient`, `WiersectClient` |
+| `@wiersect/wacore/vault` | `useEncryptedVaultAuthState`, `encryptVaultPayload`, `decryptVaultPayload`, `rotateVaultPassphrase` |
+| `@wiersect/wacore/session` | `useWiersectAuthState` (`:memory:`, `.vault`, `.db` SQLite, folder), `useMemoryAuthState` |
+| `@wiersect/wacore/store` | `WiersectSqliteStore`, `createWiersectSqliteStore`, `WiersectMemoryStore`, `createWiersectStore` |
+| `@wiersect/wacore/scenes` | `createWizardScene`, `createWiersectStage`, `WiersectStage` |
+| `@wiersect/wacore/fleet` | `WiersectFleet`, `createWiersectFleet` |
+| `@wiersect/wacore/bridge` | `WiersectWebhookDispatcher`, `verifyWebhookSignature`, `WiersectHttpBridge`, `createWiersectBridge` |
+| `@wiersect/wacore/plugins` | `defineWiersectPlugin`, `antiCallPlugin`, `moderationPlugin`, `autoReadPlugin` |
+| `@wiersect/wacore/scheduler` | `WiersectScheduler`, `createWiersectScheduler`, `matchesCron` |
+| `@wiersect/wacore/telemetry` | `WiersectTelemetry`, `createWiersectTelemetry` (JSON + Prometheus) |
+| `@wiersect/wacore/serializer` | `serializeMessage`, `unwrapMessageContent`, `extractMessageText` |
+| `@wiersect/wacore/router` | `WiersectRouter`, `createWiersectRouter`, `Filters` |
+| `@wiersect/wacore/interactive` | `Buttons`, `createSections`, `createInteractive`, `createCarousel`, `getButtonResponse` |
+| `@wiersect/wacore/media` | `sendStickerMessage`, `injectStickerExif`, `extractStickerExif`, `sendAlbumMessage`, `sendStatusMentionMessage` |
+| `@wiersect/wacore/queue` | Priority `WiersectSendQueue` (`high`/`normal`/`low`, per-chat cooldown, retries) |
+| `@wiersect/wacore/collector` | `createMessageCollector`, `awaitMessage`, `awaitButton`, `awaitPollVote`, `parsePollVotes` |
+| `@wiersect/wacore/pairing` | `requestCustomPairingCode`, `normalizePhoneNumber`, `normalizeCustomPairingCode` |
+| `@wiersect/wacore/lifecycle` | `createSmartReconnectPolicy` |
+| `@wiersect/wacore/branding` | `renderWiersectBanner`, `printWiersectBanner`, `formatPairingBanner`, `createWiersectLogger` |
+
+---
+
+## Quick Start (v2.0.0)
 
 ```ts
 import {
+	antiCallPlugin,
 	connectWiersect,
 	createInteractive,
-	createSections,
-	Filters
+	createWiersectStage,
+	createWizardScene,
+	moderationPlugin
 } from '@wiersect/wacore'
 
-const client = await connectWiersect({
-	session: './wiersect-session.db', // single-file WAL SQLite (or './session' folder, or ':memory:')
-	showBanner: true,
-	store: { filePath: './wiersect-store.json', autoSaveMs: 30_000 },
-	antiSpam: { minDelayMs: 600, jitterMs: 250, simulateTypingMs: 350 },
-	autoReconnect: { maxAttempts: 10, baseDelayMs: 1_500 }
-})
-
-// Optional custom 8-character pairing code
-if (!client.authState.creds.registered) {
-	const code = await client.requestCustomPairingCode('+62 812-3456-7890', 'WIERSECT')
-	console.log('Pairing code:', code)
-}
-
-client.router.command(
-	['menu', 'help'],
+// Multi-step conversational onboarding wizard
+const onboarding = createWizardScene(
+	'onboarding',
 	async ctx => {
-		const sections = createSections()
-			.section('Engine Features', s =>
-				s.row('Send Album', 'demo_album', 'Multi-media photo/video album').row('Help List', 'demo_help', 'All commands')
-			)
-			.build()
-
-		const payload = createInteractive()
-			.title('Wiersect Engine')
-			.body('Pilih fitur yang ingin dicoba:')
-			.footer('@wiersect/wacore')
-			.quickReply('Ping Bot', 'btn_ping')
-			.singleSelect('Menu Fitur', sections)
-			.copy('Salin Package', '@wiersect/wacore')
-			.build()
-
-		await ctx.reply(payload)
+		await ctx.reply('Siapa nama kamu?')
+		ctx.wizard.next()
 	},
-	{ description: 'Tampilkan menu interaktif', category: 'Core' }
-)
-
-client.router.action('btn_ping', async ctx => {
-	await ctx.react('⚡')
-	await ctx.reply('Pong dari @wiersect/wacore!')
-})
-
-client.router.command(
-	'groupinfo',
 	async ctx => {
-		await ctx.reply(`Group JID: ${ctx.chat}`)
-	},
-	{
-		category: 'Group',
-		middlewares: [Filters.groupOnly(ctx => ctx.reply('Perintah ini hanya untuk grup.'))]
+		ctx.wizard.state.name = ctx.text
+		await ctx.reply(`Halo ${ctx.text}! Selamat datang di @wiersect/wacore v2.`)
+		ctx.scene.leave()
 	}
 )
+
+const stage = createWiersectStage([onboarding], { ttlMs: 120_000 })
+
+const client = await connectWiersect({
+	// AES-256-GCM + scrypt encrypted session vault
+	session: {
+		type: 'vault',
+		filePath: './wiersect.vault',
+		passphrase: process.env.VAULT_PASSPHRASE || 'change-me-in-prod'
+	},
+	// Persistent WAL SQLite store with indexed message search
+	store: './wiersect-store.db',
+	stage,
+	showBanner: true,
+	antiSpam: { minDelayMs: 500, jitterMs: 250, perChatMinDelayMs: 800, maxRetries: 2 },
+	autoReconnect: { maxAttempts: 10, baseDelayMs: 1_500 },
+	plugins: [
+		antiCallPlugin({ replyMessage: 'Maaf, nomor bot tidak menerima panggilan.' }),
+		moderationPlugin({ antiGroupLink: true, maxMessagesInWindow: 6, windowMs: 5_000, action: 'delete' })
+	],
+	bridge: { apiKey: process.env.BRIDGE_API_KEY, port: 3000 }
+})
+
+client.router.command('daftar', async ctx => {
+	await (ctx as { scene?: { enter: (id: string) => Promise<void> } }).scene?.enter('onboarding')
+})
+
+client.router.command('menu', async ctx => {
+	const menu = createInteractive()
+		.title('@wiersect/wacore v2.0.0')
+		.body('Pilih fitur:')
+		.quickReply('Daftar Wizard', 'btn_register')
+		.copy('Salin Package', '@wiersect/wacore')
+		.build()
+	await ctx.reply(menu)
+})
+
+// Start embedded /health, /metrics (Prometheus), and /send/* REST bridge
+await client.bridge?.start()
 ```
 
 ---
@@ -129,4 +136,4 @@ npm run build
 npm test
 ```
 
-See [Example/example-wiersect.ts](./Example/example-wiersect.ts) for a complete runnable example.
+See [Example/example-wiersect.ts](./Example/example-wiersect.ts) for a full runnable example.

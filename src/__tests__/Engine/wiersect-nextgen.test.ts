@@ -315,7 +315,7 @@ describe('@wiersect/wacore next-gen modules', () => {
 			expect(mem.backend).toBe('memory')
 			await mem.state.keys.set({ 'lid-mapping': { '628111': '10001' } })
 			expect(await mem.state.keys.get('lid-mapping', ['628111'])).toEqual({ '628111': '10001' })
-			mem.close()
+			await mem.close()
 
 			const baseDir = await fs.mkdtemp(join(tmpdir(), 'wiersect-session-'))
 			try {
@@ -337,7 +337,7 @@ describe('@wiersect/wacore next-gen modules', () => {
 				expect(sqliteAuth.state.creds.registered).toBe(true)
 				expect(sqliteAuth.state.creds.me?.id).toBe('628999999999:1@s.whatsapp.net')
 				expect(await sqliteAuth.state.keys.get('lid-mapping', ['628999'])).toEqual({ '628999': '20002' })
-				sqliteAuth.close()
+				await sqliteAuth.close()
 
 				const connected = await connectWiersect({
 					session: join(baseDir, 'live.db'),
@@ -347,7 +347,7 @@ describe('@wiersect/wacore next-gen modules', () => {
 				expect(connected.sessionBackend).toBe('sqlite')
 				connected.ev.emit('creds.update', { me: { id: '628123:0@s.whatsapp.net', name: 'AutoSaved' } })
 				await connected.end(undefined)
-				connected.closeSession()
+				await connected.closeSession()
 			} finally {
 				await fs.rm(baseDir, { recursive: true, force: true })
 			}

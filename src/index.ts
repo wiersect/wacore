@@ -8,7 +8,7 @@ import makeWASocket from './Socket/index'
 
 export { proto } from 'protococktail'
 
-// @wiersect/wacore modular engines
+// @wiersect/wacore v2 modular engines
 export * from './Branding/index'
 export * from './Interactive/index'
 export * from './Media/index'
@@ -20,6 +20,13 @@ export * from './Lifecycle/index'
 export * from './Serializer/index'
 export * from './Router/index'
 export * from './Session/index'
+export * from './Vault/index'
+export * from './Telemetry/index'
+export * from './Scenes/index'
+export * from './Scheduler/index'
+export * from './Plugins/index'
+export * from './Bridge/index'
+export * from './Fleet/index'
 export * from './Client/index'
 
 // Underlying protocol & utility exports

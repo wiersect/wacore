@@ -6,11 +6,11 @@ import type { ILogger } from '../Utils/logger'
 import { migrateAuthState } from '../Utils/migrate-auth-state'
 import { useMultiFileAuthState } from '../Utils/use-multi-file-auth-state'
 import { useSqliteAuthState } from '../Utils/use-sqlite-auth-state'
+import { useEncryptedVaultAuthState, type VaultKdfOptions } from '../Vault'
 
-export type WiersectSessionBackend = 'memory' | 'sqlite' | 'folder'
+export type WiersectSessionBackend = 'memory' | 'sqlite' | 'folder' | 'vault'
 
 export type WiersectSessionTarget =
-	| ':memory:'
 	| string
 	| { type: 'memory' }
 	| {
@@ -20,12 +20,22 @@ export type WiersectSessionTarget =
 			migrateFromFolder?: string
 			logger?: ILogger
 	  }
+	| {
+			type: 'vault'
+			filePath: string
+			passphrase: string | Buffer
+			flushDebounceMs?: number
+			kdf?: VaultKdfOptions
+			/** Optional existing multi-file auth folder to migrate into the encrypted vault on first boot */
+			migrateFromFolder?: string
+			logger?: ILogger
+	  }
 	| { type: 'folder'; folder: string }
 
 export type WiersectAuthHandle = {
 	state: AuthenticationState
 	saveCreds: () => Promise<void>
-	close: () => void
+	close: () => void | Promise<void>
 	backend: WiersectSessionBackend
 }
 
@@ -129,12 +139,41 @@ export const useMemoryAuthState = (): WiersectAuthHandle => {
 /**
  * Unified `@wiersect/wacore` auth state loader supporting:
  * - `':memory:'` or `{ type: 'memory' }` -> ephemeral in-memory store
- * - `'./session.db'` (`*.db`, `*.sqlite`, `*.sqlite3`) or `{ type: 'sqlite', dbPath, migrateFromFolder? }` -> WAL-mode single-file SQLite store
+ * - `{ type: 'vault', filePath, passphrase, migrateFromFolder? }` -> AES-256-GCM + scrypt encrypted vault
+ * - `'./session.db'` (`*.db`, `*.sqlite`, `*.sqlite3`) or `{ type: 'sqlite', dbPath, migrateFromFolder? }` -> WAL-mode SQLite store
  * - `'./session'` or `{ type: 'folder', folder }` -> atomic multi-file directory store
  */
 export const useWiersectAuthState = async (target: WiersectSessionTarget): Promise<WiersectAuthHandle> => {
 	if (target === ':memory:' || (typeof target === 'object' && target.type === 'memory')) {
 		return useMemoryAuthState()
+	}
+
+	if (typeof target === 'object' && target.type === 'vault') {
+		const vault = await useEncryptedVaultAuthState({
+			filePath: target.filePath,
+			passphrase: target.passphrase,
+			flushDebounceMs: target.flushDebounceMs,
+			kdf: target.kdf
+		})
+
+		if (target.migrateFromFolder && !vault.state.creds.registered && (await pathExists(target.migrateFromFolder))) {
+			const legacy = await useMultiFileAuthState(target.migrateFromFolder)
+			if (legacy.state.creds.registered || legacy.state.creds.me?.id) {
+				await migrateAuthState({
+					from: legacy.state,
+					to: vault.state,
+					logger: target.logger
+				})
+				await vault.saveCreds()
+			}
+		}
+
+		return {
+			state: vault.state,
+			saveCreds: vault.saveCreds,
+			close: vault.close,
+			backend: 'vault'
+		}
 	}
 
 	const isSqliteString = typeof target === 'string' && SQLITE_EXTENSIONS.has(extname(target).toLowerCase())

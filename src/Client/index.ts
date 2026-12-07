@@ -1,6 +1,15 @@
 import { Boom } from '@hapi/boom'
+import { extname } from 'node:path'
 import { proto } from 'protococktail'
 import { printWiersectBanner, type WiersectBannerOptions } from '../Branding'
+import {
+	createWebhookDispatcher,
+	createWiersectBridge,
+	type WiersectBridgeOptions,
+	WiersectHttpBridge,
+	WiersectWebhookDispatcher,
+	type WiersectWebhookOptions
+} from '../Bridge'
 import {
 	awaitButton,
 	type AwaitButtonOptions,
@@ -23,12 +32,23 @@ import {
 	type StickerConversionOptions
 } from '../Media'
 import { type CustomPairingCodeOptions, requestCustomPairingCode } from '../Pairing'
+import type { PluginTeardown, WiersectPlugin } from '../Plugins'
 import { type WiersectQueueOptions, WiersectSendQueue } from '../Queue'
 import { createWiersectRouter, WiersectRouter, type WiersectRouterOptions } from '../Router'
+import type { WiersectStage } from '../Scenes'
+import { type BroadcastOptions, createWiersectScheduler, type WiersectScheduler } from '../Scheduler'
 import { type SerializedMessage, serializeMessage, type SerializerSocketContext } from '../Serializer'
 import { useWiersectAuthState, type WiersectAuthHandle, type WiersectSessionTarget } from '../Session'
 import { makeCommunitiesSocket } from '../Socket/communities'
-import { createWiersectStore, WiersectMemoryStore, type WiersectStoreOptions } from '../Store'
+import {
+	createWiersectSqliteStore,
+	createWiersectStore,
+	WiersectMemoryStore,
+	WiersectSqliteStore,
+	type WiersectStoreContract,
+	type WiersectStoreOptions
+} from '../Store'
+import { createWiersectTelemetry, WiersectTelemetry } from '../Telemetry'
 import type {
 	AnyMessageContent,
 	AuthenticationState,
@@ -48,17 +68,17 @@ export type WiersectClientConfig = UserFacingSocketConfig & {
 	/** Customize the startup banner when `showBanner` is enabled */
 	bannerOptions?: WiersectBannerOptions
 	/**
-	 * Built-in bounded memory/file store:
+	 * Built-in bounded memory/file store or `WiersectSqliteStore`:
 	 * - `true`: create a default `WiersectMemoryStore`
 	 * - options object: create a configured `WiersectMemoryStore`
-	 * - `WiersectMemoryStore` instance: attach an existing store
+	 * - `WiersectMemoryStore` or `WiersectSqliteStore` instance: attach an existing store
 	 * Automatically binds `sock.ev` and wires `getMessage` + `cachedGroupMetadata`.
 	 */
-	store?: WiersectMemoryStore | boolean | WiersectStoreOptions
+	store?: WiersectStoreContract | WiersectMemoryStore | WiersectSqliteStore | boolean | WiersectStoreOptions
 	/**
-	 * Built-in anti-spam send queue & rate limiter:
+	 * Built-in priority anti-spam send queue & rate limiter:
 	 * - `true`: enable with defaults (`minDelayMs: 350`, `jitterMs: 250`, `maxConcurrent: 1`)
-	 * - options object: customize pacing, jitter, concurrency, and optional typing simulation
+	 * - options object: customize pacing, jitter, per-chat cooldown, retries, and optional typing simulation
 	 */
 	antiSpam?: boolean | WiersectQueueOptions
 	/**
@@ -73,16 +93,31 @@ export type WiersectClientConfig = UserFacingSocketConfig & {
 	 * - options object or `WiersectRouter` instance: attach & auto-bind
 	 */
 	router?: WiersectRouter | boolean | WiersectRouterOptions
+	/** Optional conversational Wizard `WiersectStage` auto-mounted onto `client.router` */
+	stage?: WiersectStage
+	/** Built-in live metrics & Prometheus exporter (default: `true`) */
+	telemetry?: boolean | WiersectTelemetry
+	/** Optional plugins to auto-register on startup */
+	plugins?: WiersectPlugin[]
+	/** Optional HMAC-SHA256 signed outbound webhook dispatcher */
+	webhook?: WiersectWebhookOptions | WiersectWebhookDispatcher
+	/** Optional embedded `node:http` REST & observability bridge (call `await client.bridge.start()`) */
+	bridge?: WiersectBridgeOptions
 }
 
-export type WiersectConnectConfig = Omit<WiersectClientConfig, 'auth'> & {
+export type WiersectConnectConfig = Omit<WiersectClientConfig, 'auth' | 'store'> & {
 	/**
-	 * Unified session target (`':memory:'`, `'./session.db'` for SQLite, `'./session'` for folder, or explicit object).
-	 * Ignored if `auth` is provided directly. Defaults to `'./wiersect-session'`.
+	 * Unified session target (`':memory:'`, `'./session.db'` SQLite, `{ type: 'vault', filePath, passphrase }`,
+	 * `'./session'` folder, or explicit object). Ignored if `auth` is provided directly.
 	 */
 	session?: WiersectSessionTarget
 	/** Optional pre-initialized `AuthenticationState` (overrides `session`) */
 	auth?: AuthenticationState
+	/**
+	 * Store configuration: accepts anything from `WiersectClientConfig['store']`,
+	 * plus `'./store.db'` (auto-opens `WiersectSqliteStore`) or `{ sqlitePath: './store.db', maxMessagesPerChat? }`.
+	 */
+	store?: WiersectClientConfig['store'] | string | (WiersectStoreOptions & { sqlitePath?: string })
 }
 
 export type OnMessageOptions = {
@@ -94,12 +129,25 @@ export type OnMessageOptions = {
 	notifyOnly?: boolean
 }
 
-const resolveStore = (option: WiersectClientConfig['store']): WiersectMemoryStore | undefined => {
+const SQLITE_EXTS = new Set(['.db', '.sqlite', '.sqlite3'])
+
+const isStoreContract = (value: unknown): value is WiersectStoreContract => {
+	return (
+		typeof value === 'object' &&
+		value !== null &&
+		'bind' in value &&
+		typeof value.bind === 'function' &&
+		'getMessage' in value &&
+		typeof value.getMessage === 'function'
+	)
+}
+
+const resolveStore = (option: WiersectClientConfig['store']): WiersectStoreContract | undefined => {
 	if (!option) {
 		return undefined
 	}
 
-	if (option instanceof WiersectMemoryStore) {
+	if (option instanceof WiersectMemoryStore || option instanceof WiersectSqliteStore || isStoreContract(option)) {
 		return option
 	}
 
@@ -134,6 +182,30 @@ const resolveRouter = (option: WiersectClientConfig['router']): WiersectRouter =
 	return createWiersectRouter()
 }
 
+const resolveTelemetry = (option: WiersectClientConfig['telemetry']): WiersectTelemetry | undefined => {
+	if (option === false) {
+		return undefined
+	}
+
+	if (option instanceof WiersectTelemetry) {
+		return option
+	}
+
+	return createWiersectTelemetry()
+}
+
+const resolveWebhook = (option: WiersectClientConfig['webhook']): WiersectWebhookDispatcher | undefined => {
+	if (!option) {
+		return undefined
+	}
+
+	if (option instanceof WiersectWebhookDispatcher) {
+		return option
+	}
+
+	return createWebhookDispatcher(option)
+}
+
 const extractTargetKey = (msgOrKey: WAMessage | WAMessageKey): { key: WAMessageKey; jid: string } => {
 	const key = 'key' in msgOrKey ? msgOrKey.key : msgOrKey
 	const jid = key.remoteJid
@@ -145,10 +217,10 @@ const extractTargetKey = (msgOrKey: WAMessage | WAMessageKey): { key: WAMessageK
 }
 
 /**
- * Creates a full-featured `@wiersect/wacore` WhatsApp Multi-Device client with
- * Interactive UI, Album, Sticker EXIF & Status Mention, Custom 8-Char Pairing,
- * Anti-Spam Queue, Bounded Memory/File Store, Smart Reconnect, Message Serializer,
- * Command/Middleware Router, and Async Collectors.
+ * Creates a full-featured `@wiersect/wacore` v2 WhatsApp Multi-Device client with
+ * Interactive UI & Fluent Builders, Album, Sticker EXIF & Status Mention, Custom 8-Char Pairing,
+ * Priority Anti-Spam Queue, Memory/SQLite Store, Smart Reconnect, Message Serializer,
+ * Command/Middleware Router, Wizard Scenes, Cron Scheduler, Plugins, Telemetry, Webhooks & HTTP Bridge.
  */
 export const createWiersectClient = (config: WiersectClientConfig) => {
 	const {
@@ -158,6 +230,11 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		antiSpam,
 		autoReconnect,
 		router: routerOption,
+		stage,
+		telemetry: telemetryOption,
+		plugins: initialPlugins,
+		webhook: webhookOption,
+		bridge: bridgeOption,
 		...baseSocketConfig
 	} = config
 
@@ -168,6 +245,12 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	const store = resolveStore(storeOption)
 	const sendQueue = resolveQueue(antiSpam)
 	const router = resolveRouter(routerOption)
+	const telemetry = resolveTelemetry(telemetryOption)
+	const webhook = resolveWebhook(webhookOption)
+
+	if (stage) {
+		router.use(stage.middleware())
+	}
 
 	const shouldUseSmartReconnect = Boolean(autoReconnect)
 	const reconnectPolicy = shouldUseSmartReconnect
@@ -193,6 +276,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 
 	const sock = makeCommunitiesSocket(resolvedConfig)
 	const unbindStore = store?.bind(sock.ev)
+	const unbindTelemetry = telemetry?.bind(sock.ev)
 
 	const rawSendMessage = sock.sendMessage
 	const queuedSendMessage = (
@@ -203,15 +287,22 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		const shouldSimulateTyping =
 			sendQueue.enabled && sendQueue.simulateTypingMs > 0 && !isJidStatusBroadcast(jid) && !isJidNewsletter(jid)
 
-		return sendQueue.enqueue(() => rawSendMessage(jid, content, options), {
-			onBeforeRun: shouldSimulateTyping
-				? async () => {
-						await sock.sendPresenceUpdate('composing', jid).catch(() => {})
-						await delay(sendQueue.simulateTypingMs)
-						await sock.sendPresenceUpdate('paused', jid).catch(() => {})
-					}
-				: undefined
-		})
+		return sendQueue
+			.enqueue(() => rawSendMessage(jid, content, options), {
+				jid,
+				priority: options?.priority,
+				onBeforeRun: shouldSimulateTyping
+					? async () => {
+							await sock.sendPresenceUpdate('composing', jid).catch(() => {})
+							await delay(sendQueue.simulateTypingMs)
+							await sock.sendPresenceUpdate('paused', jid).catch(() => {})
+						}
+					: undefined
+			})
+			.then(res => {
+				telemetry?.recordOutgoing(1)
+				return res
+			})
 	}
 
 	const serializerContext: SerializerSocketContext = {
@@ -222,6 +313,16 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		logger: resolvedConfig.logger
 	}
 
+	const scheduler: WiersectScheduler = createWiersectScheduler(
+		{ sendMessage: queuedSendMessage },
+		{
+			onError: (jobId, err) => {
+				telemetry?.recordError()
+				resolvedConfig.logger.error({ err, jobId }, 'Unhandled error in WiersectScheduler job')
+			}
+		}
+	)
+
 	const unbindRouter =
 		routerOption !== false
 			? router.bind({
@@ -230,12 +331,40 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 				})
 			: undefined
 
-	sock.registerSocketEndHandler(() => {
-		unbindStore?.()
-		unbindRouter?.()
-		store?.stopAutoSave()
-		sendQueue.clear('Client closed')
+	const unbindWebhook = webhook?.bind({
+		...serializerContext,
+		ev: sock.ev
 	})
+
+	const pluginTeardowns: PluginTeardown[] = []
+	const registeredPlugins = new Set<string>()
+
+	const pluginHost = {
+		...serializerContext,
+		ev: sock.ev,
+		rejectCall: sock.rejectCall,
+		groupParticipantsUpdate: sock.groupParticipantsUpdate
+	}
+
+	const register = async (plugin: WiersectPlugin): Promise<void> => {
+		if (registeredPlugins.has(plugin.name)) {
+			return
+		}
+
+		registeredPlugins.add(plugin.name)
+		const teardown = await plugin.setup(pluginHost)
+		if (typeof teardown === 'function') {
+			pluginTeardowns.push(teardown)
+		}
+	}
+
+	if (initialPlugins?.length) {
+		for (const plugin of initialPlugins) {
+			void register(plugin).catch(err => {
+				resolvedConfig.logger.error({ err, plugin: plugin.name }, 'Failed to register initial plugin')
+			})
+		}
+	}
 
 	const serialize = (msg: WAMessage): SerializedMessage => serializeMessage(serializerContext, msg)
 
@@ -267,6 +396,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 				}
 
 				void Promise.resolve(listener(serialized)).catch(err => {
+					telemetry?.recordError()
 					resolvedConfig.logger.error({ err, messageId: serialized.id }, 'Unhandled error in onMessage listener')
 				})
 			}
@@ -360,6 +490,9 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		return queuedSendMessage(jid, { pin: key, type: proto.PinInChat.Type.UNPIN_FOR_ALL })
 	}
 
+	const broadcast = (jids: string[], content: AnyMessageContent, options?: BroadcastOptions) =>
+		scheduler.broadcast(jids, content, options)
+
 	const customPairing = (phoneNumber: string, customCode?: string, options?: CustomPairingCodeOptions) =>
 		requestCustomPairingCode(sock, phoneNumber, customCode, options)
 
@@ -374,6 +507,39 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		awaitPollVote(sock.ev, pollKeyOrMsg, options)
 
 	const { creds } = sock.authState
+
+	const bridge: WiersectHttpBridge | undefined = bridgeOption
+		? createWiersectBridge(
+				{
+					...serializerContext,
+					telemetry,
+					sendQueue,
+					get status() {
+						return sock.getStatus()
+					},
+					get user() {
+						return creds.me
+					}
+				},
+				bridgeOption
+			)
+		: undefined
+
+	sock.registerSocketEndHandler(() => {
+		unbindStore?.()
+		unbindTelemetry?.()
+		unbindRouter?.()
+		unbindWebhook?.()
+		store?.stopAutoSave?.()
+		store?.close?.()
+		scheduler.stopAll()
+		sendQueue.clear('Client closed')
+		void bridge?.stop().catch(() => {})
+		for (const teardown of pluginTeardowns.splice(0, pluginTeardowns.length)) {
+			void Promise.resolve(teardown()).catch(() => {})
+		}
+	})
+
 	const client = Object.defineProperties(
 		{
 			...sock,
@@ -381,6 +547,13 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			store,
 			sendQueue,
 			router,
+			stage,
+			telemetry,
+			scheduler,
+			webhook,
+			bridge,
+			register,
+			broadcast,
 			serialize,
 			onMessage,
 			sendAlbum,
@@ -413,9 +586,16 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		}
 	) as typeof sock & {
 		readonly status: SocketStatus
-		readonly store: WiersectMemoryStore | undefined
+		readonly store: WiersectStoreContract | undefined
 		readonly sendQueue: WiersectSendQueue
 		readonly router: WiersectRouter
+		readonly stage: WiersectStage | undefined
+		readonly telemetry: WiersectTelemetry | undefined
+		readonly scheduler: WiersectScheduler
+		readonly webhook: WiersectWebhookDispatcher | undefined
+		readonly bridge: WiersectHttpBridge | undefined
+		register: typeof register
+		broadcast: typeof broadcast
 		serialize: typeof serialize
 		onMessage: typeof onMessage
 		sendAlbum: typeof sendAlbum
@@ -449,18 +629,19 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 export type WiersectClient = ReturnType<typeof createWiersectClient>
 
 export type ConnectedWiersectClient = WiersectClient & {
-	/** Closes any managed session handle (e.g. SQLite WAL database) */
-	closeSession: () => void
+	/** Closes any managed session handle (e.g. SQLite WAL database or encrypted Vault flush) */
+	closeSession: () => Promise<void>
 	/** Active session backend metadata if managed by `connectWiersect` */
 	readonly sessionBackend: WiersectAuthHandle['backend'] | 'custom'
 }
 
 /**
- * High-level async one-liner to initialize auth state (`:memory:`, single-file SQLite `.db`,
- * or multi-file folder), auto-wire `creds.update -> saveCreds`, and launch a `WiersectClient`.
+ * High-level async one-liner to initialize auth state (`:memory:`, AES-256-GCM `.vault`,
+ * single-file SQLite `.db`, or multi-file folder), optionally open a `WiersectSqliteStore`,
+ * auto-wire `creds.update -> saveCreds`, and launch a `WiersectClient`.
  */
 export const connectWiersect = async (config: WiersectConnectConfig = {}): Promise<ConnectedWiersectClient> => {
-	const { session, auth: directAuth, ...clientOptions } = config
+	const { session, auth: directAuth, store: storeOption, ...clientOptions } = config
 
 	let authHandle: WiersectAuthHandle | undefined
 	let authState: AuthenticationState
@@ -474,13 +655,35 @@ export const connectWiersect = async (config: WiersectConnectConfig = {}): Promi
 		sessionBackend = authHandle.backend
 	}
 
+	let resolvedStoreOption: WiersectClientConfig['store']
+	if (typeof storeOption === 'string') {
+		if (SQLITE_EXTS.has(extname(storeOption).toLowerCase())) {
+			resolvedStoreOption = await createWiersectSqliteStore({ dbPath: storeOption })
+		} else {
+			resolvedStoreOption = createWiersectStore({ filePath: storeOption })
+		}
+	} else if (
+		typeof storeOption === 'object' &&
+		storeOption !== null &&
+		'sqlitePath' in storeOption &&
+		typeof storeOption.sqlitePath === 'string'
+	) {
+		resolvedStoreOption = await createWiersectSqliteStore({
+			dbPath: storeOption.sqlitePath,
+			maxMessagesPerChat: storeOption.maxMessagesPerChat
+		})
+	} else {
+		resolvedStoreOption = storeOption
+	}
+
 	const client = createWiersectClient({
 		...clientOptions,
-		auth: authState
+		auth: authState,
+		store: resolvedStoreOption
 	})
 
 	let sessionClosed = false
-	const closeSession = () => {
+	const closeSession = async (): Promise<void> => {
 		if (sessionClosed) {
 			return
 		}
@@ -490,7 +693,7 @@ export const connectWiersect = async (config: WiersectConnectConfig = {}): Promi
 			client.ev.off('creds.update', onCredsUpdate)
 		}
 
-		authHandle?.close()
+		await authHandle?.close()
 	}
 
 	const onCredsUpdate = authHandle
@@ -504,7 +707,7 @@ export const connectWiersect = async (config: WiersectConnectConfig = {}): Promi
 	}
 
 	client.registerSocketEndHandler(() => {
-		closeSession()
+		void closeSession().catch(() => {})
 	})
 
 	return Object.assign(client, {

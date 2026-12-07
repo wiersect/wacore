@@ -1,36 +1,92 @@
 import {
+	antiCallPlugin,
 	Browsers,
 	connectWiersect,
 	createCarousel,
 	createInteractive,
 	createSections,
-	Filters
+	createWiersectStage,
+	createWizardScene,
+	Filters,
+	moderationPlugin,
+	type WizardContext
 } from '../src'
 
 async function main() {
 	const phoneForPairing = process.env.PAIR_PHONE
 	const customCode = process.env.PAIR_CODE || 'WIERSECT'
 
+	const checkoutScene = createWizardScene(
+		'checkout',
+		async ctx => {
+			await ctx.reply('Langkah 1/2: Ketik nama paket yang ingin kamu pesan (ketik `!batal` untuk membatalkan):')
+			ctx.wizard.next()
+		},
+		async ctx => {
+			ctx.wizard.state.plan = ctx.text
+			await ctx.reply(`Langkah 2/2: Pesanan *${ctx.text}* dicatat! Ketik *YA* untuk konfirmasi.`)
+			ctx.wizard.next()
+		},
+		async ctx => {
+			if (ctx.text.trim().toUpperCase() === 'YA') {
+				await ctx.reply(`Pesanan *${String(ctx.wizard.state.plan)}* berhasil dikonfirmasi!`)
+			} else {
+				await ctx.reply('Konfirmasi dibatalkan.')
+			}
+
+			ctx.scene.leave()
+		}
+	)
+
+	const stage = createWiersectStage([checkoutScene], {
+		ttlMs: 180_000,
+		onCancel: async ctx => {
+			await ctx.reply('Sesi wizard dibatalkan.')
+		}
+	})
+
+	const session = process.env.VAULT_PASSPHRASE
+		? {
+				type: 'vault' as const,
+				filePath: './wiersect.vault',
+				passphrase: process.env.VAULT_PASSPHRASE
+			}
+		: process.env.WIERSECT_SESSION || './wiersect-session.db'
+
 	const client = await connectWiersect({
-		session: process.env.WIERSECT_SESSION || './wiersect-session.db',
+		session,
+		store: './wiersect-store.db',
+		stage,
 		browser: Browsers.wiersect('Chrome'),
 		showBanner: true,
-		store: {
-			filePath: './wiersect-store.json',
-			autoSaveMs: 30_000,
-			maxMessagesPerChat: 250
-		},
 		antiSpam: {
 			minDelayMs: 600,
 			jitterMs: 300,
-			simulateTypingMs: 400
+			perChatMinDelayMs: 800,
+			simulateTypingMs: 350,
+			maxRetries: 2
 		},
 		autoReconnect: {
 			maxAttempts: 10,
 			baseDelayMs: 1_500,
 			maxDelayMs: 30_000
-		}
+		},
+		plugins: [
+			antiCallPlugin({ replyMessage: 'Nomor ini adalah bot otomatis dan tidak menerima panggilan.' }),
+			moderationPlugin({ antiGroupLink: true, maxMessagesInWindow: 6, windowMs: 5_000, action: 'delete' })
+		],
+		bridge: process.env.BRIDGE_PORT
+			? {
+					port: Number(process.env.BRIDGE_PORT),
+					apiKey: process.env.BRIDGE_API_KEY
+				}
+			: undefined
 	})
+
+	if (client.bridge) {
+		const info = await client.bridge.start()
+		console.log(`REST & Prometheus Bridge listening at ${info.url}`)
+	}
 
 	client.ev.on('connection.update', async ({ connection, qr }) => {
 		if (qr && phoneForPairing && !client.authState.creds.registered) {
@@ -38,7 +94,7 @@ async function main() {
 		}
 
 		if (connection === 'open') {
-			console.log(`Connected as ${client.user?.id} (session backend: ${client.sessionBackend})`)
+			console.log(`Connected as ${client.user?.id} (backend: ${client.sessionBackend})`)
 		}
 	})
 
@@ -46,29 +102,38 @@ async function main() {
 		'ping',
 		async ctx => {
 			await ctx.react('⚡')
-			await ctx.reply(`Pong! Device: ${ctx.device}`)
+			const snap = client.telemetry?.getSnapshot({ queueSize: client.sendQueue.size })
+			await ctx.reply(`Pong! Device: ${ctx.device} | Uptime: ${snap?.uptimeSec ?? 0}s`)
 		},
-		{ description: 'Cek respon bot', category: 'General' }
+		{ description: 'Cek latency & telemetri bot', category: 'General' }
+	)
+
+	client.router.command(
+		'order',
+		async ctx => {
+			await (ctx as WizardContext).scene.enter('checkout')
+		},
+		{ description: 'Mulai wizard pemesanan interaktif', category: 'Wizard' }
 	)
 
 	client.router.command(
 		['menu', 'help'],
 		async ctx => {
 			const sections = createSections()
-				.section('Demo Fitur', s =>
+				.section('v2.0.0 Highlights', s =>
 					s
-						.row('Carousel Card', 'demo_carousel', 'Contoh kartu geser interaktif')
+						.row('Carousel Card', 'demo_carousel', 'Kartu geser interaktif')
 						.row('Daftar Command', 'demo_help', 'Auto-generated help menu')
 				)
 				.build()
 
 			const menu = createInteractive()
-				.title('@wiersect/wacore')
-				.body('Halo! Pilih aksi dari tombol interaktif di bawah ini:')
+				.title('@wiersect/wacore v2.0.0')
+				.body('Halo! Pilih fitur dari tombol interaktif di bawah ini:')
 				.footer('Powered by Wiersect Engine')
 				.quickReply('Ping ⚡', 'btn_ping')
-				.copy('Copy Nama Package', '@wiersect/wacore')
-				.singleSelect('Buka Daftar Fitur', sections)
+				.copy('Copy Package', '@wiersect/wacore')
+				.singleSelect('Buka Menu', sections)
 				.build()
 
 			await ctx.reply(menu)
@@ -81,15 +146,15 @@ async function main() {
 	})
 
 	client.router.action('demo_help', async ctx => {
-		await ctx.reply(client.router.generateHelpText('@wiersect/wacore Commands'))
+		await ctx.reply(client.router.generateHelpText('@wiersect/wacore v2 Commands'))
 	})
 
 	client.router.action('demo_carousel', async ctx => {
 		const carousel = createCarousel()
-			.text('Katalog Fitur @wiersect/wacore')
+			.text('Katalog Platform @wiersect/wacore v2.0.0')
 			.footer('Geser kartu ke samping')
-			.card(c => c.title('Interactive UI').body('Native Flow, List, Template & Carousel').quickReply('Ping', 'btn_ping'))
-			.card(c => c.title('Zero-Dep Sticker').body('WebP EXIF packname & author bawaan').copy('Salin', '@wiersect/wacore'))
+			.card(c => c.title('AES-256-GCM Vault').body('Sesi terenkripsi scrypt + AAD').quickReply('Ping', 'btn_ping'))
+			.card(c => c.title('Fleet & Bridge').body('Multi-bot + Webhook HMAC + Prometheus').copy('Salin', '@wiersect/wacore'))
 			.build()
 
 		await ctx.reply(carousel)
@@ -124,6 +189,7 @@ async function main() {
 	)
 
 	client.router.onError(async (err, ctx) => {
+		client.telemetry?.recordError()
 		console.error('Router error:', err)
 		await ctx.reply('Terjadi kesalahan saat memproses perintah.')
 	})

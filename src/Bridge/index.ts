@@ -1,0 +1,474 @@
+import { createHmac, timingSafeEqual } from 'node:crypto'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { WIERSECT_NAME, WIERSECT_VERSION } from '../Branding'
+import { sendStickerMessage, type StickerConversionOptions } from '../Media/sticker'
+import { serializeMessage, type SerializerSocketContext } from '../Serializer'
+import type { WiersectTelemetry } from '../Telemetry'
+import type { AnyMessageContent, BaileysEventEmitter, BaileysEventMap, SocketStatus } from '../Types'
+import { delay } from '../Utils/generics'
+
+export type WebhookEventName = 'message.received' | 'button.clicked' | 'connection.update' | 'call.received'
+
+export type WiersectWebhookOptions = {
+	/** Target HTTP(S) webhook URL */
+	url: string
+	/** Optional shared HMAC-SHA256 signing secret */
+	secret?: string
+	/** Subscribe to specific event names (default: all) */
+	events?: WebhookEventName[]
+	/** Maximum retry attempts on non-2xx or network errors (default: 2) */
+	maxRetries?: number
+	/** Base retry delay in ms (default: 300) */
+	retryDelayMs?: number
+	/** Per-request timeout in ms (default: 10_000) */
+	timeoutMs?: number
+	/** Extra custom HTTP headers */
+	headers?: Record<string, string>
+	/** Dead-letter callback invoked when all delivery attempts fail */
+	onDeadLetter?: (info: { event: WebhookEventName; payload: unknown; error: unknown; attempts: number }) => void
+}
+
+const constantTimeEqualStrings = (a: string, b: string): boolean => {
+	const bufA = Buffer.from(a, 'utf8')
+	const bufB = Buffer.from(b, 'utf8')
+	if (bufA.length !== bufB.length) {
+		return false
+	}
+
+	return timingSafeEqual(bufA, bufB)
+}
+
+/**
+ * Computes the `X-Wiersect-Signature` header (`sha256=<hex>`) over `${timestampSec}.${rawBody}`.
+ */
+export const signWebhookPayload = (rawBody: string, secret: string, timestampSec: number): string => {
+	const digest = createHmac('sha256', secret).update(`${timestampSec}.${rawBody}`).digest('hex')
+	return `sha256=${digest}`
+}
+
+/**
+ * Verifies an incoming `X-Wiersect-Signature` header using `crypto.timingSafeEqual`
+ * and optional replay window tolerance (`toleranceSec`, default 300s).
+ */
+export const verifyWebhookSignature = (
+	rawBody: string,
+	signatureHeader: string,
+	secret: string,
+	timestampHeader: string | number,
+	toleranceSec = 300
+): boolean => {
+	const ts = typeof timestampHeader === 'number' ? timestampHeader : Number(timestampHeader)
+	if (!Number.isFinite(ts) || ts <= 0) {
+		return false
+	}
+
+	if (toleranceSec > 0) {
+		const nowSec = Math.floor(Date.now() / 1000)
+		if (Math.abs(nowSec - ts) > toleranceSec) {
+			return false
+		}
+	}
+
+	const expected = signWebhookPayload(rawBody, secret, ts)
+	return constantTimeEqualStrings(expected, signatureHeader)
+}
+
+/**
+ * Signed outbound webhook dispatcher with HMAC-SHA256 headers, exponential backoff retries,
+ * and dead-letter callbacks.
+ */
+export class WiersectWebhookDispatcher {
+	private readonly url: string
+	private readonly secret?: string
+	private readonly allowedEvents?: Set<WebhookEventName>
+	private readonly maxRetries: number
+	private readonly retryDelayMs: number
+	private readonly timeoutMs: number
+	private readonly extraHeaders: Record<string, string>
+	private readonly onDeadLetter?: WiersectWebhookOptions['onDeadLetter']
+
+	constructor(options: WiersectWebhookOptions) {
+		this.url = options.url
+		this.secret = options.secret
+		this.allowedEvents = options.events ? new Set(options.events) : undefined
+		this.maxRetries = Math.max(0, options.maxRetries ?? 2)
+		this.retryDelayMs = Math.max(10, options.retryDelayMs ?? 300)
+		this.timeoutMs = Math.max(500, options.timeoutMs ?? 10_000)
+		this.extraHeaders = options.headers ?? {}
+		this.onDeadLetter = options.onDeadLetter
+	}
+
+	async emitEvent(event: WebhookEventName, data: unknown): Promise<boolean> {
+		if (this.allowedEvents && !this.allowedEvents.has(event)) {
+			return false
+		}
+
+		const timestampSec = Math.floor(Date.now() / 1000)
+		const rawBody = JSON.stringify({
+			engine: WIERSECT_NAME,
+			version: WIERSECT_VERSION,
+			event,
+			timestamp: timestampSec,
+			data
+		})
+
+		const headers: Record<string, string> = {
+			'Content-Type': 'application/json',
+			'User-Agent': `${WIERSECT_NAME}-webhook/${WIERSECT_VERSION}`,
+			'X-Wiersect-Event': event,
+			'X-Wiersect-Timestamp': String(timestampSec),
+			...this.extraHeaders
+		}
+
+		if (this.secret) {
+			headers['X-Wiersect-Signature'] = signWebhookPayload(rawBody, this.secret, timestampSec)
+		}
+
+		let lastError: unknown
+		for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
+			try {
+				const controller = new AbortController()
+				const timer = setTimeout(() => controller.abort(), this.timeoutMs)
+				timer.unref?.()
+				try {
+					const response = await fetch(this.url, {
+						method: 'POST',
+						headers,
+						body: rawBody,
+						signal: controller.signal
+					})
+					if (response.ok) {
+						return true
+					}
+
+					lastError = new Error(`Webhook target responded with HTTP ${response.status}`)
+				} finally {
+					clearTimeout(timer)
+				}
+			} catch (error) {
+				lastError = error
+			}
+
+			if (attempt < this.maxRetries) {
+				await delay(this.retryDelayMs * 2 ** attempt)
+			}
+		}
+
+		this.onDeadLetter?.({
+			event,
+			payload: data,
+			error: lastError,
+			attempts: this.maxRetries + 1
+		})
+		return false
+	}
+
+	bind(sock: SerializerSocketContext & { ev: Pick<BaileysEventEmitter, 'on' | 'off'> }): () => void {
+		const onUpsert = ({ messages, type }: BaileysEventMap['messages.upsert']) => {
+			if (type !== 'notify') {
+				return
+			}
+
+			for (const raw of messages) {
+				if (!raw.message || raw.key.fromMe) {
+					continue
+				}
+
+				const m = serializeMessage(sock, raw)
+				const summary = {
+					id: m.id,
+					chat: m.chat,
+					sender: m.sender,
+					pushName: m.pushName,
+					isGroup: m.isGroup,
+					type: m.type,
+					text: m.text,
+					button: m.button,
+					timestamp: m.timestamp
+				}
+				void this.emitEvent(m.button ? 'button.clicked' : 'message.received', summary)
+			}
+		}
+
+		const onConnection = (update: BaileysEventMap['connection.update']) => {
+			void this.emitEvent('connection.update', {
+				connection: update.connection,
+				isNewLogin: update.isNewLogin,
+				hasQr: Boolean(update.qr)
+			})
+		}
+
+		const onCall = (calls: BaileysEventMap['call']) => {
+			void this.emitEvent('call.received', calls)
+		}
+
+		sock.ev.on('messages.upsert', onUpsert)
+		sock.ev.on('connection.update', onConnection)
+		sock.ev.on('call', onCall)
+
+		return () => {
+			sock.ev.off('messages.upsert', onUpsert)
+			sock.ev.off('connection.update', onConnection)
+			sock.ev.off('call', onCall)
+		}
+	}
+}
+
+export const createWebhookDispatcher = (options: WiersectWebhookOptions): WiersectWebhookDispatcher =>
+	new WiersectWebhookDispatcher(options)
+
+export type BridgeClientHost = SerializerSocketContext & {
+	readonly status?: SocketStatus
+	readonly user?: { id?: string; name?: string; lid?: string }
+	readonly telemetry?: WiersectTelemetry
+	readonly sendQueue?: { size: number; pending: number }
+}
+
+export type WiersectBridgeOptions = {
+	/** Optional API key enforced via `Authorization: Bearer <key>` or `X-API-Key: <key>` */
+	apiKey?: string
+	/** Allow unauthenticated access to `GET /health` (default: true) */
+	publicHealth?: boolean
+	/** Maximum JSON request body size in bytes (default: 5 MiB) */
+	maxBodyBytes?: number
+	/** Default listen port when `start()` is called without args (default: 3000) */
+	port?: number
+	/** Default bind host (default: `'127.0.0.1'`) */
+	host?: string
+}
+
+const sendJson = (res: ServerResponse, statusCode: number, body: unknown): void => {
+	const json = JSON.stringify(body)
+	res.writeHead(statusCode, {
+		'Content-Type': 'application/json; charset=utf-8',
+		'Content-Length': Buffer.byteLength(json)
+	})
+	res.end(json)
+}
+
+const readJsonBody = (req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> => {
+	return new Promise((resolve, reject) => {
+		const chunks: Buffer[] = []
+		let total = 0
+		req.on('data', (chunk: Buffer) => {
+			total += chunk.length
+			if (total > maxBytes) {
+				reject(new Error('Request payload too large'))
+				req.destroy()
+				return
+			}
+
+			chunks.push(chunk)
+		})
+		req.on('end', () => {
+			try {
+				const raw = Buffer.concat(chunks).toString('utf8')
+				resolve(raw ? (JSON.parse(raw) as Record<string, unknown>) : {})
+			} catch {
+				reject(new Error('Invalid JSON request body'))
+			}
+		})
+		req.on('error', reject)
+	})
+}
+
+/**
+ * Zero-dependency embedded `node:http` REST & observability bridge for `@wiersect/wacore`.
+ * Exposes `/health`, `/metrics` (JSON & Prometheus), `/send/text`, `/send/interactive`, and `/send/sticker`.
+ */
+export class WiersectHttpBridge {
+	private server?: Server
+	private readonly startedAt = Date.now()
+	private readonly apiKey?: string
+	private readonly publicHealth: boolean
+	private readonly maxBodyBytes: number
+	private readonly defaultPort: number
+	private readonly defaultHost: string
+
+	constructor(
+		private readonly client: BridgeClientHost,
+		options: WiersectBridgeOptions = {}
+	) {
+		this.apiKey = options.apiKey
+		this.publicHealth = options.publicHealth !== false
+		this.maxBodyBytes = Math.max(1024, options.maxBodyBytes ?? 5 * 1024 * 1024)
+		this.defaultPort = options.port ?? 3000
+		this.defaultHost = options.host ?? '127.0.0.1'
+	}
+
+	private isAuthorized(req: IncomingMessage, pathname: string): boolean {
+		if (!this.apiKey) {
+			return true
+		}
+
+		if (this.publicHealth && req.method === 'GET' && pathname === '/health') {
+			return true
+		}
+
+		const authHeader = req.headers.authorization
+		const apiKeyHeader = req.headers['x-api-key']
+		const provided =
+			typeof authHeader === 'string' && authHeader.startsWith('Bearer ')
+				? authHeader.slice(7).trim()
+				: typeof apiKeyHeader === 'string'
+					? apiKeyHeader.trim()
+					: ''
+
+		return Boolean(provided && constantTimeEqualStrings(provided, this.apiKey))
+	}
+
+	async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+		const url = new URL(req.url || '/', 'http://localhost')
+		const pathname = url.pathname
+		const method = req.method || 'GET'
+
+		if (!this.isAuthorized(req, pathname)) {
+			sendJson(res, 401, { ok: false, error: 'Unauthorized' })
+			return
+		}
+
+		try {
+			if (method === 'GET' && pathname === '/health') {
+				sendJson(res, 200, {
+					ok: true,
+					engine: WIERSECT_NAME,
+					version: WIERSECT_VERSION,
+					status: this.client.status ?? 'unknown',
+					user: this.client.user ?? null,
+					uptimeSec: Number(((Date.now() - this.startedAt) / 1000).toFixed(2))
+				})
+				return
+			}
+
+			if (method === 'GET' && pathname === '/metrics') {
+				const extra = {
+					queueSize: this.client.sendQueue?.size ?? 0,
+					queuePending: this.client.sendQueue?.pending ?? 0,
+					connectionStatus: String(this.client.status ?? 'unknown')
+				}
+				const wantPrometheus =
+					url.searchParams.get('format') === 'prometheus' || (req.headers.accept ?? '').includes('text/plain')
+
+				if (wantPrometheus && this.client.telemetry) {
+					const text = this.client.telemetry.toPrometheusText('wiersect_wacore', extra)
+					res.writeHead(200, {
+						'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
+						'Content-Length': Buffer.byteLength(text)
+					})
+					res.end(text)
+					return
+				}
+
+				sendJson(res, 200, {
+					ok: true,
+					metrics: this.client.telemetry ? this.client.telemetry.getSnapshot(extra) : extra
+				})
+				return
+			}
+
+			if (method === 'POST' && pathname === '/send/text') {
+				const body = await readJsonBody(req, this.maxBodyBytes)
+				const jid = typeof body.jid === 'string' ? body.jid : ''
+				const text = typeof body.text === 'string' ? body.text : ''
+				if (!jid || !text) {
+					sendJson(res, 400, { ok: false, error: 'Fields "jid" and "text" are required' })
+					return
+				}
+
+				const sent = await this.client.sendMessage(jid, { text })
+				sendJson(res, 200, { ok: true, id: sent?.key?.id ?? null })
+				return
+			}
+
+			if (method === 'POST' && pathname === '/send/interactive') {
+				const body = await readJsonBody(req, this.maxBodyBytes)
+				const jid = typeof body.jid === 'string' ? body.jid : ''
+				const payload = body.payload as AnyMessageContent | undefined
+				if (!jid || !payload || typeof payload !== 'object') {
+					sendJson(res, 400, { ok: false, error: 'Fields "jid" and "payload" are required' })
+					return
+				}
+
+				const sent = await this.client.sendMessage(jid, payload)
+				sendJson(res, 200, { ok: true, id: sent?.key?.id ?? null })
+				return
+			}
+
+			if (method === 'POST' && pathname === '/send/sticker') {
+				const body = await readJsonBody(req, this.maxBodyBytes)
+				const jid = typeof body.jid === 'string' ? body.jid : ''
+				const base64 = typeof body.base64 === 'string' ? body.base64 : ''
+				if (!jid || !base64) {
+					sendJson(res, 400, { ok: false, error: 'Fields "jid" and "base64" are required' })
+					return
+				}
+
+				const meta: StickerConversionOptions = {
+					packName: typeof body.packName === 'string' ? body.packName : undefined,
+					packPublisher: typeof body.packPublisher === 'string' ? body.packPublisher : undefined
+				}
+				const sent = await sendStickerMessage(this.client, jid, Buffer.from(base64, 'base64'), meta)
+				sendJson(res, 200, { ok: true, id: sent?.key?.id ?? null })
+				return
+			}
+
+			sendJson(res, 404, { ok: false, error: 'Not Found' })
+		} catch (error) {
+			sendJson(res, 500, {
+				ok: false,
+				error: error instanceof Error ? error.message : 'Internal Server Error'
+			})
+		}
+	}
+
+	start(port = this.defaultPort, host = this.defaultHost): Promise<{ port: number; host: string; url: string }> {
+		if (this.server) {
+			const addr = this.server.address() as AddressInfo
+			return Promise.resolve({
+				port: addr.port,
+				host,
+				url: `http://${host}:${addr.port}`
+			})
+		}
+
+		return new Promise((resolve, reject) => {
+			const server = createServer((req, res) => {
+				void this.handleRequest(req, res)
+			})
+
+			server.once('error', reject)
+			server.listen(port, host, () => {
+				server.off('error', reject)
+				this.server = server
+				const addr = server.address() as AddressInfo
+				resolve({
+					port: addr.port,
+					host,
+					url: `http://${host}:${addr.port}`
+				})
+			})
+		})
+	}
+
+	stop(): Promise<void> {
+		const server = this.server
+		this.server = undefined
+		if (!server) {
+			return Promise.resolve()
+		}
+
+		return new Promise((resolve, reject) => {
+			server.close(err => {
+				if (err) {
+					reject(err)
+				} else {
+					resolve()
+				}
+			})
+		})
+	}
+}
+
+export const createWiersectBridge = (client: BridgeClientHost, options?: WiersectBridgeOptions): WiersectHttpBridge =>
+	new WiersectHttpBridge(client, options)

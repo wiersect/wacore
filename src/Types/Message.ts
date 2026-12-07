@@ -565,6 +565,8 @@ export type MiscMessageGenerationOptions = MinimalRelayOptions & {
 	ai?: boolean
 	/** delay in ms between child messages when sending an album array */
 	albumDelayMs?: number
+	/** outgoing send queue priority lane (`'high'` overtakes queued `'normal'`/`'low'` messages) */
+	priority?: 'high' | 'normal' | 'low'
 	/** backgroundcolor for status */
 	backgroundColor?: string
 	/** font type for status */

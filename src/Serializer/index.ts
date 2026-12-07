@@ -401,6 +401,7 @@ export const serializeMessage = (sock: SerializerSocketContext, raw: WAMessage):
 			const payload: AnyMessageContent = typeof replyContent === 'string' ? { text: replyContent } : replyContent
 			return sock.sendMessage(chat, payload, {
 				quoted: raw,
+				priority: 'high',
 				...(expiration ? { ephemeralExpiration: expiration } : {}),
 				...options
 			})
