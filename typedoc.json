@@ -36,6 +36,7 @@
     "src/Router/index.ts",
     "src/Scenes/index.ts",
     "src/Scheduler/index.ts",
+    "src/SentinelX/index.ts",
     "src/Serializer/index.ts",
     "src/Session/index.ts",
     "src/Store/index.ts",

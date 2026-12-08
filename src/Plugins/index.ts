@@ -978,3 +978,5 @@ export const rateLimitPlugin = (options: RateLimitPluginOptions = {}) => {
 
 	return { plugin, isMuted, middleware }
 }
+
+export { sentinelxPlugin, type SentinelXPluginOptions } from '../SentinelX'

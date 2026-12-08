@@ -1,0 +1,1757 @@
+import type { AiCompletionProvider, AiMessage } from '../Ai'
+import type { WiersectMcpServer } from '../Mcp'
+import type { PluginHostClient, WiersectPlugin } from '../Plugins'
+import type { RouterContext } from '../Router'
+import { inspectMediaBuffer } from '../Transcode'
+import type { AnyMessageContent, MiscMessageGenerationOptions, WAMessage } from '../Types'
+
+export const DEFAULT_SENTINELX_ORIGIN = 'https://tools.sentinelx.me'
+
+export type SentinelXTier = 'developer' | 'free'
+export type SentinelXAuthMode = 'header' | 'query'
+export type SentinelXMediaInput = string | URL | Buffer | Uint8Array
+
+export type SentinelXJobProgress = {
+	jobId: string
+	endpoint: string
+	attempt: number
+}
+
+export type SentinelXClientOptions = {
+	/** SentinelX Tools API key (`X-API-Key` header or `?apikey=` query param) */
+	apiKey?: string
+	/** Scoped Account API token (`sxa_...`) sent via `X-Account-Key` header to `/api/account/v1` */
+	accountKey?: string
+	/** Optional browser session cookie for `/api/v1/free` */
+	cookie?: string
+	/** Tool API tier: `'developer'` (`/api/v1`, default) or `'free'` (`/api/v1/free`) */
+	tier?: SentinelXTier
+	/** How `apiKey` is transmitted: `'header'` (`X-API-Key`, default) or `'query'` (`?apikey=`) */
+	authMode?: SentinelXAuthMode
+	/** Override base origin URL (default: `https://tools.sentinelx.me`) */
+	baseUrl?: string
+	/** Per-request HTTP timeout in milliseconds (default: `30_000`) */
+	timeoutMs?: number
+	/** Automatically poll `202` async jobs on `/job-status` until complete (default: `true`) */
+	autoPollAsync?: boolean
+	/** Interval between `/job-status` polls in milliseconds (default: `2_500`) */
+	pollIntervalMs?: number
+	/** Maximum total duration spent polling an async job in milliseconds (default: `90_000`) */
+	maxPollDurationMs?: number
+	/** Maximum allowed response payload bytes for `downloadResult` (default: 100 MiB) */
+	maxResponseBytes?: number
+	/** Auto-register SentinelX MCP tools when attached to a `WiersectClient` with `mcp` enabled (default: `true`) */
+	exposeMcpTools?: boolean
+	/** Custom `fetch` implementation for testing or proxying */
+	fetchImpl?: typeof fetch
+	/** Optional progress callback invoked on every `202` async job poll iteration */
+	onJobProgress?: (info: SentinelXJobProgress) => void
+}
+
+export type SentinelXInvokeOptions = {
+	autoPoll?: boolean
+	signal?: AbortSignal
+	timeoutMs?: number
+}
+
+export type SentinelXUploadOptions = {
+	filename?: string
+	mimeType?: string
+	fieldName?: string
+	signal?: AbortSignal
+}
+
+export type SentinelXUploadResult = {
+	url: string
+	fileId?: string
+	raw: Record<string, unknown>
+}
+
+export type SentinelXResponse<T = unknown> = {
+	status: boolean
+	data: T
+	url?: string
+	mime?: string
+	jobId?: string
+	raw: Record<string, unknown>
+}
+
+export type SentinelXDownloadResult = {
+	buffer: Buffer
+	mimeType: string
+	url: string
+}
+
+export type SentinelXGameName =
+	| 'bendera'
+	| 'caklontong'
+	| 'family100'
+	| 'hewan'
+	| 'pemain-bola'
+	| 'tebakgambar'
+	| 'tebakkalimat'
+	| 'tebakkata'
+	| 'tebaklagu'
+	| 'tebaklirik'
+
+export type SentinelXNewsPortal =
+	| 'antara'
+	| 'cnn'
+	| 'cnbc'
+	| 'jpnn'
+	| 'kumparan'
+	| 'merdeka'
+	| 'okezone'
+	| 'republika'
+	| 'sindonews'
+	| 'suara'
+	| 'tempo'
+	| 'tribun'
+
+export type SentinelXRandomMediaCategory =
+	| 'aesthetic'
+	| 'anime'
+	| 'cecan'
+	| 'china'
+	| 'cogan'
+	| 'cosplay'
+	| 'darkjoke'
+	| 'hacker'
+	| 'kucing'
+	| 'memeindo'
+	| 'memeworld'
+	| 'motivasi'
+	| 'profil'
+	| 'pubg'
+	| 'thailand'
+	| 'vietnam'
+	| 'walhp'
+
+export type SentinelXRandomQuoteCategory =
+	| 'animequotes'
+	| 'bucinquote'
+	| 'dilanquote'
+	| 'faktaunik'
+	| 'jawaquote'
+	| 'jokes'
+	| 'katasenja'
+	| 'meme'
+	| 'pantun'
+	| 'randomquote'
+
+export type SentinelXSoundVoice = 'en-US' | 'es-ES' | 'fr-FR' | 'id-ID' | 'ja-JP' | 'textanime' | 'tr-TR' | 'vi-VN'
+
+export type SentinelXTextManipOp =
+	'base64dec' | 'base64enc' | 'decbinary' | 'dechex' | 'decmorse' | 'encbinary' | 'enchex' | 'encmorse' | 'hash'
+
+export type SentinelXTextProSingleEffect =
+	| '3dbox'
+	| 'blackpink'
+	| 'boom'
+	| 'gaming'
+	| 'magma'
+	| 'matrix'
+	| 'metal'
+	| 'neon'
+	| 'shadow'
+	| 'signature'
+	| 'sliced'
+	| 'snow'
+	| 'winter'
+	| 'wolf'
+
+export type SentinelXAiModel = 'ai' | 'claude-sonnet' | 'gpt-5.5' | 'gpt-nano' | 'math' | 'simi'
+
+export type SentinelXPluginCategory = 'maker' | 'tools' | 'downloader' | 'ai' | 'info' | 'islami' | 'games'
+
+export type SentinelXApiErrorDetails = {
+	statusCode: number
+	code?: number
+	reason?: string
+	quotaRefunded?: boolean
+	endpoint?: string
+	raw?: unknown
+}
+
+/**
+ * Structured error returned by SentinelX Tools REST endpoints (`400`, `401`, `403`, `404`, `429`, `502`).
+ */
+export class SentinelXApiError extends Error {
+	readonly statusCode: number
+	readonly code?: number
+	readonly reason?: string
+	readonly quotaRefunded: boolean
+	readonly endpoint?: string
+	readonly raw?: unknown
+
+	constructor(message: string, details: SentinelXApiErrorDetails) {
+		super(message)
+		this.name = 'SentinelXApiError'
+		this.statusCode = details.statusCode
+		this.code = details.code
+		this.reason = details.reason
+		this.quotaRefunded = Boolean(details.quotaRefunded)
+		this.endpoint = details.endpoint
+		this.raw = details.raw
+	}
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null
+
+const hasOwn = (obj: Record<string, unknown>, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key)
+
+const asNonEmptyString = (value: unknown): string | undefined => {
+	if (typeof value !== 'string') {
+		return undefined
+	}
+
+	const trimmed = value.trim()
+	return trimmed.length > 0 ? trimmed : undefined
+}
+
+const normalizeOrigin = (raw: string | undefined): URL => {
+	const candidate = (raw ?? DEFAULT_SENTINELX_ORIGIN).trim().replace(/\/+$/, '')
+	const parsed = new URL(candidate)
+	if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+		throw new SentinelXApiError(`Unsupported SentinelX baseUrl protocol "${parsed.protocol}"`, { statusCode: 400 })
+	}
+
+	return parsed
+}
+
+const normalizeToolPath = (rawPath: string): string => {
+	const cleaned = rawPath.trim().replace(/^\/+/, '')
+	if (!cleaned) {
+		throw new SentinelXApiError('SentinelX endpoint path cannot be empty', { statusCode: 400 })
+	}
+
+	if (cleaned.includes('..') || cleaned.includes('\\') || /^https?:\/\//i.test(cleaned)) {
+		throw new SentinelXApiError(`Invalid SentinelX endpoint path "${rawPath}"`, { statusCode: 400 })
+	}
+
+	return cleaned
+}
+
+const sleepWithAbort = (ms: number, signal?: AbortSignal): Promise<void> => {
+	if (ms <= 0) {
+		return Promise.resolve()
+	}
+
+	return new Promise((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(new SentinelXApiError('SentinelX request aborted', { statusCode: 499 }))
+			return
+		}
+
+		const onAbort = () => {
+			clearTimeout(timer)
+			reject(new SentinelXApiError('SentinelX request aborted', { statusCode: 499 }))
+		}
+
+		const timer = setTimeout(() => {
+			signal?.removeEventListener('abort', onAbort)
+			resolve()
+		}, ms)
+
+		signal?.addEventListener('abort', onAbort, { once: true })
+	})
+}
+
+const extractUrlAndMime = (data: unknown, raw: Record<string, unknown>): { url?: string; mime?: string } => {
+	if (isRecord(data)) {
+		const url = asNonEmptyString(data.url) ?? asNonEmptyString(data.link) ?? asNonEmptyString(data.download)
+		const mime = asNonEmptyString(data.mime) ?? asNonEmptyString(data.mimetype)
+		if (url || mime) {
+			return { url, mime }
+		}
+	}
+
+	return {
+		url: asNonEmptyString(raw.url),
+		mime: asNonEmptyString(raw.mime)
+	}
+}
+
+const extractQuotaRefunded = (json: Record<string, unknown>): boolean => {
+	if (json.quota_refunded === true) {
+		return true
+	}
+
+	return isRecord(json.data) && json.data.quota_refunded === true
+}
+
+const extractErrorMessage = (json: Record<string, unknown>, fallback: string): string => {
+	return asNonEmptyString(json.message) ?? asNonEmptyString(json.error) ?? fallback
+}
+
+const extractTextReply = (data: unknown): string => {
+	if (typeof data === 'string') {
+		return data.trim()
+	}
+
+	if (isRecord(data)) {
+		const keys = ['reply', 'result', 'response', 'text', 'answer', 'message', 'output', 'content']
+		for (const key of keys) {
+			const candidate = asNonEmptyString(data[key])
+			if (candidate) {
+				return candidate
+			}
+		}
+
+		if (isRecord(data.result)) {
+			const nested = extractTextReply(data.result)
+			if (nested) {
+				return nested
+			}
+		}
+	}
+
+	return typeof data === 'undefined' || data === null ? '' : JSON.stringify(data, null, 2)
+}
+
+const readBoundedBuffer = async (res: Response, maxBytes: number): Promise<Buffer> => {
+	const contentLength = Number(res.headers.get('content-length') ?? 0)
+	if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+		throw new SentinelXApiError(`Response exceeds maxResponseBytes limit (${maxBytes})`, { statusCode: 413 })
+	}
+
+	if (!res.body) {
+		const arr = new Uint8Array(await res.arrayBuffer())
+		if (arr.byteLength > maxBytes) {
+			throw new SentinelXApiError(`Response exceeds maxResponseBytes limit (${maxBytes})`, { statusCode: 413 })
+		}
+
+		return Buffer.from(arr)
+	}
+
+	const reader = res.body.getReader()
+	const chunks: Uint8Array[] = []
+	let total = 0
+
+	try {
+		while (true) {
+			const { done, value } = await reader.read()
+			if (done) {
+				break
+			}
+
+			if (!value) {
+				continue
+			}
+
+			total += value.byteLength
+			if (total > maxBytes) {
+				await reader.cancel().catch(() => {})
+				throw new SentinelXApiError(`Response exceeds maxResponseBytes limit (${maxBytes})`, { statusCode: 413 })
+			}
+
+			chunks.push(value)
+		}
+	} finally {
+		reader.releaseLock()
+	}
+
+	return Buffer.concat(chunks.map(c => Buffer.from(c.buffer, c.byteOffset, c.byteLength)))
+}
+
+const cleanParams = (params?: Record<string, unknown>): Record<string, unknown> => {
+	const out: Record<string, unknown> = {}
+	if (!params) {
+		return out
+	}
+
+	for (const [k, v] of Object.entries(params)) {
+		if (v !== undefined && v !== null) {
+			out[k] = v
+		}
+	}
+
+	return out
+}
+
+const parseJsonPayload = async (res: Response, endpoint: string): Promise<Record<string, unknown>> => {
+	const text = await res.text()
+	if (!text) {
+		return {}
+	}
+
+	try {
+		const parsed: unknown = JSON.parse(text)
+		return isRecord(parsed) ? parsed : { data: parsed }
+	} catch {
+		if (!res.ok) {
+			throw new SentinelXApiError(text.slice(0, 300) || `HTTP ${res.status}`, {
+				statusCode: res.status,
+				endpoint,
+				raw: text
+			})
+		}
+
+		return { status: true, data: text }
+	}
+}
+
+/**
+ * Zero-dependency opt-in SDK client for the SentinelX Tools ecosystem (`https://tools.sentinelx.me`).
+ * Supports Developer API (`/api/v1`), Free API (`/api/v1/free`), Account Management API (`/api/account/v1`),
+ * automatic multipart Buffer uploads (`/upload`), and transparent async `202` `/job-status` polling.
+ */
+export class WiersectSentinelXClient {
+	readonly origin: string
+	readonly originUrl: URL
+	readonly tier: SentinelXTier
+	readonly authMode: SentinelXAuthMode
+	readonly toolBaseUrl: string
+	readonly accountBaseUrl: string
+	readonly exposeMcpTools: boolean
+
+	private readonly apiKey?: string
+	private readonly accountKey?: string
+	private readonly cookie?: string
+	private readonly timeoutMs: number
+	private readonly autoPollAsync: boolean
+	private readonly pollIntervalMs: number
+	private readonly maxPollDurationMs: number
+	private readonly maxResponseBytes: number
+	private readonly fetchImpl: typeof fetch
+	private readonly onJobProgress?: (info: SentinelXJobProgress) => void
+
+	constructor(options: SentinelXClientOptions = {}) {
+		this.originUrl = normalizeOrigin(options.baseUrl)
+		this.origin = this.originUrl.toString().replace(/\/+$/, '')
+		this.tier = options.tier ?? 'developer'
+		this.authMode = options.authMode ?? 'header'
+		this.toolBaseUrl = this.tier === 'free' ? `${this.origin}/api/v1/free` : `${this.origin}/api/v1`
+		this.accountBaseUrl = `${this.origin}/api/account/v1`
+		this.apiKey = asNonEmptyString(options.apiKey)
+		this.accountKey = asNonEmptyString(options.accountKey)
+		this.cookie = asNonEmptyString(options.cookie)
+		this.timeoutMs = Math.max(1_000, options.timeoutMs ?? 30_000)
+		this.autoPollAsync = options.autoPollAsync !== false
+		this.pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 2_500)
+		this.maxPollDurationMs = Math.max(1_000, options.maxPollDurationMs ?? 90_000)
+		this.maxResponseBytes = Math.max(1024, options.maxResponseBytes ?? 100 * 1024 * 1024)
+		this.exposeMcpTools = options.exposeMcpTools !== false
+		this.fetchImpl = options.fetchImpl ?? globalThis.fetch
+		this.onJobProgress = options.onJobProgress
+	}
+
+	get hasApiKey(): boolean {
+		return Boolean(this.apiKey)
+	}
+
+	get hasAccountKey(): boolean {
+		return Boolean(this.accountKey)
+	}
+
+	private buildToolAuth(url: URL, headers: Record<string, string>): void {
+		if (this.apiKey) {
+			if (this.authMode === 'query') {
+				url.searchParams.set('apikey', this.apiKey)
+			} else {
+				headers['X-API-Key'] = this.apiKey
+			}
+		}
+
+		if (this.cookie) {
+			headers.Cookie = this.cookie
+		}
+	}
+
+	private async fetchWithTimeout(url: string, init: RequestInit, timeoutOverride?: number): Promise<Response> {
+		const controller = new AbortController()
+		const timeout = Math.max(500, timeoutOverride ?? this.timeoutMs)
+		const externalSignal = init.signal
+		const onExternalAbort = () => controller.abort()
+
+		if (externalSignal) {
+			if (externalSignal.aborted) {
+				controller.abort()
+			} else {
+				externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+			}
+		}
+
+		const timer = setTimeout(() => controller.abort(), timeout)
+		try {
+			return await this.fetchImpl(url, { ...init, signal: controller.signal })
+		} catch (error) {
+			if (controller.signal.aborted) {
+				throw new SentinelXApiError(`SentinelX request timed out or aborted after ${timeout}ms`, {
+					statusCode: 408,
+					endpoint: url
+				})
+			}
+
+			throw error
+		} finally {
+			clearTimeout(timer)
+			externalSignal?.removeEventListener('abort', onExternalAbort)
+		}
+	}
+
+	/**
+	 * Uploads raw binary media (`Buffer`, `Uint8Array`, or `Blob`) to SentinelX private temporary storage
+	 * (`POST /upload`, auto-deleted after 5 minutes, zero quota cost) and returns a temporary URL for `[Upload]` tools.
+	 */
+	async upload(
+		input: Buffer | Uint8Array | Blob,
+		options: SentinelXUploadOptions = {}
+	): Promise<SentinelXUploadResult> {
+		const url = new URL(`${this.toolBaseUrl}/upload`)
+		const headers: Record<string, string> = { Accept: 'application/json' }
+		this.buildToolAuth(url, headers)
+
+		const form = new FormData()
+		const fieldName = options.fieldName ?? 'file'
+
+		if (input instanceof Blob) {
+			const filename = options.filename ?? 'upload.bin'
+			form.append(fieldName, input, filename)
+		} else {
+			const buf = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+			const inspected = inspectMediaBuffer(buf)
+			const mime =
+				options.mimeType ?? (inspected.mimeType !== 'application/octet-stream' ? inspected.mimeType : 'image/png')
+			const ext = inspected.ext !== 'bin' ? inspected.ext : 'png'
+			const filename = options.filename ?? `upload.${ext}`
+			const blob = new Blob([new Uint8Array(buf)], { type: mime })
+			form.append(fieldName, blob, filename)
+		}
+
+		const res = await this.fetchWithTimeout(url.toString(), {
+			method: 'POST',
+			headers,
+			body: form,
+			signal: options.signal
+		})
+		const json = await parseJsonPayload(res, '/upload')
+		if (!res.ok || json.status === false) {
+			throw new SentinelXApiError(extractErrorMessage(json, `SentinelX upload failed (${res.status})`), {
+				statusCode: res.status,
+				code: typeof json.code === 'number' ? json.code : undefined,
+				endpoint: '/upload',
+				raw: json
+			})
+		}
+
+		const dataObj = isRecord(json.data) ? json.data : json
+		const uploadedUrl = asNonEmptyString(dataObj.url) ?? asNonEmptyString(json.url)
+		if (!uploadedUrl) {
+			throw new SentinelXApiError('SentinelX upload response did not include a file URL', {
+				statusCode: 502,
+				endpoint: '/upload',
+				raw: json
+			})
+		}
+
+		return {
+			url: uploadedUrl,
+			fileId: asNonEmptyString(dataObj.file_id) ?? asNonEmptyString(json.file_id),
+			raw: json
+		}
+	}
+
+	/**
+	 * Resolves a URL string, `URL` object, or raw `Buffer`/`Uint8Array` into a URL usable by `[Upload]` tools.
+	 */
+	async resolveMediaUrl(input: SentinelXMediaInput, fieldName = 'file', signal?: AbortSignal): Promise<string> {
+		if (typeof input === 'string') {
+			const trimmed = input.trim()
+			if (!trimmed) {
+				throw new SentinelXApiError('Media URL cannot be empty', { statusCode: 400 })
+			}
+
+			return trimmed
+		}
+
+		if (input instanceof URL) {
+			return input.toString()
+		}
+
+		const uploaded = await this.upload(input, { fieldName, signal })
+		return uploaded.url
+	}
+
+	/**
+	 * Fetches a single status snapshot for an asynchronous SentinelX job (`GET /job-status`).
+	 */
+	async getJobStatus(
+		jobId: string,
+		endpoint: string,
+		signal?: AbortSignal
+	): Promise<{ httpStatus: number; json: Record<string, unknown> }> {
+		const url = new URL(`${this.toolBaseUrl}/job-status`)
+		url.searchParams.set('job_id', jobId)
+		url.searchParams.set('endpoint', endpoint)
+		const headers: Record<string, string> = { Accept: 'application/json' }
+		this.buildToolAuth(url, headers)
+
+		const res = await this.fetchWithTimeout(url.toString(), { method: 'GET', headers, signal })
+		const json = await parseJsonPayload(res, '/job-status')
+		return { httpStatus: res.status, json }
+	}
+
+	/**
+	 * Polls `GET /job-status` until the async SentinelX job completes (`200`) or fails (`502` + auto quota refund).
+	 */
+	async waitForJob<T = unknown>(jobId: string, endpoint: string, signal?: AbortSignal): Promise<SentinelXResponse<T>> {
+		const deadline = Date.now() + this.maxPollDurationMs
+		let attempt = 0
+
+		while (true) {
+			attempt++
+			this.onJobProgress?.({ jobId, endpoint, attempt })
+
+			const { httpStatus, json } = await this.getJobStatus(jobId, endpoint, signal)
+			const statusLabel = asNonEmptyString(json.status)?.toLowerCase()
+			const isPending = httpStatus === 202 || statusLabel === 'pending' || statusLabel === 'processing'
+
+			if (isPending) {
+				if (Date.now() >= deadline) {
+					throw new SentinelXApiError(`SentinelX async job "${jobId}" timed out after ${this.maxPollDurationMs}ms`, {
+						statusCode: 504,
+						endpoint,
+						raw: json
+					})
+				}
+
+				const remaining = Math.max(10, Math.min(this.pollIntervalMs, deadline - Date.now()))
+				await sleepWithAbort(remaining, signal)
+				continue
+			}
+
+			if (httpStatus >= 400 || json.status === false) {
+				throw new SentinelXApiError(extractErrorMessage(json, `SentinelX async job failed (${httpStatus})`), {
+					statusCode: httpStatus,
+					code: typeof json.code === 'number' ? json.code : undefined,
+					reason: asNonEmptyString(json.reason),
+					quotaRefunded: extractQuotaRefunded(json),
+					endpoint,
+					raw: json
+				})
+			}
+
+			const payload = isRecord(json.data) && hasOwn(json.data, 'result') ? json.data.result : json.data
+			const { url, mime } = extractUrlAndMime(payload, json)
+			return {
+				status: true,
+				data: payload as T,
+				url,
+				mime,
+				jobId,
+				raw: json
+			}
+		}
+	}
+
+	/**
+	 * Generic escape-hatch executor for any SentinelX Tool API endpoint (all 230 documented endpoints + future additions).
+	 * Automatically handles async `202` `/job-status` polling when `autoPollAsync` is enabled.
+	 */
+	async invoke<T = unknown>(
+		method: 'GET' | 'POST',
+		path: string,
+		params?: Record<string, unknown>,
+		opts: SentinelXInvokeOptions = {}
+	): Promise<SentinelXResponse<T>> {
+		const normalized = normalizeToolPath(path)
+		const url = new URL(`${this.toolBaseUrl}/${normalized}`)
+		const headers: Record<string, string> = { Accept: 'application/json' }
+		this.buildToolAuth(url, headers)
+
+		const cleaned = cleanParams(params)
+		const init: RequestInit = { method, headers, signal: opts.signal }
+
+		if (method === 'GET') {
+			for (const [key, value] of Object.entries(cleaned)) {
+				url.searchParams.set(key, String(value))
+			}
+		} else {
+			headers['Content-Type'] = 'application/json'
+			init.body = JSON.stringify(cleaned)
+		}
+
+		const res = await this.fetchWithTimeout(url.toString(), init, opts.timeoutMs)
+		const json = await parseJsonPayload(res, `/${normalized}`)
+
+		const jobId =
+			asNonEmptyString(json.job_id) ?? (isRecord(json.data) ? asNonEmptyString(json.data.job_id) : undefined)
+		const isAsync = res.status === 202 || (json.type === 'async' && Boolean(jobId))
+
+		if (isAsync && jobId) {
+			const jobEndpoint =
+				asNonEmptyString(json.endpoint) ??
+				(isRecord(json.data) ? asNonEmptyString(json.data.endpoint) : undefined) ??
+				`/api/${normalized}`
+			if (opts.autoPoll ?? this.autoPollAsync) {
+				return this.waitForJob<T>(jobId, jobEndpoint, opts.signal)
+			}
+
+			return {
+				status: true,
+				data: json as T,
+				jobId,
+				raw: json
+			}
+		}
+
+		if (!res.ok || json.status === false) {
+			throw new SentinelXApiError(extractErrorMessage(json, `SentinelX request failed (${res.status})`), {
+				statusCode: res.status,
+				code: typeof json.code === 'number' ? json.code : undefined,
+				reason: asNonEmptyString(json.reason),
+				quotaRefunded: extractQuotaRefunded(json),
+				endpoint: `/${normalized}`,
+				raw: json
+			})
+		}
+
+		const payload = hasOwn(json, 'data') ? json.data : json
+		const { url: mediaUrl, mime } = extractUrlAndMime(payload, json)
+		return {
+			status: true,
+			data: payload as T,
+			url: mediaUrl,
+			mime,
+			raw: json
+		}
+	}
+
+	/**
+	 * Downloads a SentinelX presigned result `/file/{filename}` URL (or any result object containing `.url`) into a `Buffer`.
+	 * Only attaches `X-API-Key` when the URL matches the configured SentinelX origin so credentials never leak cross-origin.
+	 */
+	async downloadResult(
+		resultOrUrl: string | URL | { url?: string; data?: unknown },
+		signal?: AbortSignal
+	): Promise<SentinelXDownloadResult> {
+		let targetUrl: string | undefined
+		if (typeof resultOrUrl === 'string') {
+			targetUrl = resultOrUrl.trim()
+		} else if (resultOrUrl instanceof URL) {
+			targetUrl = resultOrUrl.toString()
+		} else if (isRecord(resultOrUrl)) {
+			targetUrl =
+				asNonEmptyString(resultOrUrl.url) ??
+				(isRecord(resultOrUrl.data) ? asNonEmptyString(resultOrUrl.data.url) : undefined)
+		}
+
+		if (!targetUrl) {
+			throw new SentinelXApiError('No downloadable media URL present in SentinelX result', { statusCode: 400 })
+		}
+
+		const parsed = new URL(targetUrl)
+		if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+			throw new SentinelXApiError(`Refusing non-HTTP media URL protocol "${parsed.protocol}"`, { statusCode: 400 })
+		}
+
+		const headers: Record<string, string> = {}
+		if (parsed.origin === this.originUrl.origin) {
+			if (this.apiKey && !parsed.searchParams.has('s')) {
+				headers['X-API-Key'] = this.apiKey
+			}
+
+			if (this.cookie) {
+				headers.Cookie = this.cookie
+			}
+		}
+
+		const res = await this.fetchWithTimeout(parsed.toString(), { method: 'GET', headers, signal })
+		if (!res.ok) {
+			throw new SentinelXApiError(`Failed to download SentinelX result (${res.status})`, {
+				statusCode: res.status,
+				endpoint: parsed.pathname
+			})
+		}
+
+		const buffer = await readBoundedBuffer(res, this.maxResponseBytes)
+		const headerMime = res.headers.get('content-type')?.split(';')[0]?.trim()
+		const inspected = inspectMediaBuffer(buffer)
+		const mimeType = headerMime && headerMime !== 'application/octet-stream' ? headerMime : inspected.mimeType
+		return { buffer, mimeType, url: parsed.toString() }
+	}
+
+	private async invokeAccount<T = unknown>(
+		method: 'GET' | 'POST' | 'DELETE',
+		path: string,
+		body?: Record<string, unknown>,
+		signal?: AbortSignal
+	): Promise<SentinelXResponse<T>> {
+		if (!this.accountKey) {
+			throw new SentinelXApiError(
+				'Missing SentinelX Account API token (accountKey: "sxa_..."). Provide accountKey in createSentinelXClient().',
+				{ statusCode: 401, reason: 'missing_token', endpoint: path }
+			)
+		}
+
+		const normalized = normalizeToolPath(path)
+		const url = new URL(`${this.accountBaseUrl}/${normalized}`)
+		const headers: Record<string, string> = {
+			Accept: 'application/json',
+			'X-Account-Key': this.accountKey
+		}
+
+		const init: RequestInit = { method, headers, signal }
+		if (body && method !== 'GET') {
+			headers['Content-Type'] = 'application/json'
+			init.body = JSON.stringify(cleanParams(body))
+		}
+
+		const res = await this.fetchWithTimeout(url.toString(), init)
+		const json = await parseJsonPayload(res, `/account/${normalized}`)
+		if (!res.ok || json.status === false) {
+			throw new SentinelXApiError(extractErrorMessage(json, `SentinelX Account API failed (${res.status})`), {
+				statusCode: res.status,
+				code: typeof json.code === 'number' ? json.code : undefined,
+				reason: asNonEmptyString(json.reason),
+				endpoint: `/account/${normalized}`,
+				raw: json
+			})
+		}
+
+		const payload = hasOwn(json, 'data') ? json.data : json
+		return { status: true, data: payload as T, raw: json }
+	}
+
+	/** Fetches account profile and remaining Developer/Free API quota (`GET /me`). */
+	getMe(opts?: SentinelXInvokeOptions): Promise<SentinelXResponse<Record<string, unknown>>> {
+		return this.invoke<Record<string, unknown>>('GET', 'me', undefined, opts)
+	}
+
+	/** Fetches the full live catalog of tools, parameters, and quota costs (`GET /tools`). */
+	listTools(opts?: SentinelXInvokeOptions): Promise<SentinelXResponse<unknown>> {
+		return this.invoke<unknown>('GET', 'tools', undefined, opts)
+	}
+
+	/** Category 1: Artificial Intelligence endpoints (`/ai`, `/gpt-5.5`, `/gpt-nano`, `/claude-sonnet`, `/ai-image`, `/math`, `/simi`). */
+	readonly ai = {
+		chat: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'ai', { text }, opts),
+		claudeSonnet: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'claude-sonnet', { text }, opts),
+		gpt55: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'gpt-5.5', { text }, opts),
+		gptNano: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'gpt-nano', { text }, opts),
+		editImage: async (media: SentinelXMediaInput, prompt: string, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('GET', 'ai-image', { url, prompt }, opts)
+		},
+		math: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'math', { text }, opts),
+		simi: (text: string, language?: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'simi', { text, language }, opts)
+	}
+
+	/** Category 2: Social media & streaming downloaders (`/downloader/*`). */
+	readonly downloader = {
+		tiktok: (url: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'downloader/tiktok', { url }, opts),
+		tiktokSlide: (url: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'downloader/tiktok-slide', { url }, opts),
+		instagram: (url: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'downloader/instagram', { url }, opts),
+		instagram2: (url: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'downloader/instagram2', { url }, opts),
+		facebook: (url: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'downloader/facebook', { url }, opts),
+		twitter: (url: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'downloader/twitter', { url }, opts),
+		spotify: (url: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'downloader/spotify', { url }, opts),
+		youtube: (q: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'downloader/youtube', { q }, opts),
+		ytmp4: (url: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'downloader/ytmp4', { url }, opts),
+		ytplay: (url: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'downloader/ytplay', { url }, opts)
+	}
+
+	/** Category 3: WhatsApp sticker, card, meme, and welcome makers (`/maker/*`). */
+	readonly maker = {
+		brat: (text: string, style?: { textColor?: string; bgColor?: string }, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'maker/brat', { text, ...style }, opts),
+		brat2: (text: string, style?: { textColor?: string; bgColor?: string }, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'maker/brat2', { text, ...style }, opts),
+		brat3: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'maker/brat3', { text }, opts),
+		bratvid: (
+			text: string,
+			style?: { delay?: number; textColor?: string; bgColor?: string },
+			opts?: SentinelXInvokeOptions
+		) => this.invoke('GET', 'maker/bratvid', { text, ...style }, opts),
+		attp: (text: string, variant: 1 | 2 | 3 = 1, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', variant === 1 ? 'maker/attp' : `maker/attp${variant}`, { text }, opts),
+		ttp: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'maker/ttp', { text }, opts),
+		carbon: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'maker/carbon', { text }, opts),
+		iqc: (
+			text: string,
+			extra?: { chatTime?: string; reactions?: string; menu?: string },
+			opts?: SentinelXInvokeOptions
+		) => this.invoke('GET', 'maker/iqc', { text, ...extra }, opts),
+		ishihara: (text: string, level?: string | number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'maker/ishihara', { text, level }, opts),
+		jadwalsholat: (kota: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'maker/jadwalsholat', { kota }, opts),
+		nulis: (teks: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'maker/nulis', { teks }, opts),
+		defaultAsset: (kind: 'bg' | 'pp' | 'ppgc', opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `maker/${kind}-default`, undefined, opts),
+		qc: async (
+			params: {
+				name: string
+				text: string
+				pp: SentinelXMediaInput
+				color_name?: string
+				color_text?: string
+				bgColor?: string
+			},
+			opts?: SentinelXInvokeOptions
+		) => {
+			const pp = await this.resolveMediaUrl(params.pp, 'pp', opts?.signal)
+			return this.invoke('POST', 'maker/qc', { ...params, pp }, opts)
+		},
+		smeme: async (
+			ppInput: SentinelXMediaInput,
+			params?: { text?: string; text2?: string; width?: number; height?: number },
+			opts?: SentinelXInvokeOptions
+		) => {
+			const pp = await this.resolveMediaUrl(ppInput, 'pp', opts?.signal)
+			return this.invoke('POST', 'maker/smeme', { ...params, pp }, opts)
+		},
+		stickercircle: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke('POST', 'maker/stickercircle', { url }, opts)
+		},
+		beautiful: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke('POST', 'maker/beautiful', { url }, opts)
+		},
+		blur: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke('POST', 'maker/blur', { url }, opts)
+		},
+		wanted: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke('POST', 'maker/wanted', { url }, opts)
+		},
+		wasted: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke('POST', 'maker/wasted', { url }, opts)
+		},
+		twibbon: async (media: SentinelXMediaInput, type: string | number, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke('POST', 'maker/twibbon', { url, type }, opts)
+		},
+		welcome: async (
+			params: { name: string; pp: SentinelXMediaInput; bg?: SentinelXMediaInput },
+			opts?: SentinelXInvokeOptions
+		) => {
+			const pp = await this.resolveMediaUrl(params.pp, 'pp', opts?.signal)
+			const bg = params.bg ? await this.resolveMediaUrl(params.bg, 'bg', opts?.signal) : undefined
+			return this.invoke('POST', 'maker/welcome', { name: params.name, pp, bg }, opts)
+		},
+		goodbye: async (
+			params: { name: string; pp: SentinelXMediaInput; bg?: SentinelXMediaInput },
+			opts?: SentinelXInvokeOptions
+		) => {
+			const pp = await this.resolveMediaUrl(params.pp, 'pp', opts?.signal)
+			const bg = params.bg ? await this.resolveMediaUrl(params.bg, 'bg', opts?.signal) : undefined
+			return this.invoke('POST', 'maker/goodbye', { name: params.name, pp, bg }, opts)
+		},
+		welcomeVariant: async (
+			variant: 1 | 2 | 3 | 4 | 5 | 6 | 7,
+			params: Record<string, unknown> & {
+				pp: SentinelXMediaInput
+				ppgc?: SentinelXMediaInput
+				bg?: SentinelXMediaInput
+			},
+			opts?: SentinelXInvokeOptions
+		) => {
+			const pp = await this.resolveMediaUrl(params.pp, 'pp', opts?.signal)
+			const ppgc = params.ppgc ? await this.resolveMediaUrl(params.ppgc, 'ppgc', opts?.signal) : undefined
+			const bg = params.bg ? await this.resolveMediaUrl(params.bg, 'bg', opts?.signal) : undefined
+			return this.invoke('POST', `maker/welcome${variant}`, { ...params, pp, ppgc, bg }, opts)
+		},
+		profile: async (
+			variant: 1 | 2 | 3 | 4,
+			params: Record<string, unknown> & { pp: SentinelXMediaInput },
+			opts?: SentinelXInvokeOptions
+		) => {
+			const pp = await this.resolveMediaUrl(params.pp, 'pp', opts?.signal)
+			const path = variant === 1 ? 'maker/profile' : `maker/profile${variant}`
+			return this.invoke('POST', path, { ...params, pp }, opts)
+		},
+		ulartangga: async (ppInput: SentinelXMediaInput, positions: string, opts?: SentinelXInvokeOptions) => {
+			const pp = await this.resolveMediaUrl(ppInput, 'pp', opts?.signal)
+			return this.invoke('POST', 'maker/ulartangga', { pp, positions }, opts)
+		}
+	}
+
+	/** Category 4: Image enhancement, background removal, screenshot, translation & utility tools (`/tools/*`, `/ssweb`, `/translate/*`, `/tts`). */
+	readonly tools = {
+		remini: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/remini', { url }, opts)
+		},
+		removebg: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/removebg', { url }, opts)
+		},
+		ssweb: (url: string, extra?: { width?: number; height?: number; full?: boolean }, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'ssweb', { url, ...extra }, opts),
+		colorize: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/colorize', { url }, opts)
+		},
+		dehaze: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/dehaze', { url }, opts)
+		},
+		blur: async (media: SentinelXMediaInput, sigma = 5, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/blur', { url, sigma }, opts)
+		},
+		grayscale: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/grayscale', { url }, opts)
+		},
+		crop: async (
+			media: SentinelXMediaInput,
+			box: { width: number; height: number; left: number; top: number },
+			opts?: SentinelXInvokeOptions
+		) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/crop', { url, ...box }, opts)
+		},
+		resize: async (
+			media: SentinelXMediaInput,
+			size: { width: number; height: number },
+			opts?: SentinelXInvokeOptions
+		) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/resize', { url, ...size }, opts)
+		},
+		imageRecognition: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/imagerecognition', { url }, opts)
+		},
+		negro: async (media: SentinelXMediaInput, filter?: string, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'tools/negro', { url, filter }, opts)
+		},
+		translateEnId: (text: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'translate/en-id', { text }, opts),
+		translateIdEn: (text: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'translate/id-en', { text }, opts),
+		tts: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'tts', { text }, opts),
+		qr: (text: string, size?: number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'tools/qr', { text, size }, opts),
+		ipLookup: (ip?: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'tools/iplookup', { ip }, opts),
+		timestamp: (value?: string | number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'tools/timestamp', { value }, opts),
+		validateEmail: (email: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'tools/email-validator', { email }, opts),
+		validatePhone: (phone: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'tools/phone-validator', { phone }, opts),
+		bmi: (weight: number, height: number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'tools/bmi', { weight, height }, opts)
+	}
+
+	/** Category 5: Format converters & OCR (`/convert/*`). */
+	readonly convert = {
+		ocr: async (media: SentinelXMediaInput, language?: string, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'convert/ocr', { url, language }, opts)
+		},
+		videoToMp3: (url: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'convert/videotomp3', { url }, opts),
+		webpToVideo: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke('POST', 'convert/webptovideo', { url }, opts)
+		},
+		gifToImage: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke('POST', 'convert/giftoimage', { url }, opts)
+		},
+		imageConvert: async (media: SentinelXMediaInput, targetFormat: string, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'convert/imageconvert', { url, targetFormat }, opts)
+		},
+		addWatermark: async (media: SentinelXMediaInput, text: string, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'convert/addwatermark', { url, text }, opts)
+		},
+		normalize: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			return this.invoke('POST', 'convert/normalize', { url }, opts)
+		}
+	}
+
+	/** Category 6: Trivia & interactive chat games (`/game/*`, `/random/dice`, `/random/coinflip`). */
+	readonly games = {
+		play: (game: SentinelXGameName, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `game/${game}`, undefined, opts),
+		kodam: (nama?: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'game/kodam', { nama }, opts),
+		dice: (sides?: number, count?: number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'random/dice', { sides, count }, opts),
+		coinflip: (count?: number, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'random/coinflip', { count }, opts)
+	}
+
+	/** Category 7: Islamic prayer times, Quran surahs, prayers, hadits & azan audio. */
+	readonly islami = {
+		jadwalSholat: (kota: string, monthly = false, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', monthly ? 'jadwalsholat2' : 'jadwalsholat', { kota }, opts),
+		doaAll: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'doa', undefined, opts),
+		doaById: (id: number | string, opts?: SentinelXInvokeOptions) => this.invoke('GET', `doa/${id}`, undefined, opts),
+		doaRandom: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'doa/random', undefined, opts),
+		hadits: (q?: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'hadits', { q }, opts),
+		zikir: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'islami/zikir', undefined, opts),
+		surahAll: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'surah', undefined, opts),
+		surahById: (id: number | string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `surah/${id}`, undefined, opts),
+		surahRandom: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'surah/random', undefined, opts),
+		soundAzan: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'sound-azan', undefined, opts)
+	}
+
+	/** Category 8: BMKG earthquake, weather & KBBI dictionary (`/information/*`). */
+	readonly info = {
+		autoGempa: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'information/autogempa', undefined, opts),
+		gempaDirasakan: (opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'information/gempadirasakan', undefined, opts),
+		gempaTerkini: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'information/gempaterkini', undefined, opts),
+		cuaca: (id: string, kota?: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'information/cuaca', { id, kota }, opts),
+		kbbi: (q: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'information/kbbi', { q }, opts)
+	}
+
+	/** Category 9: Indonesian news portals (`/news/*`). */
+	readonly news = {
+		latest: (portal: SentinelXNewsPortal, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `news/${portal}`, undefined, opts)
+	}
+
+	/** Category 10: Social, game ID, IP & WhatsApp profile lookups (`/stalker/*`). */
+	readonly stalker = {
+		instagram: (username: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'stalker/instagram', { username }, opts),
+		tiktok: (username: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'stalker/tiktok', { username }, opts),
+		telegram: (username: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'stalker/telegram-info', { username }, opts),
+		whatsappBusiness: (number: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'stalker/whatsapp-busines-info', { number }, opts),
+		whatsappGroup: (url: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'stalker/whatsapp-group', { url }, opts),
+		mobileLegends: (userId: string, server: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'stalker/ml', { user_id: userId, server }, opts),
+		freeFire: (userId: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'stalker/ff', { user_id: userId }, opts),
+		pubgMobile: (userId: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'stalker/pubg-mobile', { user_id: userId }, opts),
+		codMobile: (userId: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'stalker/cod-mobile', { user_id: userId }, opts),
+		ip: (ip: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'stalker/ip', { ip }, opts)
+	}
+
+	/** Category 11: Media & music search (`/search/*`). */
+	readonly search = {
+		pinterest: (text: string, limit?: number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'search/pinterest', { text, limit }, opts),
+		unsplash: (text: string, limit?: number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'search/unsplash', { text, limit }, opts),
+		pixabay: (text: string, limit?: number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'search/pixabay', { text, limit }, opts),
+		spotify: (url: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'search/spotify', { url }, opts),
+		songs: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'search/getsongs', { text }, opts),
+		songDetail: (path: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'search/getsong_detail', { path }, opts)
+	}
+
+	/** Category 12: Indonesian Primbon utilities (`/primbon/*`). */
+	readonly primbon = {
+		artiNama: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'primbon/artinama', { text }, opts),
+		jodoh: (name1: string, name2: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'primbon/jodoh', { name1, name2 }, opts),
+		ramalanJodoh: (params: { tgl: string; tgl2: string; name: string; name2: string }, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'primbon/ramalanjodoh', params, opts),
+		kecocokanNama: (tgl: string, name: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'primbon/kecocokannama', { tgl, name }, opts),
+		tafsirMimpi: (text: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'primbon/tafsirmimpi', { text }, opts),
+		hariBaik: (tgl: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'primbon/haribaik', { tgl }, opts),
+		hariLarangan: (tgl: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'primbon/harilarangan', { tgl }, opts),
+		rejekiWeton: (tgl: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'primbon/rejekiweton', { tgl }, opts),
+		tanggalJadi: (tgl: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'primbon/tanggaljadi', { tgl }, opts)
+	}
+
+	/** Category 13: Random media, quotes & generators (`/random/*`). */
+	readonly random = {
+		media: (category: SentinelXRandomMediaCategory, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `random/${category}`, undefined, opts),
+		quote: (category: SentinelXRandomQuoteCategory, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `random/${category}`, undefined, opts),
+		uuid: (count?: number, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'random/uuid', { count }, opts),
+		password: (length?: number, symbols?: boolean, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'random/password', { length, symbols }, opts),
+		token: (bytes?: number, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'random/token', { bytes }, opts),
+		color: (count?: number, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'random/color', { count }, opts)
+	}
+
+	/** Category 14: Anime media (`/anime`, `/husbando`, `/random_anime`). */
+	readonly anime = {
+		picture: (method: string, type?: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'anime', { method, type }, opts),
+		husbando: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'husbando', undefined, opts),
+		random: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'random_anime', undefined, opts)
+	}
+
+	/** Category 15: Multi-language Text-to-Voice (`/sound/*`). */
+	readonly sound = {
+		speak: (voice: SentinelXSoundVoice, text: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `sound/${voice}`, { text }, opts)
+	}
+
+	/** Category 16: Text manipulation, encoding & hashing (`/text/*`, `/text-manipulation/*`). */
+	readonly text = {
+		base64Encode: (text: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'text/base64encode', { text }, opts),
+		base64Decode: (text: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'text/base64decode', { text }, opts),
+		hash: (text: string, algo = 'sha256', opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'text/hash', { text, algo }, opts),
+		slug: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'text/slug', { text }, opts),
+		lorem: (paragraphs?: number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'text/lorem', { paragraphs }, opts),
+		urlEncode: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'text/urlencode', { text }, opts),
+		urlDecode: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'text/urldecode', { text }, opts),
+		manipulate: (op: SentinelXTextManipOp, text: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `text-manipulation/${op}`, { text }, opts),
+		passwordGenerator: (text: string, length: number, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'text-manipulation/password_generator', { text, length }, opts)
+	}
+
+	/** Category 17: TextPro stylized logo generators (`/textpro/*`). */
+	readonly textpro = {
+		single: (effect: SentinelXTextProSingleEffect, text: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `textpro/${effect}`, { text }, opts),
+		dual: (effect: 'marvel' | 'pornhub', text1: string, text2: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', `textpro/${effect}`, { text1, text2 }, opts),
+		valentine: (text: string, orientasi?: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'textpro/valentine', { text, orientasi }, opts)
+	}
+
+	/** Category 18: Database lookup endpoints (`/database/*`). */
+	readonly database = {
+		checkBlacklist: (number: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'database/blacklist', { number }, opts),
+		cekNik: (nik: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'database/ceknik', { nik }, opts),
+		wilayah: (provid?: string, kode?: string, opts?: SentinelXInvokeOptions) =>
+			this.invoke('GET', 'database/wilayah', { provid, kode }, opts),
+		grubBot: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'database/grubbot', undefined, opts),
+		mediaLinks: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'database/media-links', undefined, opts),
+		tutorial: (opts?: SentinelXInvokeOptions) => this.invoke('GET', 'database/tutorial', undefined, opts)
+	}
+
+	/** Scoped Account Management API (`/api/account/v1`, requires `accountKey: 'sxa_...'`). */
+	readonly account = {
+		getProfile: (signal?: AbortSignal) => this.invokeAccount<Record<string, unknown>>('GET', 'me', undefined, signal),
+		getQuota: (signal?: AbortSignal) => this.invokeAccount<Record<string, unknown>>('GET', 'quota', undefined, signal),
+		listPackages: (signal?: AbortSignal) => this.invokeAccount<unknown>('GET', 'packages', undefined, signal),
+		purchasePackage: (packageId: number, signal?: AbortSignal) =>
+			this.invokeAccount<Record<string, unknown>>('POST', 'purchase', { package_id: packageId }, signal),
+		listTransactions: (signal?: AbortSignal) => this.invokeAccount<unknown>('GET', 'transactions', undefined, signal),
+		getTransaction: (orderId: string, signal?: AbortSignal) =>
+			this.invokeAccount<Record<string, unknown>>(
+				'GET',
+				`transactions/${encodeURIComponent(orderId)}`,
+				undefined,
+				signal
+			),
+		cancelTransaction: (orderId: string, signal?: AbortSignal) =>
+			this.invokeAccount<Record<string, unknown>>(
+				'POST',
+				`transactions/${encodeURIComponent(orderId)}/cancel`,
+				undefined,
+				signal
+			),
+		getWhitelist: (signal?: AbortSignal) =>
+			this.invokeAccount<Record<string, unknown>>('GET', 'whitelist', undefined, signal),
+		addWhitelistIp: (ip: string, signal?: AbortSignal) =>
+			this.invokeAccount<Record<string, unknown>>('POST', 'whitelist', { ip }, signal),
+		clearWhitelist: (signal?: AbortSignal) =>
+			this.invokeAccount<Record<string, unknown>>('DELETE', 'whitelist', undefined, signal),
+		removeWhitelistIp: (ip: string, signal?: AbortSignal) =>
+			this.invokeAccount<Record<string, unknown>>('DELETE', `whitelist/${encodeURIComponent(ip)}`, undefined, signal),
+		revokeToken: (signal?: AbortSignal) =>
+			this.invokeAccount<Record<string, unknown>>('POST', 'revoke', undefined, signal)
+	}
+}
+
+/**
+ * Creates a standalone opt-in SentinelX Tools client (`https://tools.sentinelx.me`).
+ */
+export const createSentinelXClient = (options?: SentinelXClientOptions): WiersectSentinelXClient =>
+	new WiersectSentinelXClient(options)
+
+export type SentinelXAiProviderOptions = SentinelXClientOptions & {
+	/** Reuse an existing `WiersectSentinelXClient` instance */
+	client?: WiersectSentinelXClient
+	/** SentinelX AI endpoint to invoke (default: `'ai'`) */
+	model?: SentinelXAiModel
+	/** Optional language hint for `model: 'simi'` */
+	language?: string
+}
+
+const formatAiPrompt = (messages: AiMessage[]): string => {
+	const nonSystem = messages.filter(m => m.role !== 'system')
+	const systemText = messages
+		.filter(m => m.role === 'system')
+		.map(m => m.content.trim())
+		.filter(Boolean)
+		.join('\n')
+
+	if (nonSystem.length === 1 && !systemText) {
+		return nonSystem[0]!.content
+	}
+
+	const lines: string[] = []
+	if (systemText) {
+		lines.push(`System: ${systemText}`)
+	}
+
+	for (const msg of nonSystem) {
+		const roleLabel = msg.role === 'assistant' ? 'Assistant' : msg.role === 'tool' ? 'Tool' : 'User'
+		lines.push(`${roleLabel}: ${msg.content}`)
+	}
+
+	return lines.join('\n')
+}
+
+/**
+ * Opt-in `AiCompletionProvider` adapter allowing `WiersectAiAgent` (`@wiersect/wacore/ai`)
+ * to use SentinelX AI endpoints (`/ai`, `/gpt-5.5`, `/gpt-nano`, `/claude-sonnet`, `/math`, `/simi`).
+ */
+export const sentinelxAiProvider = (options: SentinelXAiProviderOptions = {}): AiCompletionProvider => {
+	const sx = options.client ?? createSentinelXClient(options)
+	const model = options.model ?? 'ai'
+
+	return async req => {
+		const prompt = formatAiPrompt(req.messages)
+		const params: Record<string, unknown> = { text: prompt }
+		if (model === 'simi' && options.language) {
+			params.language = options.language
+		}
+
+		const res = await sx.invoke('GET', model, params)
+		return { text: extractTextReply(res.data) }
+	}
+}
+
+export type SentinelXPluginOptions = SentinelXClientOptions & {
+	/** Reuse an existing `WiersectSentinelXClient` (otherwise falls back to `client.sentinelx` or creates one from options) */
+	client?: WiersectSentinelXClient
+	/** Choose which command categories to register (default: all 7 built-in packs) */
+	categories?: SentinelXPluginCategory[]
+	/** Download presigned media URLs to a Buffer before replying (default: `false`, uses URL directly when possible) */
+	downloadMediaAsBuffer?: boolean
+}
+
+const DEFAULT_PLUGIN_CATEGORIES: SentinelXPluginCategory[] = [
+	'maker',
+	'tools',
+	'downloader',
+	'ai',
+	'info',
+	'islami',
+	'games'
+]
+
+const getInputMediaBuffer = async (ctx: RouterContext): Promise<Buffer | undefined> => {
+	if (ctx.isMedia) {
+		return ctx.download()
+	}
+
+	if (ctx.quoted?.isMedia) {
+		return ctx.quoted.download()
+	}
+
+	return undefined
+}
+
+const replyMediaFromResult = async (
+	ctx: RouterContext,
+	sx: WiersectSentinelXClient,
+	res: SentinelXResponse,
+	kind: 'image' | 'video' | 'audio' | 'sticker',
+	caption: string | undefined,
+	downloadAsBuffer: boolean
+): Promise<void> => {
+	const mediaUrl = res.url
+	if (!mediaUrl) {
+		const fallback = extractTextReply(res.data)
+		await ctx.reply(fallback || 'Hasil media tidak tersedia dari SentinelX.')
+		return
+	}
+
+	const source: Buffer | { url: string } = downloadAsBuffer
+		? (await sx.downloadResult(mediaUrl)).buffer
+		: { url: mediaUrl }
+
+	if (kind === 'sticker') {
+		await ctx.reply({ sticker: source })
+		return
+	}
+
+	if (kind === 'video') {
+		await ctx.reply({ video: source, ...(caption ? { caption } : {}) })
+		return
+	}
+
+	if (kind === 'audio') {
+		await ctx.reply({ audio: source, mimetype: res.mime ?? 'audio/mpeg' })
+		return
+	}
+
+	await ctx.reply({ image: source, ...(caption ? { caption } : {}) })
+}
+
+const formatCompactJson = (data: unknown): string => {
+	if (typeof data === 'string') {
+		return data
+	}
+
+	if (isRecord(data)) {
+		const pairs = Object.entries(data)
+			.filter(([, v]) => v !== null && v !== undefined && typeof v !== 'object')
+			.slice(0, 12)
+			.map(([k, v]) => `• *${k}*: ${String(v)}`)
+		if (pairs.length > 0) {
+			return pairs.join('\n')
+		}
+	}
+
+	return JSON.stringify(data, null, 2).slice(0, 3500)
+}
+
+/**
+ * Opt-in `WiersectPlugin` mounting selectable SentinelX Tools bot commands (`!brat`, `!ttp`, `!remini`,
+ * `!removebg`, `!ocr`, `!ssweb`, `!tiktok`, `!ig`, `!ytmp4`, `!sxai`, `!gempa`, `!kbbi`, `!jadwalsholat`,
+ * `!doa`, `!caklontong`, `!tebakkata`) with full teardown support via `client.unregister('wiersect:sentinelx')`.
+ */
+export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectPlugin => {
+	const enabled = new Set<SentinelXPluginCategory>(options.categories ?? DEFAULT_PLUGIN_CATEGORIES)
+	const downloadAsBuffer = Boolean(options.downloadMediaAsBuffer)
+
+	return {
+		name: 'wiersect:sentinelx',
+		version: '4.1.0',
+		setup: client => {
+			if (!client.router) {
+				return
+			}
+
+			const hostWithSx = client as PluginHostClient & { sentinelx?: WiersectSentinelXClient }
+			const sx =
+				options.client ??
+				(options.apiKey || options.baseUrl || options.fetchImpl || options.cookie || options.tier
+					? createSentinelXClient(options)
+					: (hostWithSx.sentinelx ?? createSentinelXClient(options)))
+
+			const registered: string[] = []
+			const addCmd = (
+				name: string,
+				description: string,
+				usage: string,
+				handler: (ctx: RouterContext) => Promise<void>
+			) => {
+				client.router!.command(name, handler, { category: 'SentinelX', description, usage })
+				registered.push(name)
+			}
+
+			if (enabled.has('maker')) {
+				addCmd('brat', 'Buat stiker teks Brat via SentinelX', '!brat <teks>', async ctx => {
+					const text = ctx.argText.trim()
+					if (!text) {
+						await ctx.reply('Gunakan: !brat <teks>')
+						return
+					}
+
+					const res = await sx.maker.brat(text)
+					await replyMediaFromResult(ctx, sx, res, 'image', undefined, downloadAsBuffer)
+				})
+
+				addCmd('ttp', 'Buat gambar teks TTP via SentinelX', '!ttp <teks>', async ctx => {
+					const text = ctx.argText.trim()
+					if (!text) {
+						await ctx.reply('Gunakan: !ttp <teks>')
+						return
+					}
+
+					const res = await sx.maker.ttp(text)
+					await replyMediaFromResult(ctx, sx, res, 'image', undefined, downloadAsBuffer)
+				})
+			}
+
+			if (enabled.has('tools')) {
+				addCmd('remini', 'Tingkatkan kualitas foto HD via SentinelX', 'Reply/kirim foto dengan !remini', async ctx => {
+					const buf = await getInputMediaBuffer(ctx)
+					if (!buf) {
+						await ctx.reply('Kirim atau reply gambar dengan perintah !remini')
+						return
+					}
+
+					const res = await sx.tools.remini(buf)
+					await replyMediaFromResult(ctx, sx, res, 'image', 'HD oleh SentinelX Remini', downloadAsBuffer)
+				})
+
+				addCmd('removebg', 'Hapus background foto via SentinelX', 'Reply/kirim foto dengan !removebg', async ctx => {
+					const buf = await getInputMediaBuffer(ctx)
+					if (!buf) {
+						await ctx.reply('Kirim atau reply gambar dengan perintah !removebg')
+						return
+					}
+
+					const res = await sx.tools.removebg(buf)
+					await replyMediaFromResult(ctx, sx, res, 'image', 'Background dihapus via SentinelX', downloadAsBuffer)
+				})
+
+				addCmd('ocr', 'Ekstrak teks dari gambar via SentinelX', 'Reply/kirim foto dengan !ocr', async ctx => {
+					const buf = await getInputMediaBuffer(ctx)
+					if (!buf) {
+						await ctx.reply('Kirim atau reply gambar dengan perintah !ocr')
+						return
+					}
+
+					const res = await sx.convert.ocr(buf, ctx.argText.trim() || undefined)
+					await ctx.reply(extractTextReply(res.data) || 'Tidak ada teks yang terdeteksi.')
+				})
+
+				addCmd('ssweb', 'Screenshot halaman web via SentinelX', '!ssweb <url>', async ctx => {
+					const target = ctx.argText.trim()
+					if (!target) {
+						await ctx.reply('Gunakan: !ssweb <url>')
+						return
+					}
+
+					const res = await sx.tools.ssweb(target)
+					await replyMediaFromResult(ctx, sx, res, 'image', target, downloadAsBuffer)
+				})
+			}
+
+			if (enabled.has('downloader')) {
+				addCmd('tiktok', 'Download video TikTok via SentinelX', '!tiktok <url>', async ctx => {
+					const target = ctx.argText.trim()
+					if (!target) {
+						await ctx.reply('Gunakan: !tiktok <url>')
+						return
+					}
+
+					const res = await sx.downloader.tiktok(target)
+					await replyMediaFromResult(ctx, sx, res, 'video', 'TikTok via SentinelX', downloadAsBuffer)
+				})
+
+				addCmd('ig', 'Download media Instagram via SentinelX', '!ig <url>', async ctx => {
+					const target = ctx.argText.trim()
+					if (!target) {
+						await ctx.reply('Gunakan: !ig <url>')
+						return
+					}
+
+					const res = await sx.downloader.instagram(target)
+					await replyMediaFromResult(ctx, sx, res, 'video', 'Instagram via SentinelX', downloadAsBuffer)
+				})
+
+				addCmd('ytmp4', 'Download video YouTube MP4 via SentinelX', '!ytmp4 <url>', async ctx => {
+					const target = ctx.argText.trim()
+					if (!target) {
+						await ctx.reply('Gunakan: !ytmp4 <url>')
+						return
+					}
+
+					const res = await sx.downloader.ytmp4(target)
+					await replyMediaFromResult(ctx, sx, res, 'video', 'YouTube MP4 via SentinelX', downloadAsBuffer)
+				})
+			}
+
+			if (enabled.has('ai')) {
+				addCmd('sxai', 'Tanya AI via SentinelX', '!sxai <pertanyaan>', async ctx => {
+					const prompt = ctx.argText.trim()
+					if (!prompt) {
+						await ctx.reply('Gunakan: !sxai <pertanyaan>')
+						return
+					}
+
+					const res = await sx.ai.chat(prompt)
+					await ctx.reply(extractTextReply(res.data) || 'AI tidak mengembalikan jawaban.')
+				})
+			}
+
+			if (enabled.has('info')) {
+				addCmd('gempa', 'Info gempa terbaru BMKG via SentinelX', '!gempa', async ctx => {
+					const res = await sx.info.autoGempa()
+					await ctx.reply(formatCompactJson(res.data))
+				})
+
+				addCmd('kbbi', 'Cari definisi kata KBBI via SentinelX', '!kbbi <kata>', async ctx => {
+					const word = ctx.argText.trim()
+					if (!word) {
+						await ctx.reply('Gunakan: !kbbi <kata>')
+						return
+					}
+
+					const res = await sx.info.kbbi(word)
+					await ctx.reply(formatCompactJson(res.data))
+				})
+			}
+
+			if (enabled.has('islami')) {
+				addCmd('jadwalsholat', 'Jadwal sholat harian via SentinelX', '!jadwalsholat <kota>', async ctx => {
+					const city = ctx.argText.trim()
+					if (!city) {
+						await ctx.reply('Gunakan: !jadwalsholat <kota>')
+						return
+					}
+
+					const res = await sx.islami.jadwalSholat(city)
+					await ctx.reply(formatCompactJson(res.data))
+				})
+
+				addCmd('doa', 'Doa harian acak via SentinelX', '!doa', async ctx => {
+					const res = await sx.islami.doaRandom()
+					await ctx.reply(formatCompactJson(res.data))
+				})
+			}
+
+			if (enabled.has('games')) {
+				addCmd('caklontong', 'Main tebak-tebakan Cak Lontong via SentinelX', '!caklontong', async ctx => {
+					const res = await sx.games.play('caklontong')
+					await ctx.reply(formatCompactJson(res.data))
+				})
+
+				addCmd('tebakkata', 'Main Tebak Kata via SentinelX', '!tebakkata', async ctx => {
+					const res = await sx.games.play('tebakkata')
+					await ctx.reply(formatCompactJson(res.data))
+				})
+			}
+
+			return () => {
+				for (const name of registered) {
+					client.router?.removeCommand(name)
+				}
+			}
+		}
+	}
+}
+
+export type SentinelXMcpSender = (
+	jid: string,
+	content: AnyMessageContent,
+	options?: MiscMessageGenerationOptions
+) => Promise<WAMessage | undefined>
+
+/**
+ * Registers opt-in SentinelX Tools MCP JSON-RPC tools (`wacore_sentinelx_quota`,
+ * `wacore_sentinelx_list_tools`, `wacore_sentinelx_invoke`) on a `WiersectMcpServer`.
+ */
+export const registerSentinelXMcpTools = (
+	mcpServer: WiersectMcpServer,
+	sx: WiersectSentinelXClient,
+	sendMessage?: SentinelXMcpSender
+): void => {
+	mcpServer.registerTool(
+		{
+			name: 'wacore_sentinelx_quota',
+			description: 'Checks remaining SentinelX Tools API quota and account profile.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					useAccountApi: {
+						type: 'boolean',
+						description: 'Use /api/account/v1/quota when accountKey (sxa_...) is configured'
+					}
+				}
+			}
+		},
+		async args => {
+			if (args.useAccountApi && sx.hasAccountKey) {
+				return (await sx.account.getQuota()).data
+			}
+
+			return (await sx.getMe()).data
+		}
+	)
+
+	mcpServer.registerTool(
+		{
+			name: 'wacore_sentinelx_list_tools',
+			description: 'Lists available SentinelX Tools REST endpoints and quota costs.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					category: { type: 'string', description: 'Optional category filter (e.g. maker, downloader, ai, tools)' }
+				}
+			}
+		},
+		async args => {
+			const res = await sx.listTools()
+			const category = asNonEmptyString(args.category)?.toLowerCase()
+			if (!category) {
+				return res.data
+			}
+
+			if (Array.isArray(res.data)) {
+				return res.data.filter(item => isRecord(item) && String(item.category ?? '').toLowerCase() === category)
+			}
+
+			if (isRecord(res.data)) {
+				const matchKey = Object.keys(res.data).find(k => k.toLowerCase() === category)
+				return matchKey ? { [matchKey]: res.data[matchKey] } : {}
+			}
+
+			return res.data
+		}
+	)
+
+	mcpServer.registerTool(
+		{
+			name: 'wacore_sentinelx_invoke',
+			description:
+				'Invokes any SentinelX Tools endpoint (with automatic async 202 polling) and optionally forwards the result to a WhatsApp JID.',
+			inputSchema: {
+				type: 'object',
+				properties: {
+					method: { type: 'string', enum: ['GET', 'POST'], description: 'HTTP method (default: GET)' },
+					path: {
+						type: 'string',
+						description: 'Tool path relative to /api/v1 (e.g. maker/brat, information/autogempa)'
+					},
+					params: { type: 'object', description: 'Query or JSON body parameters' },
+					sendToJid: { type: 'string', description: 'Optional WhatsApp JID to forward the resulting text or media to' }
+				},
+				required: ['path']
+			}
+		},
+		async args => {
+			const method = args.method === 'POST' ? 'POST' : 'GET'
+			const path = asNonEmptyString(args.path)
+			if (!path) {
+				throw new Error('Field "path" is required')
+			}
+
+			const params = isRecord(args.params) ? args.params : undefined
+			const res = await sx.invoke(method, path, params)
+
+			const sendToJid = asNonEmptyString(args.sendToJid)
+			let sentId: string | null = null
+			if (sendToJid && sendMessage) {
+				const content: AnyMessageContent = res.url
+					? res.mime?.startsWith('video/')
+						? { video: { url: res.url } }
+						: res.mime?.startsWith('audio/')
+							? { audio: { url: res.url }, mimetype: res.mime }
+							: { image: { url: res.url } }
+					: { text: extractTextReply(res.data) || formatCompactJson(res.data) }
+				const sent = await sendMessage(sendToJid, content)
+				sentId = sent?.key?.id ?? null
+			}
+
+			return {
+				ok: true,
+				url: res.url ?? null,
+				mime: res.mime ?? null,
+				data: res.data,
+				sentMessageId: sentId
+			}
+		}
+	)
+}

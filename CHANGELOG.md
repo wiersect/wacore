@@ -1,5 +1,23 @@
 # Changelog
 
+## 4.1.0 (2026-12-08)
+
+### 100% Opt-In SentinelX Tools Ecosystem (`@wiersect/wacore/sentinelx` — 45 Subpath Exports)
+
+* **Zero-Dep Opt-In SentinelX Tools SDK (`@wiersect/wacore/sentinelx`)**: Strictly opt-in (zero module-load side effects, zero network calls, and `client.sentinelx === undefined` unless configured) client (`WiersectSentinelXClient`, `createSentinelXClient`) for `https://tools.sentinelx.me`:
+  * Supports **Developer API** (`/api/v1`), **Free API** (`/api/v1/free`), and scoped **Account Management API** (`/api/account/v1` with `X-Account-Key: sxa_...` for profile, quota, packages, purchase, transactions, IP whitelist, and token revocation).
+  * Defaults to `X-API-Key` header auth (with optional `?apikey=` query mode and Free API session cookie), per-request `AbortController` timeouts, and structured `SentinelXApiError` (`statusCode`, `reason`, `quotaRefunded`).
+  * **Automatic Multipart Buffer Upload (`POST /upload`)**: Pass raw `Buffer` / `Uint8Array` (e.g. from `await ctx.download()`) directly into `[Upload]` tools (`remini`, `removebg`, `ocr`, `qc`, `smeme`, `welcome`, `blur`, `colorize`, etc.) with automatic MIME detection via `inspectMediaBuffer`.
+  * **Transparent Async `202` Job Polling (`GET /job-status`)**: Automatically polls long-running async jobs (`tools/remini`, `tools/removebg`, `downloader/ytmp4`, etc.) until `200` completion or `502` failure (surfacing `quotaRefunded`), plus origin-scoped `downloadResult()` enforcing `maxResponseBytes` without leaking credentials cross-origin.
+  * **All 18 Tool Categories + Generic Escape Hatch**: Typed domain namespaces (`ai`, `downloader`, `maker`, `tools`, `convert`, `games`, `islami`, `info`, `news`, `stalker`, `search`, `primbon`, `random`, `anime`, `sound`, `text`, `textpro`, `database`) plus `invoke(method, path, params)` covering all 230 documented endpoints and future additions.
+* **Opt-In Ecosystem Bridges**:
+  * **`sentinelxAiProvider()`**: Adapts SentinelX AI endpoints (`/ai`, `/gpt-5.5`, `/gpt-nano`, `/claude-sonnet`, `/math`, `/simi`) directly into `WiersectAiAgent` (`@wiersect/wacore/ai`).
+  * **`sentinelxPlugin()`**: Selectable bot command pack (`maker`, `tools`, `downloader`, `ai`, `info`, `islami`, `games`) with clean `client.unregister('wiersect:sentinelx')` command teardown.
+  * **Client & MCP Integration**: Optional `WiersectClientConfig.sentinelx` attaches `client.sentinelx` and (when `mcp` is also enabled) registers `wacore_sentinelx_quota`, `wacore_sentinelx_list_tools`, and `wacore_sentinelx_invoke` on `WiersectMcpServer`.
+  * **Opt-In CLI Scaffolder Flag**: `wacore init <dir> [--template ...] --with-sentinelx` adds optional `SENTINELX_API_KEY` environment setup and opt-in plugin registration (default `wacore init` without the flag remains 100% unchanged).
+
+---
+
 ## 4.0.1 (2026-12-07)
 
 ### Comprehensive Security, Protocol, ISO/IEC 18004 QR, Storage, Engine & Build Audit Release

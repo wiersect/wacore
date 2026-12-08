@@ -1,19 +1,20 @@
 # @wiersect/wacore
 
-Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.0.0)** — an end-to-end omnichannel, AI, automation, CRM, RBAC, commerce, media, security, and fleet ecosystem shipping **44 ESM subpath exports**, an official `wacore` CLI binary, and **zero added runtime npm dependencies**.
+Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.1.0)** — an end-to-end omnichannel, AI, automation, CRM, RBAC, commerce, media, security, and fleet ecosystem shipping **45 ESM subpath exports**, an official `wacore` CLI binary, an optional opt-in **SentinelX Tools** SDK (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
 
 > Distributed under the **MIT License**. See [LICENSE](./LICENSE).
 
 ---
 
-## Platform Pillars (v4.0.0 — 44 Modular Subpaths)
+## Platform Pillars (v4.1.0 — 45 Modular Subpaths)
 
 - **Zero-Dep QR Engine & Live Pairing Control Plane (`@wiersect/wacore/qr`, `@wiersect/wacore/dashboard`, `@wiersect/wacore/bridge`)**: Pure-JS ISO 18004 QR encoder (`renderQrTerminal`, `renderQrSvg`, `renderQrPng`), Dark-Mode Web Dashboard (`GET /dashboard`), live `/qr.svg` & `/qr.png`, real-time SSE (`/events`), Outbox DLQ API, Prometheus `/metrics`, `/diagnostics`, and `/mcp`.
 - **RBAC, VIP, Quotas & Content Safety Firewall (`@wiersect/wacore/rbac`, `@wiersect/wacore/guard`)**: 8-tier role hierarchy, wildcard permissions, expiring VIP grants, credit wallets, UTC-daily quotas, LLM prompt-injection firewall, Luhn payment-card/token PII masker, and phishing/APK URL scanner.
 - **CRM Helpdesk Handoff, No-Code JSON Workflows & Campaigns (`@wiersect/wacore/crm`, `@wiersect/wacore/workflows`, `@wiersect/wacore/campaigns`)**: Live-agent ticket routing & bot-pause takeover, SLA/CSAT analytics, JSON-serializable multi-turn DAG chatbot flows, audience tagging, `STOP`/`BERHENTI` opt-out compliance, and spintax A/B broadcasts.
 - **AI Hub, Embedded MCP Server, i18n, Economy & Commerce (`@wiersect/wacore/ai`, `@wiersect/wacore/mcp`, `@wiersect/wacore/i18n`, `@wiersect/wacore/economy`, `@wiersect/wacore/commerce`)**: Zero-dep OpenAI/Groq/DeepSeek/Ollama, Gemini (Text+Vision) & Anthropic providers with sliding memory & tool-calling; native MCP JSON-RPC 2.0 server (`stdio` + HTTP/SSE); phone-prefix multi-language i18n; XP/coins/streaks/trivia engine; shopping cart, receipts & HMAC payment verifier.
 - **Media Inspector, Transcoder, Pure-JS Waveform & vCard 3.0 (`@wiersect/wacore/transcode`, `@wiersect/wacore/media`, `@wiersect/wacore/contacts`, `@wiersect/wacore/interactive`)**: Binary media sniffer & dimension parser (PNG, JPEG, GIF, animated WebP, WAV, Ogg, MP3, MP4, PDF), safe FFmpeg animated WebP sticker & Opus PTT pipeline, pure-JS 64-bar PTT waveform, WebP Sticker EXIF, Albums, Status Mentions, WhatsApp Flows, and vCard 3.0.
-- **9 Session Backends, Encrypted Backup, Durable Outbox, Hot-Reload Loader & 9 Plugins (`@wiersect/wacore/adapters`, `@wiersect/wacore/backup`, `@wiersect/wacore/outbox`, `@wiersect/wacore/loader`, `@wiersect/wacore/plugins`, `@wiersect/wacore/cli`)**: Memory, Folder, SQLite, AES-256-GCM Vault, zero-dep RESP2 Redis, PostgreSQL, MySQL, MongoDB, Edge HTTP KV; gzip+AES-256-GCM cross-backend `WBKP` backups; crash-safe SQLite outbox + circuit breaker; `fs.watch` hot-reload loader; 9 built-in plugins; and `npx wacore` CLI (`init`, `doctor`, `qr`, `vault`, `backup`, `mcp`).
+- **9 Session Backends, Encrypted Backup, Durable Outbox, Hot-Reload Loader & Plugins (`@wiersect/wacore/adapters`, `@wiersect/wacore/backup`, `@wiersect/wacore/outbox`, `@wiersect/wacore/loader`, `@wiersect/wacore/plugins`, `@wiersect/wacore/cli`)**: Memory, Folder, SQLite, AES-256-GCM Vault, zero-dep RESP2 Redis, PostgreSQL, MySQL, MongoDB, Edge HTTP KV; gzip+AES-256-GCM cross-backend `WBKP` backups; crash-safe SQLite outbox + circuit breaker; `fs.watch` hot-reload loader; built-in plugins; and `npx wacore` CLI (`init`, `doctor`, `qr`, `vault`, `backup`, `mcp`).
+- **100% Opt-In SentinelX Tools Ecosystem (`@wiersect/wacore/sentinelx`)**: Strictly opt-in (zero overhead & zero network calls unless explicitly configured) SDK for `https://tools.sentinelx.me` covering all 18 tool categories (230 endpoints), Developer (`/api/v1`) & Free (`/api/v1/free`) tiers, Account API (`/api/account/v1`), automatic multipart `Buffer` uploads (`/upload`), transparent `202` async `/job-status` polling, `sentinelxAiProvider()`, selectable `sentinelxPlugin()`, opt-in MCP tools, and `wacore init --with-sentinelx`.
 
 ---
 
@@ -21,9 +22,9 @@ Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.0.0)** — an 
 
 ```bash
 # Install directly from the GitHub Release tarball (recommended)
-npm install https://github.com/wiersect/wacore/releases/download/v4.0.0/wiersect-wacore-4.0.0.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v4.1.0/wiersect-wacore-4.1.0.tgz
 
-# Scaffold a ready-to-run TypeScript bot + Dockerfile
+# Scaffold a ready-to-run TypeScript bot + Dockerfile (add --with-sentinelx to opt in)
 npx wacore init my-bot --template store-bot
 
 # Check environment, render QR in terminal, or inspect encrypted vault/backup headers
@@ -34,7 +35,7 @@ npx wacore backup inspect ./session.wbkp
 
 ---
 
-## Modular Subpath Exports (44 Entrypoints)
+## Modular Subpath Exports (45 Entrypoints)
 
 | Category | Subpath Imports |
 | --- | --- |
@@ -44,7 +45,7 @@ npx wacore backup inspect ./session.wbkp
 | **Media & Rich UI** | `/interactive`, `/media`, `/transcode`, `/contacts`, `/qr` |
 | **Persistence & Backup** | `/session`, `/vault`, `/redis`, `/adapters`, `/persistence`, `/store`, `/backup` |
 | **Resilience & Ops** | `/outbox`, `/queue`, `/inspector`, `/telemetry`, `/fleet`, `/bridge`, `/dashboard`, `/testing` |
-| **Developer Ecosystem** | `/cli`, `/loader`, `/plugins` |
+| **Developer Ecosystem** | `/cli`, `/loader`, `/plugins`, `/sentinelx` *(opt-in)* |
 
 ---
 

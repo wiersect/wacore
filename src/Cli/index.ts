@@ -42,7 +42,8 @@ const VAULT_IV_BYTES = 12
 const VAULT_TAG_BYTES = 16
 const VAULT_MIN_BYTES = VAULT_HEADER_BYTES + VAULT_IV_BYTES + VAULT_TAG_BYTES
 
-const INIT_USAGE = 'Usage: wacore init <directory> [--template basic|group-admin|store-bot|ai-agent|gateway]'
+const INIT_USAGE =
+	'Usage: wacore init <directory> [--template basic|group-admin|store-bot|ai-agent|gateway] [--with-sentinelx]'
 const DOCTOR_USAGE = 'Usage: wacore doctor [--json]'
 const VAULT_USAGE = 'Usage: wacore vault inspect <file.vault>'
 const BACKUP_USAGE = 'Usage: wacore backup inspect <file.wbkp>'
@@ -63,19 +64,26 @@ const resolveSessionOrStoreTarget = (target: string, cwd: string): string => {
 type ParsedInitArgs = {
 	targetDir?: string
 	template: string
+	withSentinelX: boolean
 	error?: string
 }
 
 const parseInitArgs = (args: string[]): ParsedInitArgs => {
 	let targetDir: string | undefined
 	let template = 'basic'
+	let withSentinelX = false
 
 	for (let i = 0; i < args.length; i++) {
 		const arg = args[i]!
+		if (arg === '--with-sentinelx') {
+			withSentinelX = true
+			continue
+		}
+
 		if (arg === '--template' || arg === '-t') {
 			const next = args[i + 1]
 			if (!next || next.startsWith('-')) {
-				return { template, error: 'Missing value for --template' }
+				return { template, withSentinelX, error: 'Missing value for --template' }
 			}
 
 			template = next
@@ -86,7 +94,7 @@ const parseInitArgs = (args: string[]): ParsedInitArgs => {
 		if (arg.startsWith('--template=')) {
 			const value = arg.slice('--template='.length)
 			if (!value) {
-				return { template, error: 'Missing value for --template' }
+				return { template, withSentinelX, error: 'Missing value for --template' }
 			}
 
 			template = value
@@ -94,13 +102,13 @@ const parseInitArgs = (args: string[]): ParsedInitArgs => {
 		}
 
 		if (arg.startsWith('-')) {
-			return { template, error: `Unknown option "${arg}"` }
+			return { template, withSentinelX, error: `Unknown option "${arg}"` }
 		}
 
 		targetDir ??= arg
 	}
 
-	return { targetDir, template }
+	return { targetDir, template, withSentinelX }
 }
 
 type ParsedMcpArgs = {
@@ -389,14 +397,27 @@ client.router.action('btn_status', async ctx => {
 `
 }
 
+export type ScaffoldProjectOptions = {
+	/** Opt-in: include optional SentinelX Tools (https://tools.sentinelx.me) integration in scaffolded files */
+	withSentinelX?: boolean
+}
+
+const appendSentinelXOptInBlock = (source: string): string => {
+	const importLine = "import { sentinelxPlugin } from '@wiersect/wacore/sentinelx'\n"
+	const registerBlock = `\n// Opt-in SentinelX Tools (https://tools.sentinelx.me) — only active when SENTINELX_API_KEY is set\nif (process.env.SENTINELX_API_KEY) {\n\tawait client.register(\n\t\tsentinelxPlugin({\n\t\t\tapiKey: process.env.SENTINELX_API_KEY,\n\t\t\ttier: process.env.SENTINELX_TIER === 'free' ? 'free' : 'developer'\n\t\t})\n\t)\n}\n`
+	return `${importLine}${source}${registerBlock}`
+}
+
 /**
  * Scaffolds a turnkey TypeScript WhatsApp bot project configured for `@wiersect/wacore`.
  */
 export const scaffoldWiersectProject = async (
 	targetDir: string,
-	template: CliTemplateName = 'basic'
-): Promise<{ directory: string; template: CliTemplateName; files: string[] }> => {
+	template: CliTemplateName = 'basic',
+	options: ScaffoldProjectOptions = {}
+): Promise<{ directory: string; template: CliTemplateName; files: string[]; withSentinelX: boolean }> => {
 	const absDir = resolve(targetDir)
+	const withSentinelX = Boolean(options.withSentinelX)
 	const pkgName =
 		basename(absDir)
 			.toLowerCase()
@@ -448,7 +469,8 @@ export const scaffoldWiersectProject = async (
 		),
 		'.gitignore': 'node_modules/\ndist/\ndata/\n.env\n*.vault\n*.db\n*.db-wal\n*.db-shm\n',
 		'.env.example':
-			'PORT=3000\nBRIDGE_API_KEY=change-me\nVAULT_PASSPHRASE=\nREDIS_URL=\nAI_API_KEY=\nAI_BASE_URL=https://api.openai.com/v1\nAI_MODEL=gpt-4o-mini\n',
+			'PORT=3000\nBRIDGE_API_KEY=change-me\nVAULT_PASSPHRASE=\nREDIS_URL=\nAI_API_KEY=\nAI_BASE_URL=https://api.openai.com/v1\nAI_MODEL=gpt-4o-mini\n' +
+			(withSentinelX ? 'SENTINELX_API_KEY=\nSENTINELX_TIER=developer\n' : ''),
 		Dockerfile: [
 			'FROM node:22-alpine',
 			'WORKDIR /app',
@@ -461,7 +483,9 @@ export const scaffoldWiersectProject = async (
 			'EXPOSE 3000',
 			'CMD ["npm", "start"]'
 		].join('\n'),
-		'src/index.ts': buildTemplateEntrySource(template)
+		'src/index.ts': withSentinelX
+			? appendSentinelXOptInBlock(buildTemplateEntrySource(template))
+			: buildTemplateEntrySource(template)
 	}
 
 	const created: string[] = []
@@ -471,7 +495,7 @@ export const scaffoldWiersectProject = async (
 		created.push(relPath)
 	}
 
-	return { directory: absDir, template, files: created }
+	return { directory: absDir, template, files: created, withSentinelX }
 }
 
 /**
@@ -502,7 +526,9 @@ const printHelp = (out: (msg: string) => void): void => {
 	out('Usage: wacore <command> [options]')
 	out('')
 	out('Commands:')
-	out('  init <dir> [--template basic|group-admin|store-bot|ai-agent|gateway]  Scaffold a new bot project')
+	out(
+		'  init <dir> [--template basic|group-admin|store-bot|ai-agent|gateway] [--with-sentinelx]  Scaffold a new bot project'
+	)
 	out('  doctor [--json]                                                        Check Node, SQLite, sharp & ffmpeg')
 	out('  vault inspect <file.vault>                                             Inspect WVAC vault header metadata')
 	out(
@@ -549,8 +575,12 @@ const runInitCommand = async (
 	}
 
 	try {
-		const res = await scaffoldWiersectProject(resolve(cwd, parsed.targetDir), parsed.template as CliTemplateName)
-		out(`Created @wiersect/wacore (${res.template}) project in ${res.directory}`)
+		const res = await scaffoldWiersectProject(resolve(cwd, parsed.targetDir), parsed.template as CliTemplateName, {
+			withSentinelX: parsed.withSentinelX
+		})
+		out(
+			`Created @wiersect/wacore (${res.template}${res.withSentinelX ? ' + sentinelx' : ''}) project in ${res.directory}`
+		)
 		out(`Files: ${res.files.join(', ')}`)
 		return 0
 	} catch (e) {

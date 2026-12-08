@@ -51,6 +51,12 @@ import { createWiersectRedisStore } from '../Redis'
 import { createWiersectRouter, WiersectRouter, type WiersectRouterOptions } from '../Router'
 import type { WiersectStage } from '../Scenes'
 import { type BroadcastOptions, createWiersectScheduler, type WiersectScheduler } from '../Scheduler'
+import {
+	createSentinelXClient,
+	registerSentinelXMcpTools,
+	type SentinelXClientOptions,
+	WiersectSentinelXClient
+} from '../SentinelX'
 import { type SerializedMessage, serializeMessage, type SerializerSocketContext } from '../Serializer'
 import { useWiersectAuthState, type WiersectAuthHandle, type WiersectSessionTarget } from '../Session'
 import { makeCommunitiesSocket } from '../Socket/communities'
@@ -143,6 +149,8 @@ export type WiersectClientConfig = UserFacingSocketConfig & {
 	dedup?: boolean | WiersectDedupGuard | InboundDedupOptions
 	/** Optional embedded zero-dep MCP JSON-RPC 2.0 server (stdio, HTTP, or unified bridge `/mcp`) */
 	mcp?: boolean | WiersectMcpServer | WiersectMcpServerOptions
+	/** Optional opt-in SentinelX Tools (https://tools.sentinelx.me) SDK client — disabled/undefined unless configured */
+	sentinelx?: WiersectSentinelXClient | SentinelXClientOptions | false
 	/** Optional offline transport interceptors used by `@wiersect/wacore/testing` */
 	offlineTransport?: OfflineTransportOverrides
 }
@@ -273,6 +281,18 @@ const resolveDedup = (option: WiersectClientConfig['dedup']): WiersectDedupGuard
 	return createInboundDedupGuard(option === true ? {} : option)
 }
 
+const resolveSentinelX = (option: WiersectClientConfig['sentinelx']): WiersectSentinelXClient | undefined => {
+	if (!option) {
+		return undefined
+	}
+
+	if (option instanceof WiersectSentinelXClient) {
+		return option
+	}
+
+	return createSentinelXClient(option)
+}
+
 const extractTargetKey = (msgOrKey: WAMessage | WAMessageKey): { key: WAMessageKey; jid: string } => {
 	const key = 'key' in msgOrKey ? msgOrKey.key : msgOrKey
 	const jid = key.remoteJid
@@ -307,6 +327,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		outbox: outboxOption,
 		dedup: dedupOption,
 		mcp: mcpOption,
+		sentinelx: sentinelxOption,
 		offlineTransport,
 		...baseSocketConfig
 	} = config
@@ -322,6 +343,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 	const webhook = resolveWebhook(webhookOption)
 	const inspector = resolveInspector(inspectorOption)
 	const dedup = resolveDedup(dedupOption)
+	const sentinelx = resolveSentinelX(sentinelxOption)
 
 	if (stage) {
 		router.use(stage.middleware())
@@ -474,7 +496,8 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		groupParticipantsUpdate: effectiveGroupParticipantsUpdate,
 		groupMetadata: effectiveGroupMetadata,
 		sendSticker,
-		store
+		store,
+		sentinelx
 	}
 
 	const register = async (plugin: WiersectPlugin): Promise<void> => {
@@ -816,6 +839,10 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 					mcpOption === true ? {} : mcpOption
 				)
 
+	if (mcp && sentinelx?.exposeMcpTools) {
+		registerSentinelXMcpTools(mcp, sentinelx, queuedSendMessage)
+	}
+
 	const bridge: WiersectHttpBridge | undefined = bridgeOption
 		? createWiersectBridge(
 				{
@@ -895,6 +922,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			outbox,
 			dedup,
 			mcp,
+			sentinelx,
 			coordinators,
 			messages: coordinators.messages,
 			groups: coordinators.groups,
@@ -953,6 +981,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		readonly outbox: WiersectDurableOutbox | undefined
 		readonly dedup: WiersectDedupGuard | undefined
 		readonly mcp: WiersectMcpServer | undefined
+		readonly sentinelx: WiersectSentinelXClient | undefined
 		readonly coordinators: WiersectCoordinators
 		readonly messages: WiersectCoordinators['messages']
 		readonly groups: WiersectCoordinators['groups']
