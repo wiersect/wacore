@@ -37,6 +37,8 @@ export type SerializerSocketContext = {
 	readMessages?: (keys: WAMessageKey[]) => Promise<void>
 	updateMediaMessage?: (message: WAMessage) => Promise<WAMessage>
 	logger?: ILogger
+	/** Optional observer invoked whenever `WiersectRouter` catches a handler/middleware error */
+	onRouterError?: (error: unknown) => void
 }
 
 export type UnwrappedMessageResult = {

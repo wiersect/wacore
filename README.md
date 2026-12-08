@@ -1,14 +1,14 @@
 # @wiersect/wacore
 
-Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.2.1)** — an end-to-end omnichannel, AI, automation, CRM, RBAC, commerce, media, security, and fleet ecosystem shipping **45 ESM subpath exports**, first-class custom Crockford Base32 phone pairing, bidirectional `@lid` ↔ PN resolution, SQLite state persistence for RBAC/Economy/Cart, an official `wacore` CLI binary, an optional opt-in **SentinelX Tools** SDK (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
+Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.2.2)** — an end-to-end omnichannel, AI, automation, CRM, RBAC, commerce, media, security, and fleet ecosystem shipping **45 ESM subpath exports**, first-class custom Crockford Base32 phone pairing, bidirectional `@lid` ↔ PN resolution, SQLite state persistence for RBAC/Economy/Cart, an official `wacore` CLI binary, an optional opt-in **SentinelX Tools** SDK (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
 
 > Distributed under the **MIT License**. See [LICENSE](./LICENSE).
 
 ---
 
-## Platform Pillars (v4.2.1 — 45 Modular Subpaths)
+## Platform Pillars (v4.2.2 — 45 Modular Subpaths)
 
-- **Hardened Multi-Device Protocol & First-Class Pairing (`@wiersect/wacore/client`, `@wiersect/wacore/pairing`, `@wiersect/wacore/serializer`, `@wiersect/wacore/router`)**: First-class `connectWiersect({ pairing: { phoneNumber, customCode }, autoFetchVersion: true })`, strict Crockford Base32 validation, automatic recovery of incomplete half-paired sessions, bidirectional `@lid` ↔ `@s.whatsapp.net` envelope & group metadata mapping, automatic `ctx.senderPn` resolution, auto `<bot biz_bot="1"/>` on 1:1 interactive UI, `viewOnceMessageV2` / `V2Extension`, and `ptvMessage` support.
+- **Hardened Multi-Device Protocol & First-Class Pairing (`@wiersect/wacore/client`, `@wiersect/wacore/pairing`, `@wiersect/wacore/serializer`, `@wiersect/wacore/router`)**: First-class `connectWiersect({ pairing: { phoneNumber, customCode }, autoFetchVersion: true })`, strict Crockford Base32 validation, automatic recovery of incomplete half-paired sessions, bidirectional `@lid` ↔ `@s.whatsapp.net` envelope & group metadata mapping, automatic `ctx.senderPn` resolution, automatic router command/latency telemetry, explicit opt-in `{ ai: true }` `<bot biz_bot="1"/>` on 1:1 interactive UI, `viewOnceMessageV2` / `V2Extension`, and `ptvMessage` support.
 
 - **Zero-Dep QR Engine & Live Pairing Control Plane (`@wiersect/wacore/qr`, `@wiersect/wacore/dashboard`, `@wiersect/wacore/bridge`)**: Pure-JS ISO 18004 QR encoder (`renderQrTerminal`, `renderQrSvg`, `renderQrPng`), Dark-Mode Web Dashboard (`GET /dashboard`), live `/qr.svg` & `/qr.png`, real-time SSE (`/events`), Outbox DLQ API, Prometheus `/metrics`, `/diagnostics`, and `/mcp`.
 - **RBAC, VIP, Quotas & Content Safety Firewall (`@wiersect/wacore/rbac`, `@wiersect/wacore/guard`)**: 8-tier role hierarchy, wildcard permissions, expiring VIP grants, credit wallets, UTC-daily quotas, optional SQLite persistence (`createSqliteRbac`, `createSqliteEconomyEngine`, `createSqliteCartManager`), LLM prompt-injection firewall, Luhn payment-card/token PII masker, and phishing/APK URL scanner.
@@ -24,7 +24,7 @@ Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.2.1)** — an 
 
 ```bash
 # Install directly from the GitHub Release tarball (recommended)
-npm install https://github.com/wiersect/wacore/releases/download/v4.2.1/wiersect-wacore-4.2.1.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v4.2.2/wiersect-wacore-4.2.2.tgz
 
 # Scaffold a ready-to-run TypeScript bot + Dockerfile (add --with-sentinelx to opt in)
 npx wacore init my-bot --template store-bot

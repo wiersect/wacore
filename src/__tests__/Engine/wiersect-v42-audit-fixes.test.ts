@@ -72,6 +72,7 @@ jest.unstable_mockModule('../../Socket/Client/index', () => ({
 }))
 
 const { connectWiersect } = await import('../../Client')
+const { createWiersectTestHarness } = await import('../../Testing')
 const { default: makeWASocket } = await import('../../Socket')
 const { makeGroupsSocket } = await import('../../Socket/groups')
 const { makeMessagesRecvSocket } = await import('../../Socket/messages-recv')
@@ -706,5 +707,39 @@ describe('@wiersect/wacore v4.2.0 protocol comparative audit fixes & DX enhancem
 
 		expect(cart2.getProduct('coffee')?.stock).toBe(8)
 		expect(cart2.getOrder(order.orderId)?.total).toBe(order.total)
+	})
+
+	it('automatically records commandsExecuted, commandLatency, and commandErrors on WiersectTelemetry via WiersectRouter', async () => {
+		const harness = createWiersectTestHarness({ telemetry: true })
+		cleanups.push(() => harness.close())
+
+		harness.client.router.command('ping', async ctx => {
+			await ctx.reply('pong')
+		})
+		harness.client.router.action('btn_go', async ctx => {
+			await ctx.reply('went')
+		})
+		harness.client.router.command('fail', () => {
+			throw new Error('boom')
+		})
+		harness.client.router.onError(() => {})
+
+		const peer = '6285199190970@s.whatsapp.net'
+
+		// 1. Matched command -> increments commandsExecuted & commandLatency.count
+		await harness.injectText(peer, '!ping')
+		// 2. Matched interactive button -> increments commandsExecuted & commandLatency.count
+		await harness.injectButtonClick(peer, 'btn_go', 'Go')
+		// 3. Unmatched plain chat -> must NOT increment commandsExecuted
+		await harness.injectText(peer, 'just chatting')
+		// 4. Throwing command -> increments commandErrors, must NOT increment commandsExecuted
+		await harness.injectText(peer, '!fail')
+
+		await tick(40)
+
+		const snap = harness.client.telemetry!.getSnapshot()
+		expect(snap.commandsExecuted).toBe(2)
+		expect(snap.commandLatency.count).toBe(2)
+		expect(snap.commandErrors).toBe(1)
 	})
 })

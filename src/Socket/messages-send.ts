@@ -1328,9 +1328,7 @@ export const makeMessagesSocket = (
 				nodesToPush.push(getBizBinaryNode(effectiveContent ?? reportingMessage ?? message))
 			}
 
-			const shouldAttachBizBot =
-				ai === true || (ai !== false && !isNewsletter && !isRetryResend && shouldIncludeBizBinaryNode(effectiveContent))
-			if (shouldAttachBizBot && is1on1Send && !hasBizBotNode(nodesToPush)) {
+			if (ai === true && is1on1Send && !hasBizBotNode(nodesToPush)) {
 				nodesToPush.push({
 					tag: 'bot',
 					attrs: { biz_bot: '1' }

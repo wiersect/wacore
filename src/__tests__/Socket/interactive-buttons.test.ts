@@ -414,28 +414,29 @@ describe('interactive buttons modification', () => {
 			expect(getBinaryNodeChild(groupStanza, 'biz')).toBeDefined()
 		})
 
-		it('auto-attaches <bot biz_bot="1"/> on 1:1 interactiveButtons unless ai:false, and omits <bot> on plain text and groups', async () => {
+		it('omits <bot biz_bot="1"/> on default 1:1 interactiveButtons to prevent silent-drop, and only attaches <bot> when ai:true is explicit', async () => {
 			await sock.sendMessage(peer, {
-				text: 'Auto biz_bot 1:1',
+				text: 'Default interactive 1:1',
 				interactiveButtons: [{ id: 'go', text: 'Go' }]
 			})
 
-			const autoPrivateStanza = sendNode.mock.calls[0]![0]
-			expect(getBinaryNodeChild(autoPrivateStanza, 'biz')).toBeDefined()
-			expect(getBinaryNodeChild(autoPrivateStanza, 'bot')?.attrs).toEqual({ biz_bot: '1' })
+			const defaultPrivateStanza = sendNode.mock.calls[0]![0]
+			expect(getBinaryNodeChild(defaultPrivateStanza, 'biz')).toBeDefined()
+			expect(getBinaryNodeChild(defaultPrivateStanza, 'bot')).toBeUndefined()
 
-			await sock.sendMessage(
+			const explicitAiSent = await sock.sendMessage(
 				peer,
 				{
-					text: 'Opt-out biz_bot',
+					text: 'Explicit AI biz_bot',
 					interactiveButtons: [{ id: 'go', text: 'Go' }]
 				},
-				{ ai: false }
+				{ ai: true }
 			)
 
-			const optOutStanza = sendNode.mock.calls[1]![0]
-			expect(getBinaryNodeChild(optOutStanza, 'biz')).toBeDefined()
-			expect(getBinaryNodeChild(optOutStanza, 'bot')).toBeUndefined()
+			const explicitAiStanza = sendNode.mock.calls[1]![0]
+			expect(getBinaryNodeChild(explicitAiStanza, 'biz')).toBeDefined()
+			expect(getBinaryNodeChild(explicitAiStanza, 'bot')?.attrs).toEqual({ biz_bot: '1' })
+			expect(explicitAiSent?.message?.messageContextInfo?.supportPayload).toBe(BIZ_BOT_SUPPORT_PAYLOAD)
 
 			await sock.sendMessage(peer, { text: 'Plain text 1:1' })
 			const plainStanza = sendNode.mock.calls[2]![0]

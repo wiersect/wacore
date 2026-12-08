@@ -841,6 +841,7 @@ export const generateWAMessageContent = async (
 		m = await prepareWAMessageMedia(message as AnyMediaMessageContent, options)
 	}
 
+	// Optional templateMessage wrapper (note: companion MD non-WABA accounts should prefer direct interactiveMessage)
 	if (hasOptionalProperty(message, 'interactiveAsTemplate') && !!message.interactiveAsTemplate) {
 		if (!m.interactiveMessage) {
 			throw new Boom('interactiveAsTemplate requires an interactiveMessage payload', { statusCode: 400 })

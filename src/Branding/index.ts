@@ -2,7 +2,7 @@ import P from 'pino'
 import type { ILogger } from '../Utils/logger'
 
 export const WIERSECT_NAME = '@wiersect/wacore'
-export const WIERSECT_VERSION = '4.2.1'
+export const WIERSECT_VERSION = '4.2.2'
 
 export type WiersectBannerOptions = {
 	title?: string

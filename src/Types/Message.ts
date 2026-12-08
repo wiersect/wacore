@@ -362,6 +362,12 @@ export type InteractiveNativeFlowOptions = {
 	messageParamsJson?: string
 	offer?: InteractiveOfferOptions
 	bottomSheet?: InteractiveBottomSheetOptions
+	/**
+	 * Wrap `interactiveMessage` inside `templateMessage.interactiveMessageTemplate`.
+	 * @warning WhatsApp servers may silently drop `templateMessage` wrappers sent from
+	 * personal/companion Multi-Device (non-WABA) accounts in 1-on-1 chats. Leave `false`/omitted
+	 * to send direct `interactiveMessage` payloads.
+	 */
 	interactiveAsTemplate?: boolean
 }
 
@@ -475,6 +481,12 @@ export type AnyRegularMessageContent = (
 			Contextable)
 	| ({
 			interactiveMessage: proto.Message.IInteractiveMessage
+			/**
+			 * Wrap `interactiveMessage` inside `templateMessage.interactiveMessageTemplate`.
+			 * @warning WhatsApp servers may silently drop `templateMessage` wrappers sent from
+			 * personal/companion Multi-Device (non-WABA) accounts in 1-on-1 chats. Leave `false`/omitted
+			 * to send direct `interactiveMessage` payloads.
+			 */
 			interactiveAsTemplate?: boolean
 	  } & Mentionable &
 			Contextable)

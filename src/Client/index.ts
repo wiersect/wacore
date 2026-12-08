@@ -467,7 +467,8 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		sendMessage: queuedSendMessage,
 		readMessages: effectiveReadMessages,
 		updateMediaMessage: sock.updateMediaMessage,
-		logger: resolvedConfig.logger
+		logger: resolvedConfig.logger,
+		onRouterError: () => telemetry?.recordError()
 	}
 
 	const scheduler: WiersectScheduler = createWiersectScheduler(
@@ -596,10 +597,18 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		const serialized = await resolveMessageSenderPn(serializerContext, serialize(raw))
 
 		if (isNotify && routerOption !== false && router.hasRoutes) {
-			void router.dispatch(serializerContext, raw).catch(err => {
-				telemetry?.recordError()
-				resolvedConfig.logger.error({ err, messageId: serialized.id }, 'Unhandled error in WiersectRouter')
-			})
+			const startedAt = Date.now()
+			void router
+				.dispatch(serializerContext, raw)
+				.then(handled => {
+					if (handled) {
+						telemetry?.recordCommandLatency(Date.now() - startedAt)
+					}
+				})
+				.catch(err => {
+					telemetry?.recordError()
+					resolvedConfig.logger.error({ err, messageId: serialized.id }, 'Unhandled error in WiersectRouter')
+				})
 		}
 
 		if (isNotify && webhook && !raw.key.fromMe) {

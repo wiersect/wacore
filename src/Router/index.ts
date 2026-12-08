@@ -392,8 +392,8 @@ export class WiersectRouter {
 				for (const route of this.actions) {
 					if (typeof route.matcher === 'string') {
 						if (route.matcher === ctx.buttonId) {
-							handled = true
 							await route.handler(ctx)
+							handled = true
 							return
 						}
 					} else {
@@ -401,8 +401,8 @@ export class WiersectRouter {
 						const match = route.matcher.exec(ctx.buttonId)
 						if (match) {
 							ctx.match = match
-							handled = true
 							await route.handler(ctx)
+							handled = true
 							return
 						}
 					}
@@ -415,8 +415,8 @@ export class WiersectRouter {
 				for (const entry of this.commands) {
 					if (entry.names.has(lookup)) {
 						await runPipeline(entry.middlewares, ctx, async () => {
-							handled = true
 							await entry.handler(ctx)
+							handled = true
 						})
 						return
 					}
@@ -431,8 +431,8 @@ export class WiersectRouter {
 							? trimmedText === route.matcher
 							: trimmedText.toLowerCase() === route.matcher.toLowerCase()
 						if (matched) {
-							handled = true
 							await route.handler(ctx)
+							handled = true
 							return
 						}
 					} else {
@@ -440,8 +440,8 @@ export class WiersectRouter {
 						const match = route.matcher.exec(trimmedText)
 						if (match) {
 							ctx.match = match
-							handled = true
 							await route.handler(ctx)
+							handled = true
 							return
 						}
 					}
@@ -452,8 +452,8 @@ export class WiersectRouter {
 			if (ctx.isMedia) {
 				for (const route of this.mediaRoutes) {
 					if (matchesMediaType(ctx.type, route.mediaType)) {
-						handled = true
 						await route.handler(ctx)
+						handled = true
 						return
 					}
 				}
@@ -463,6 +463,8 @@ export class WiersectRouter {
 		try {
 			await runPipeline(this.middlewares, ctx, executeRoute)
 		} catch (error) {
+			handled = false
+			sock.onRouterError?.(error)
 			if (this.errorHandler) {
 				await this.errorHandler(error, ctx)
 			} else {
