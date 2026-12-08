@@ -21,6 +21,12 @@ export type QuotaTierLimits = {
 	vip: number
 }
 
+export type QuotaStatus = {
+	used: number
+	remaining: number
+	limit: number
+}
+
 export type RbacUserRecord = {
 	jid: string
 	role: RbacRole
@@ -177,6 +183,23 @@ export class WiersectRbac {
 		}
 	}
 
+	private peekEffectiveRole(rec: RbacUserRecord | undefined, now: number): { role: RbacRole; vipActive: boolean } {
+		if (!rec) {
+			return { role: 'user', vipActive: false }
+		}
+
+		const vipExpired = rec.vipExpiresAt !== undefined && rec.vipExpiresAt <= now
+		const role: RbacRole =
+			vipExpired && rec.role === 'vip' ? (rec.baseRole && rec.baseRole !== 'vip' ? rec.baseRole : 'user') : rec.role
+		if (role === 'banned') {
+			return { role: 'banned', vipActive: false }
+		}
+
+		const vipActive =
+			ROLE_WEIGHT[role] >= ROLE_WEIGHT.vip || Boolean(rec.vipExpiresAt !== undefined && rec.vipExpiresAt > now)
+		return { role, vipActive }
+	}
+
 	private resolveContextJids(
 		ctx: Pick<RouterContext, 'sender' | 'senderAlt'> & { senderPn?: string; senderLid?: string }
 	): string[] {
@@ -326,6 +349,31 @@ export class WiersectRbac {
 
 	getCredits(jid: string): number {
 		return this.users.get(normJid(jid))?.credits ?? 0
+	}
+
+	/**
+	 * Pure read-only daily quota inspection without mutating user records or persisting SQLite state.
+	 */
+	getQuotaStatus(jid: string, feature: string, now = Date.now()): QuotaStatus {
+		const rec = this.users.get(normJid(jid))
+		const { role, vipActive } = this.peekEffectiveRole(rec, now)
+		if (role === 'banned') {
+			return { used: 0, remaining: 0, limit: 0 }
+		}
+
+		if (ROLE_WEIGHT[role] >= ROLE_WEIGHT.admin) {
+			return { used: 0, remaining: Number.POSITIVE_INFINITY, limit: Number.POSITIVE_INFINITY }
+		}
+
+		const cfg = hasOwn(this.dailyQuotas, feature) ? this.dailyQuotas[feature] : undefined
+		if (!cfg) {
+			return { used: 0, remaining: Number.POSITIVE_INFINITY, limit: Number.POSITIVE_INFINITY }
+		}
+
+		const limit = vipActive ? cfg.vip : cfg.free
+		const today = utcDayKey(now)
+		const used = rec?.quotaDate === today && hasOwn(rec.quotaUsed, feature) ? (rec.quotaUsed[feature] ?? 0) : 0
+		return { used, remaining: Math.max(0, limit - used), limit }
 	}
 
 	consumeQuota(

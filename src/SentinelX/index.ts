@@ -258,18 +258,168 @@ const sleepWithAbort = (ms: number, signal?: AbortSignal): Promise<void> => {
 	})
 }
 
-const extractUrlAndMime = (data: unknown, raw: Record<string, unknown>): { url?: string; mime?: string } => {
-	if (isRecord(data)) {
-		const url = asNonEmptyString(data.url) ?? asNonEmptyString(data.link) ?? asNonEmptyString(data.download)
-		const mime = asNonEmptyString(data.mime) ?? asNonEmptyString(data.mimetype)
-		if (url || mime) {
-			return { url, mime }
+const MEDIA_URL_KEYS = [
+	'url',
+	'nowm',
+	'no_watermark',
+	'play',
+	'hd',
+	'video',
+	'video_url',
+	'audio',
+	'mp3',
+	'image',
+	'image_url',
+	'download',
+	'download_url',
+	'link',
+	'gambar',
+	'img'
+] as const
+
+const NESTED_MEDIA_CONTAINERS = [
+	'result',
+	'media',
+	'data',
+	'results',
+	'items',
+	'images',
+	'videos',
+	'downloads'
+] as const
+
+const EXT_MIME_MAP: Record<string, string> = {
+	'.mp4': 'video/mp4',
+	'.webm': 'video/webm',
+	'.mov': 'video/quicktime',
+	'.mkv': 'video/x-matroska',
+	'.mp3': 'audio/mpeg',
+	'.m4a': 'audio/mp4',
+	'.ogg': 'audio/ogg',
+	'.opus': 'audio/ogg',
+	'.wav': 'audio/wav',
+	'.aac': 'audio/aac',
+	'.webp': 'image/webp',
+	'.png': 'image/png',
+	'.jpg': 'image/jpeg',
+	'.jpeg': 'image/jpeg',
+	'.gif': 'image/gif'
+}
+
+const asHttpUrl = (value: unknown): string | undefined => {
+	const str = asNonEmptyString(value)
+	return str && /^https?:\/\/\S+$/i.test(str) ? str : undefined
+}
+
+const inferMimeFromKeyOrUrl = (key: string | undefined, url: string): string | undefined => {
+	try {
+		const pathname = new URL(url).pathname.toLowerCase()
+		const dotIdx = pathname.lastIndexOf('.')
+		if (dotIdx >= 0) {
+			const ext = pathname.slice(dotIdx)
+			if (hasOwn(EXT_MIME_MAP, ext)) {
+				return EXT_MIME_MAP[ext]
+			}
+		}
+	} catch {
+		// Fall back to key-based hint below
+	}
+
+	if (key === 'nowm' || key === 'no_watermark' || key === 'video' || key === 'video_url') {
+		return 'video/mp4'
+	}
+
+	if (key === 'audio' || key === 'mp3') {
+		return 'audio/mpeg'
+	}
+
+	if (key === 'image' || key === 'image_url' || key === 'gambar' || key === 'img') {
+		return 'image/jpeg'
+	}
+
+	return undefined
+}
+
+const findMediaInObject = (node: Record<string, unknown>, depth: number): { url?: string; mime?: string } => {
+	const localMime = asNonEmptyString(node.mime) ?? asNonEmptyString(node.mimetype)
+
+	for (const key of MEDIA_URL_KEYS) {
+		const url = asHttpUrl(node[key])
+		if (url) {
+			return { url, mime: localMime ?? inferMimeFromKeyOrUrl(key, url) }
 		}
 	}
 
+	if (depth >= 4) {
+		return { mime: localMime }
+	}
+
+	const nestedKeys: string[] = [...NESTED_MEDIA_CONTAINERS, ...MEDIA_URL_KEYS]
+	for (const key of nestedKeys) {
+		const child = node[key]
+		if (child === null || typeof child !== 'object') {
+			continue
+		}
+
+		const nested = findMediaInNode(child, depth + 1)
+		if (nested.url) {
+			return { url: nested.url, mime: nested.mime ?? localMime }
+		}
+	}
+
+	return { mime: localMime }
+}
+
+const findMediaInNode = (node: unknown, depth: number): { url?: string; mime?: string } => {
+	if (depth > 4 || node === null || node === undefined) {
+		return {}
+	}
+
+	if (typeof node === 'string') {
+		const url = asHttpUrl(node)
+		return url ? { url, mime: inferMimeFromKeyOrUrl(undefined, url) } : {}
+	}
+
+	if (Array.isArray(node)) {
+		for (const item of node) {
+			const nested = findMediaInNode(item, depth + 1)
+			if (nested.url) {
+				return nested
+			}
+		}
+
+		return {}
+	}
+
+	if (isRecord(node)) {
+		return findMediaInObject(node, depth)
+	}
+
+	return {}
+}
+
+const extractUrlAndMime = (data: unknown, raw: Record<string, unknown>): { url?: string; mime?: string } => {
+	const fromData = findMediaInNode(data, 0)
+	const rawMime = asNonEmptyString(raw.mime) ?? asNonEmptyString(raw.mimetype)
+	if (fromData.url) {
+		return {
+			url: fromData.url,
+			mime: fromData.mime ?? rawMime
+		}
+	}
+
+	const rawUrl = asHttpUrl(raw.url)
+	if (rawUrl) {
+		return {
+			url: rawUrl,
+			mime: fromData.mime ?? rawMime ?? inferMimeFromKeyOrUrl('url', rawUrl)
+		}
+	}
+
+	const fromRaw = findMediaInNode(raw, 0)
 	return {
-		url: asNonEmptyString(raw.url),
-		mime: asNonEmptyString(raw.mime)
+		url: fromRaw.url,
+		mime: fromData.mime ?? fromRaw.mime ?? rawMime
 	}
 }
 
@@ -556,7 +706,8 @@ export class WiersectSentinelXClient {
 	/**
 	 * Resolves a URL string, `URL` object, or raw `Buffer`/`Uint8Array` into a URL usable by `[Upload]` tools.
 	 */
-	async resolveMediaUrl(input: SentinelXMediaInput, fieldName = 'file', signal?: AbortSignal): Promise<string> {
+	async resolveMediaUrl(input: SentinelXMediaInput, _downstreamParam = 'file', signal?: AbortSignal): Promise<string> {
+		void _downstreamParam
 		if (typeof input === 'string') {
 			const trimmed = input.trim()
 			if (!trimmed) {
@@ -570,7 +721,8 @@ export class WiersectSentinelXClient {
 			return input.toString()
 		}
 
-		const uploaded = await this.upload(input, { fieldName, signal })
+		// POST /api/v1/upload on SentinelX always requires multipart field "file"
+		const uploaded = await this.upload(input, { fieldName: 'file', signal })
 		return uploaded.url
 	}
 
@@ -733,9 +885,8 @@ export class WiersectSentinelXClient {
 		} else if (resultOrUrl instanceof URL) {
 			targetUrl = resultOrUrl.toString()
 		} else if (isRecord(resultOrUrl)) {
-			targetUrl =
-				asNonEmptyString(resultOrUrl.url) ??
-				(isRecord(resultOrUrl.data) ? asNonEmptyString(resultOrUrl.data.url) : undefined)
+			const payload = hasOwn(resultOrUrl, 'data') ? resultOrUrl.data : resultOrUrl
+			targetUrl = asHttpUrl(resultOrUrl.url) ?? extractUrlAndMime(payload, resultOrUrl).url
 		}
 
 		if (!targetUrl) {
@@ -1343,7 +1494,7 @@ export type SentinelXPluginOptions = SentinelXClientOptions & {
 	client?: WiersectSentinelXClient
 	/** Choose which command categories to register (default: all 7 built-in packs) */
 	categories?: SentinelXPluginCategory[]
-	/** Download presigned media URLs to a Buffer before replying (default: `false`, uses URL directly when possible) */
+	/** Download SentinelX media URLs to a Buffer before replying so X-API-Key protected URLs work out of the box (default: `true`) */
 	downloadMediaAsBuffer?: boolean
 }
 
@@ -1370,6 +1521,7 @@ const getInputMediaBuffer = async (ctx: RouterContext): Promise<Buffer | undefin
 }
 
 const replyMediaFromResult = async (
+	hostClient: PluginHostClient,
 	ctx: RouterContext,
 	sx: WiersectSentinelXClient,
 	res: SentinelXResponse,
@@ -1384,11 +1536,29 @@ const replyMediaFromResult = async (
 		return
 	}
 
-	const source: Buffer | { url: string } = downloadAsBuffer
-		? (await sx.downloadResult(mediaUrl)).buffer
-		: { url: mediaUrl }
+	let source: Buffer | { url: string }
+	let resolvedMime = res.mime
+	if (downloadAsBuffer) {
+		const dl = await sx.downloadResult(mediaUrl)
+		source = dl.buffer
+		resolvedMime = resolvedMime ?? dl.mimeType
+	} else {
+		source = { url: mediaUrl }
+	}
 
 	if (kind === 'sticker') {
+		if (hostClient.sendSticker) {
+			try {
+				await hostClient.sendSticker(ctx.chat, source, undefined, { quoted: ctx.raw })
+				return
+			} catch (err) {
+				const msg = err instanceof Error ? err.message : String(err)
+				if (!msg.includes('requires `sharp`')) {
+					throw err
+				}
+			}
+		}
+
 		await ctx.reply({ sticker: source })
 		return
 	}
@@ -1399,7 +1569,7 @@ const replyMediaFromResult = async (
 	}
 
 	if (kind === 'audio') {
-		await ctx.reply({ audio: source, mimetype: res.mime ?? 'audio/mpeg' })
+		await ctx.reply({ audio: source, mimetype: resolvedMime ?? 'audio/mpeg' })
 		return
 	}
 
@@ -1431,7 +1601,7 @@ const formatCompactJson = (data: unknown): string => {
  */
 export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectPlugin => {
 	const enabled = new Set<SentinelXPluginCategory>(options.categories ?? DEFAULT_PLUGIN_CATEGORIES)
-	const downloadAsBuffer = Boolean(options.downloadMediaAsBuffer)
+	const downloadAsBuffer = options.downloadMediaAsBuffer ?? true
 
 	return {
 		name: 'wiersect:sentinelx',
@@ -1468,10 +1638,10 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.maker.brat(text)
-					await replyMediaFromResult(ctx, sx, res, 'image', undefined, downloadAsBuffer)
+					await replyMediaFromResult(client, ctx, sx, res, 'sticker', undefined, downloadAsBuffer)
 				})
 
-				addCmd('ttp', 'Buat gambar teks TTP via SentinelX', '!ttp <teks>', async ctx => {
+				addCmd('ttp', 'Buat stiker teks TTP via SentinelX', '!ttp <teks>', async ctx => {
 					const text = ctx.argText.trim()
 					if (!text) {
 						await ctx.reply('Gunakan: !ttp <teks>')
@@ -1479,7 +1649,7 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.maker.ttp(text)
-					await replyMediaFromResult(ctx, sx, res, 'image', undefined, downloadAsBuffer)
+					await replyMediaFromResult(client, ctx, sx, res, 'sticker', undefined, downloadAsBuffer)
 				})
 			}
 
@@ -1492,7 +1662,7 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.tools.remini(buf)
-					await replyMediaFromResult(ctx, sx, res, 'image', 'HD oleh SentinelX Remini', downloadAsBuffer)
+					await replyMediaFromResult(client, ctx, sx, res, 'image', 'HD oleh SentinelX Remini', downloadAsBuffer)
 				})
 
 				addCmd('removebg', 'Hapus background foto via SentinelX', 'Reply/kirim foto dengan !removebg', async ctx => {
@@ -1503,7 +1673,15 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.tools.removebg(buf)
-					await replyMediaFromResult(ctx, sx, res, 'image', 'Background dihapus via SentinelX', downloadAsBuffer)
+					await replyMediaFromResult(
+						client,
+						ctx,
+						sx,
+						res,
+						'image',
+						'Background dihapus via SentinelX',
+						downloadAsBuffer
+					)
 				})
 
 				addCmd('ocr', 'Ekstrak teks dari gambar via SentinelX', 'Reply/kirim foto dengan !ocr', async ctx => {
@@ -1525,7 +1703,7 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.tools.ssweb(target)
-					await replyMediaFromResult(ctx, sx, res, 'image', target, downloadAsBuffer)
+					await replyMediaFromResult(client, ctx, sx, res, 'image', target, downloadAsBuffer)
 				})
 			}
 
@@ -1538,7 +1716,7 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.downloader.tiktok(target)
-					await replyMediaFromResult(ctx, sx, res, 'video', 'TikTok via SentinelX', downloadAsBuffer)
+					await replyMediaFromResult(client, ctx, sx, res, 'video', 'TikTok via SentinelX', downloadAsBuffer)
 				})
 
 				addCmd('ig', 'Download media Instagram via SentinelX', '!ig <url>', async ctx => {
@@ -1549,7 +1727,7 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.downloader.instagram(target)
-					await replyMediaFromResult(ctx, sx, res, 'video', 'Instagram via SentinelX', downloadAsBuffer)
+					await replyMediaFromResult(client, ctx, sx, res, 'video', 'Instagram via SentinelX', downloadAsBuffer)
 				})
 
 				addCmd('ytmp4', 'Download video YouTube MP4 via SentinelX', '!ytmp4 <url>', async ctx => {
@@ -1560,7 +1738,7 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.downloader.ytmp4(target)
-					await replyMediaFromResult(ctx, sx, res, 'video', 'YouTube MP4 via SentinelX', downloadAsBuffer)
+					await replyMediaFromResult(client, ctx, sx, res, 'video', 'YouTube MP4 via SentinelX', downloadAsBuffer)
 				})
 			}
 
@@ -1735,13 +1913,32 @@ export const registerSentinelXMcpTools = (
 			const sendToJid = asNonEmptyString(args.sendToJid)
 			let sentId: string | null = null
 			if (sendToJid && sendMessage) {
-				const content: AnyMessageContent = res.url
-					? res.mime?.startsWith('video/')
-						? { video: { url: res.url } }
-						: res.mime?.startsWith('audio/')
-							? { audio: { url: res.url }, mimetype: res.mime }
-							: { image: { url: res.url } }
-					: { text: extractTextReply(res.data) || formatCompactJson(res.data) }
+				let content: AnyMessageContent
+				if (res.url) {
+					let mediaSource: Buffer | { url: string } = { url: res.url }
+					let effectiveMime = res.mime
+					let isSameOrigin = false
+					try {
+						isSameOrigin = new URL(res.url).origin === new URL(sx.origin).origin
+					} catch {
+						isSameOrigin = false
+					}
+
+					if (isSameOrigin) {
+						const dl = await sx.downloadResult(res.url)
+						mediaSource = dl.buffer
+						effectiveMime = effectiveMime ?? dl.mimeType
+					}
+
+					content = effectiveMime?.startsWith('video/')
+						? { video: mediaSource }
+						: effectiveMime?.startsWith('audio/')
+							? { audio: mediaSource, mimetype: effectiveMime }
+							: { image: mediaSource }
+				} else {
+					content = { text: extractTextReply(res.data) || formatCompactJson(res.data) }
+				}
+
 				const sent = await sendMessage(sendToJid, content)
 				sentId = sent?.key?.id ?? null
 			}

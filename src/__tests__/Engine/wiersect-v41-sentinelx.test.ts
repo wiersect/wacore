@@ -6,6 +6,7 @@ import { createWiersectAiAgent } from '../../Ai'
 import { WIERSECT_VERSION } from '../../Branding'
 import { runWiersectCli } from '../../Cli'
 import type { JsonRpcResponse } from '../../Mcp'
+import { isWebpBuffer } from '../../Media'
 import { renderQrPng } from '../../Qr'
 import {
 	createSentinelXClient,
@@ -32,7 +33,7 @@ describe('@wiersect/wacore v4.1.0 opt-in SentinelX Tools ecosystem (@wiersect/wa
 	})
 
 	it('remains 100% opt-in with zero activation when not configured', async () => {
-		expect(WIERSECT_VERSION).toBe('4.2.2')
+		expect(WIERSECT_VERSION).toBe('4.2.3')
 		expect(DEFAULT_SENTINELX_ORIGIN).toBe('https://tools.sentinelx.me')
 
 		const harness = createWiersectTestHarness({ mcp: true })
@@ -152,6 +153,11 @@ describe('@wiersect/wacore v4.1.0 opt-in SentinelX Tools ecosystem (@wiersect/wa
 			if (parsed.pathname === '/api/v1/upload') {
 				uploadCount++
 				expect(init?.body).toBeInstanceOf(FormData)
+				const form = init?.body as FormData
+				if (!form.get('file')) {
+					return jsonResponse({ status: false, message: 'The file field is required.' }, 422)
+				}
+
 				return jsonResponse({
 					status: true,
 					data: {
@@ -288,6 +294,7 @@ describe('@wiersect/wacore v4.1.0 opt-in SentinelX Tools ecosystem (@wiersect/wa
 	})
 
 	it('bridges seamlessly with WiersectAiAgent, sentinelxPlugin, MCP server, and wacore init --with-sentinelx', async () => {
+		const samplePng = renderQrPng('sx-brat', { scale: 2, margin: 1 })
 		const mockFetch: typeof fetch = async (input, init) => {
 			const parsed = new URL(String(input))
 			if (parsed.pathname === '/api/v1/me') {
@@ -299,10 +306,17 @@ describe('@wiersect/wacore v4.1.0 opt-in SentinelX Tools ecosystem (@wiersect/wa
 				return jsonResponse({ status: true, data: { reply: `SX-AI: ${prompt}` } })
 			}
 
-			if (parsed.pathname === '/api/v1/maker/brat') {
+			if (parsed.pathname === '/api/v1/maker/brat' || parsed.pathname === '/api/v1/maker/ttp') {
 				return jsonResponse({
 					status: true,
 					data: { url: 'https://tools.sentinelx.me/file/brat.png?uid=1&e=9999&s=ok', mime: 'image/png' }
+				})
+			}
+
+			if (parsed.pathname.startsWith('/file/')) {
+				return new Response(new Uint8Array(samplePng), {
+					status: 200,
+					headers: { 'Content-Type': 'image/png' }
 				})
 			}
 
@@ -315,6 +329,11 @@ describe('@wiersect/wacore v4.1.0 opt-in SentinelX Tools ecosystem (@wiersect/wa
 
 			if (parsed.pathname === '/api/v1/upload') {
 				expect(init?.body).toBeInstanceOf(FormData)
+				const form = init?.body as FormData
+				if (!form.get('file')) {
+					return jsonResponse({ status: false, message: 'The file field is required.' }, 422)
+				}
+
 				return jsonResponse({
 					status: true,
 					data: { url: 'https://tools.sentinelx.me/file/in.png?uid=1&e=9999&s=ok' }
@@ -382,16 +401,24 @@ describe('@wiersect/wacore v4.1.0 opt-in SentinelX Tools ecosystem (@wiersect/wa
 			}
 		})) as JsonRpcResponse | null
 		expect((invokeCall?.result as { isError?: boolean })?.isError).not.toBe(true)
-		expect(harness.lastSent()?.content).toEqual({
-			image: { url: 'https://tools.sentinelx.me/file/brat.png?uid=1&e=9999&s=ok' }
-		})
+		const mcpContent = harness.lastSent()?.content as { image?: unknown }
+		expect(Buffer.isBuffer(mcpContent?.image)).toBe(true)
 
-		// 3. Opt-in sentinelxPlugin with category selection + clean unregister teardown
+		// 3. Opt-in sentinelxPlugin with category selection + WebP sticker output + clean unregister teardown
 		await harness.client.register(sentinelxPlugin({ categories: ['maker', 'info'] }))
+		harness.clearOutbox()
 		await harness.injectText('628111@s.whatsapp.net', '!brat halo')
-		expect(harness.lastSent()?.content).toEqual({
-			image: { url: 'https://tools.sentinelx.me/file/brat.png?uid=1&e=9999&s=ok' }
-		})
+		const bratEntry = await harness.waitForOutbox(entry => 'sticker' in entry.content)
+		const bratContent = bratEntry.content as { sticker?: unknown }
+		expect(Buffer.isBuffer(bratContent?.sticker)).toBe(true)
+		expect(isWebpBuffer(bratContent.sticker as Buffer)).toBe(true)
+
+		harness.clearOutbox()
+		await harness.injectText('628111@s.whatsapp.net', '!ttp halo')
+		const ttpEntry = await harness.waitForOutbox(entry => 'sticker' in entry.content)
+		const ttpContent = ttpEntry.content as { sticker?: unknown }
+		expect(Buffer.isBuffer(ttpContent?.sticker)).toBe(true)
+		expect(isWebpBuffer(ttpContent.sticker as Buffer)).toBe(true)
 
 		await harness.injectText('628111@s.whatsapp.net', '!gempa')
 		expect((harness.lastSent()?.content as { text?: string })?.text).toContain('Selatan Jawa')

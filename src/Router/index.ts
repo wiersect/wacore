@@ -29,6 +29,7 @@ export type RouterContext = SerializedMessage & {
 export type RouterNext = () => Promise<void>
 export type RouterMiddleware = (ctx: RouterContext, next: RouterNext) => void | Promise<void>
 export type RouterHandler = (ctx: RouterContext) => unknown
+export type HearsHandler = (ctx: RouterContext, next: RouterNext) => unknown
 export type RouterErrorHandler = (error: unknown, ctx: RouterContext) => void | Promise<void>
 
 export type CommandMetadata = {
@@ -75,7 +76,7 @@ type ActionEntry = {
 
 type HearsEntry = {
 	matcher: string | RegExp
-	handler: RouterHandler
+	handler: HearsHandler
 }
 
 type MediaEntry = {
@@ -271,7 +272,7 @@ export class WiersectRouter {
 		return this
 	}
 
-	hears(pattern: string | RegExp, handler: RouterHandler): this {
+	hears(pattern: string | RegExp, handler: HearsHandler): this {
 		this.hearsRoutes.push({ matcher: pattern, handler })
 		return this
 	}
@@ -335,6 +336,19 @@ export class WiersectRouter {
 		}
 
 		return lines.join('\n').trim()
+	}
+
+	private tryMatchHears(route: HearsEntry, trimmedText: string): { matched: boolean; match?: RegExpExecArray } {
+		if (typeof route.matcher === 'string') {
+			const matched = this.caseSensitive
+				? trimmedText === route.matcher
+				: trimmedText.toLowerCase() === route.matcher.toLowerCase()
+			return { matched }
+		}
+
+		route.matcher.lastIndex = 0
+		const match = route.matcher.exec(trimmedText)
+		return match ? { matched: true, match } : { matched: false }
 	}
 
 	async dispatch(sock: SerializerSocketContext, raw: WAMessage): Promise<boolean> {
@@ -423,27 +437,24 @@ export class WiersectRouter {
 				}
 			}
 
-			// 3. Text / caption hears matcher
+			// 3. Text / caption hears matcher (supports pass-through via `await next()` or returning `false`)
 			if (trimmedText) {
 				for (const route of this.hearsRoutes) {
-					if (typeof route.matcher === 'string') {
-						const matched = this.caseSensitive
-							? trimmedText === route.matcher
-							: trimmedText.toLowerCase() === route.matcher.toLowerCase()
-						if (matched) {
-							await route.handler(ctx)
-							handled = true
-							return
-						}
-					} else {
-						route.matcher.lastIndex = 0
-						const match = route.matcher.exec(trimmedText)
-						if (match) {
-							ctx.match = match
-							await route.handler(ctx)
-							handled = true
-							return
-						}
+					const res = this.tryMatchHears(route, trimmedText)
+					if (!res.matched) {
+						continue
+					}
+
+					ctx.match = res.match
+					let passThrough = false
+					const next: RouterNext = async () => {
+						passThrough = true
+					}
+
+					const out = await route.handler(ctx, next)
+					if (!passThrough && out !== false) {
+						handled = true
+						return
 					}
 				}
 			}

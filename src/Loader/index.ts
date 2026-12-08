@@ -1,5 +1,5 @@
 import { type FSWatcher, promises as fs, watch } from 'node:fs'
-import { extname, join, resolve } from 'node:path'
+import { basename, extname, isAbsolute, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import type { WiersectPlugin } from '../Plugins'
 import { Filters, type RouterHandler, type RouterMiddleware, type WiersectRouter } from '../Router'
@@ -30,6 +30,8 @@ export type PluginLoaderHost = {
 	unregister?: (pluginName: string) => Promise<void> | void | Promise<boolean> | boolean
 }
 
+export type PluginLoaderIgnore = RegExp | ((filePath: string) => boolean)
+
 export type PluginLoaderOptions = {
 	/** Root directory containing `.js`, `.mjs`, or `.ts` command/plugin files */
 	directory: string
@@ -37,6 +39,8 @@ export type PluginLoaderOptions = {
 	extensions?: string[]
 	/** Recurse into subdirectories (default: `true`) */
 	recursive?: boolean
+	/** Optional custom ignore rule (`RegExp` tested against relative/full path, or predicate returning `true` to skip) */
+	ignore?: PluginLoaderIgnore
 	/** Optional error hook when a file fails to import or register */
 	onError?: (filePath: string, error: unknown) => void
 	/** Optional callback invoked whenever a file is loaded or hot-reloaded */
@@ -162,6 +166,7 @@ export class WiersectPluginLoader {
 	private readonly directory: string
 	private readonly extensions: Set<string>
 	private readonly recursive: boolean
+	private readonly ignore?: PluginLoaderIgnore
 	private readonly onError?: (filePath: string, error: unknown) => void
 	private readonly onLoad?: (info: LoadedFileRecord) => void
 	private readonly loaded = new Map<string, LoadedFileRecord>()
@@ -176,16 +181,64 @@ export class WiersectPluginLoader {
 		this.directory = resolve(options.directory)
 		this.extensions = new Set((options.extensions ?? ['.js', '.mjs', '.ts']).map(e => e.toLowerCase()))
 		this.recursive = options.recursive !== false
+		this.ignore = options.ignore
 		this.onError = options.onError
 		this.onLoad = options.onLoad
 	}
 
-	private isEligibleFile(filePath: string): boolean {
-		if (filePath.endsWith('.d.ts')) {
+	private hasUnderscoreRelativeSegment(absPath: string): boolean {
+		if (basename(absPath).startsWith('_')) {
+			return true
+		}
+
+		const rel = relative(this.directory, absPath)
+		if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+			return rel.split(/[\\/]/).some(segment => segment.startsWith('_'))
+		}
+
+		return false
+	}
+
+	private matchesCustomIgnore(absPath: string): boolean {
+		if (!this.ignore) {
 			return false
 		}
 
-		return this.extensions.has(extname(filePath).toLowerCase())
+		if (typeof this.ignore === 'function') {
+			return Boolean(this.ignore(absPath))
+		}
+
+		const normalizedAbs = absPath.replace(/\\/g, '/')
+		this.ignore.lastIndex = 0
+		if (this.ignore.test(normalizedAbs)) {
+			return true
+		}
+
+		const rel = relative(this.directory, absPath).replace(/\\/g, '/')
+		if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+			this.ignore.lastIndex = 0
+			return this.ignore.test(rel)
+		}
+
+		return false
+	}
+
+	private isEligibleFile(filePath: string): boolean {
+		const abs = resolve(filePath)
+		const base = basename(abs)
+		if (/\.d\.[cm]?ts$/i.test(base) || /\.(?:test|spec)\.[^./\\]+$/i.test(base)) {
+			return false
+		}
+
+		if (this.hasUnderscoreRelativeSegment(abs)) {
+			return false
+		}
+
+		if (!this.extensions.has(extname(base).toLowerCase())) {
+			return false
+		}
+
+		return !this.matchesCustomIgnore(abs)
 	}
 
 	private async scanDir(dir: string): Promise<string[]> {
@@ -194,6 +247,10 @@ export class WiersectPluginLoader {
 		for (const entry of entries) {
 			const full = join(dir, entry.name)
 			if (entry.isDirectory() && this.recursive) {
+				if (entry.name.startsWith('_') || this.matchesCustomIgnore(full)) {
+					continue
+				}
+
 				files.push(...(await this.scanDir(full)))
 			} else if (entry.isFile() && this.isEligibleFile(full)) {
 				files.push(full)
