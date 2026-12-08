@@ -7,11 +7,16 @@ import {
 	decodeBinaryNode,
 	encodeBinaryNode,
 	getBinaryNodeChildUInt,
+	isJidGroup,
+	isLidUser,
+	isPnUser,
 	jidDecode,
 	jidEncode,
 	jidNormalizedUser,
+	S_WHATSAPP_NET,
 	transferDevice
 } from '../../WABinary'
+import { TAGS, TOKEN_MAP } from '../../WABinary/constants'
 
 describe('WABinary encode/decode & JID utilities', () => {
 	it('round-trips nested binary nodes with attributes, text, and binary children', async () => {
@@ -97,6 +102,73 @@ describe('WABinary encode/decode & JID utilities', () => {
 
 		expect(transferDevice('62812345:9@s.whatsapp.net', 'not-a-jid')).toBe('not-a-jid')
 		expect(transferDevice('62812345:9@s.whatsapp.net', '100001@lid')).toBe('100001:9@lid')
+	})
+
+	it('encodes domain-only JIDs (@s.whatsapp.net, @g.us, @call, @c.us) as JID_PAIR (0xFA) instead of raw BINARY_8', async () => {
+		expect(jidDecode(S_WHATSAPP_NET)).toEqual({
+			server: 's.whatsapp.net',
+			user: '',
+			domainType: 0,
+			device: undefined
+		})
+		expect(jidDecode('@c.us')).toEqual({
+			server: 'c.us',
+			user: '',
+			domainType: 0,
+			device: undefined
+		})
+		expect(jidDecode('@g.us')).toEqual({
+			server: 'g.us',
+			user: '',
+			domainType: 0,
+			device: undefined
+		})
+		expect(jidDecode('@call')).toEqual({
+			server: 'call',
+			user: '',
+			domainType: 0,
+			device: undefined
+		})
+
+		// Wire-level byte assertion for pair-device ACK (`to: '@s.whatsapp.net'`)
+		const pairAckEncoded = encodeBinaryNode({
+			tag: 'iq',
+			attrs: { to: S_WHATSAPP_NET, type: 'result', id: '3549100781' }
+		})
+		const waNetPairBytes = Buffer.from([TAGS.JID_PAIR, TAGS.LIST_EMPTY, TOKEN_MAP['s.whatsapp.net']!.index])
+		expect(pairAckEncoded.includes(waNetPairBytes)).toBe(true)
+		expect(pairAckEncoded.includes(Buffer.from(S_WHATSAPP_NET))).toBe(false)
+		const pairAckDecoded = await decodeBinaryNode(pairAckEncoded)
+		expect(pairAckDecoded.attrs.to).toBe(S_WHATSAPP_NET)
+
+		// Wire-level byte assertion for global group queries (`to: '@g.us'`)
+		const groupIqEncoded = encodeBinaryNode({
+			tag: 'iq',
+			attrs: { to: '@g.us', xmlns: 'w:g2', type: 'get', id: 'grp-1' }
+		})
+		const groupPairBytes = Buffer.from([TAGS.JID_PAIR, TAGS.LIST_EMPTY, TOKEN_MAP['g.us']!.index])
+		expect(groupIqEncoded.includes(groupPairBytes)).toBe(true)
+		expect(groupIqEncoded.includes(Buffer.from('@g.us'))).toBe(false)
+		expect((await decodeBinaryNode(groupIqEncoded)).attrs.to).toBe('@g.us')
+
+		// Wire-level byte assertion for call link queries (`to: '@call'`)
+		const callIqEncoded = encodeBinaryNode({
+			tag: 'iq',
+			attrs: { to: '@call', xmlns: 'fb:thrift_iq', type: 'set', id: 'call-1' }
+		})
+		const callPairBytes = Buffer.from([TAGS.JID_PAIR, TAGS.LIST_EMPTY, TOKEN_MAP['call']!.index])
+		expect(callIqEncoded.includes(callPairBytes)).toBe(true)
+		expect((await decodeBinaryNode(callIqEncoded)).attrs.to).toBe('@call')
+
+		// Hardening checks: malformed domain/user JIDs remain rejected and domain-only JIDs are never treated as user/group rooms
+		expect(jidDecode('@company.com')).toBeUndefined()
+		expect(jidDecode('@')).toBeUndefined()
+		expect(jidDecode(':1@s.whatsapp.net')).toBeUndefined()
+		expect(jidDecode('_1@s.whatsapp.net')).toBeUndefined()
+		expect(isPnUser(S_WHATSAPP_NET)).toBe(false)
+		expect(isJidGroup('@g.us')).toBe(false)
+		expect(isLidUser('@lid')).toBe(false)
+		expect(areJidsSameUser(S_WHATSAPP_NET, S_WHATSAPP_NET)).toBe(false)
 	})
 
 	it('handles generic-utils bounds and undefined nodes safely', () => {

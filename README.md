@@ -1,12 +1,12 @@
 # @wiersect/wacore
 
-Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.2.0)** — an end-to-end omnichannel, AI, automation, CRM, RBAC, commerce, media, security, and fleet ecosystem shipping **45 ESM subpath exports**, first-class custom Crockford Base32 phone pairing, bidirectional `@lid` ↔ PN resolution, SQLite state persistence for RBAC/Economy/Cart, an official `wacore` CLI binary, an optional opt-in **SentinelX Tools** SDK (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
+Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.2.1)** — an end-to-end omnichannel, AI, automation, CRM, RBAC, commerce, media, security, and fleet ecosystem shipping **45 ESM subpath exports**, first-class custom Crockford Base32 phone pairing, bidirectional `@lid` ↔ PN resolution, SQLite state persistence for RBAC/Economy/Cart, an official `wacore` CLI binary, an optional opt-in **SentinelX Tools** SDK (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
 
 > Distributed under the **MIT License**. See [LICENSE](./LICENSE).
 
 ---
 
-## Platform Pillars (v4.2.0 — 45 Modular Subpaths)
+## Platform Pillars (v4.2.1 — 45 Modular Subpaths)
 
 - **Hardened Multi-Device Protocol & First-Class Pairing (`@wiersect/wacore/client`, `@wiersect/wacore/pairing`, `@wiersect/wacore/serializer`, `@wiersect/wacore/router`)**: First-class `connectWiersect({ pairing: { phoneNumber, customCode }, autoFetchVersion: true })`, strict Crockford Base32 validation, automatic recovery of incomplete half-paired sessions, bidirectional `@lid` ↔ `@s.whatsapp.net` envelope & group metadata mapping, automatic `ctx.senderPn` resolution, auto `<bot biz_bot="1"/>` on 1:1 interactive UI, `viewOnceMessageV2` / `V2Extension`, and `ptvMessage` support.
 
@@ -24,7 +24,7 @@ Modular, zero-backdoor **WhatsApp Multi-Device Ultra Platform (v4.2.0)** — an 
 
 ```bash
 # Install directly from the GitHub Release tarball (recommended)
-npm install https://github.com/wiersect/wacore/releases/download/v4.2.0/wiersect-wacore-4.2.0.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v4.2.1/wiersect-wacore-4.2.1.tgz
 
 # Scaffold a ready-to-run TypeScript bot + Dockerfile (add --with-sentinelx to opt in)
 npx wacore init my-bot --template store-bot

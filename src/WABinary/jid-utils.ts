@@ -58,6 +58,26 @@ const VALID_JID_SERVERS = new Set<string>([
 	'interop'
 ])
 
+const resolveDomainType = (server: string, agent?: string): WAJIDDomains | number => {
+	if (server === 'lid') {
+		return WAJIDDomains.LID
+	}
+
+	if (server === 'hosted') {
+		return WAJIDDomains.HOSTED
+	}
+
+	if (server === 'hosted.lid') {
+		return WAJIDDomains.HOSTED_LID
+	}
+
+	if (agent) {
+		return parseInt(agent, 10)
+	}
+
+	return WAJIDDomains.WHATSAPP
+}
+
 export const jidDecode = (jid: string | undefined): FullJid | undefined => {
 	// todo: investigate how to implement hosted ids in this case
 	if (typeof jid !== 'string' || /\s/.test(jid)) {
@@ -65,13 +85,22 @@ export const jidDecode = (jid: string | undefined): FullJid | undefined => {
 	}
 
 	const sepIdx = jid.indexOf('@')
-	if (sepIdx <= 0) {
+	if (sepIdx < 0) {
 		return undefined
 	}
 
 	const server = jid.slice(sepIdx + 1)
 	if (!VALID_JID_SERVERS.has(server)) {
 		return undefined
+	}
+
+	if (sepIdx === 0) {
+		return {
+			server: server as JidServer,
+			user: '',
+			domainType: resolveDomainType(server),
+			device: undefined
+		}
 	}
 
 	const userCombined = jid.slice(0, sepIdx)
@@ -95,21 +124,10 @@ export const jidDecode = (jid: string | undefined): FullJid | undefined => {
 		return undefined
 	}
 
-	let domainType = WAJIDDomains.WHATSAPP
-	if (server === 'lid') {
-		domainType = WAJIDDomains.LID
-	} else if (server === 'hosted') {
-		domainType = WAJIDDomains.HOSTED
-	} else if (server === 'hosted.lid') {
-		domainType = WAJIDDomains.HOSTED_LID
-	} else if (agent) {
-		domainType = parseInt(agent)
-	}
-
 	return {
 		server: server as JidServer,
 		user,
-		domainType,
+		domainType: resolveDomainType(server, agent),
 		device: device ? +device : undefined
 	}
 }
@@ -122,23 +140,25 @@ export const areJidsSameUser = (jid1: string | undefined, jid2: string | undefin
 }
 
 /** is the jid Meta AI */
-export const isJidMetaAI = (jid: string | undefined) => jid?.endsWith('@bot')
+export const isJidMetaAI = (jid: string | undefined) => Boolean(jid && jid.length > 4 && jid.endsWith('@bot'))
 /** is the jid a PN user */
-export const isPnUser = (jid: string | undefined) => jid?.endsWith('@s.whatsapp.net')
+export const isPnUser = (jid: string | undefined) => Boolean(jid && jid.length > 15 && jid.endsWith('@s.whatsapp.net'))
 /** is the jid a LID */
-export const isLidUser = (jid: string | undefined) => jid?.endsWith('@lid')
+export const isLidUser = (jid: string | undefined) => Boolean(jid && jid.length > 4 && jid.endsWith('@lid'))
 /** is the jid a broadcast */
-export const isJidBroadcast = (jid: string | undefined) => jid?.endsWith('@broadcast')
+export const isJidBroadcast = (jid: string | undefined) => Boolean(jid && jid.length > 10 && jid.endsWith('@broadcast'))
 /** is the jid a group */
-export const isJidGroup = (jid: string | undefined) => jid?.endsWith('@g.us')
+export const isJidGroup = (jid: string | undefined) => Boolean(jid && jid.length > 5 && jid.endsWith('@g.us'))
 /** is the jid the status broadcast */
 export const isJidStatusBroadcast = (jid: string) => jid === 'status@broadcast'
 /** is the jid a newsletter */
-export const isJidNewsletter = (jid: string | undefined) => jid?.endsWith('@newsletter')
+export const isJidNewsletter = (jid: string | undefined) =>
+	Boolean(jid && jid.length > 11 && jid.endsWith('@newsletter'))
 /** is the jid a hosted PN */
-export const isHostedPnUser = (jid: string | undefined) => jid?.endsWith('@hosted')
+export const isHostedPnUser = (jid: string | undefined) => Boolean(jid && jid.length > 7 && jid.endsWith('@hosted'))
 /** is the jid a hosted LID */
-export const isHostedLidUser = (jid: string | undefined) => jid?.endsWith('@hosted.lid')
+export const isHostedLidUser = (jid: string | undefined) =>
+	Boolean(jid && jid.length > 11 && jid.endsWith('@hosted.lid'))
 
 const botRegexp = /^1313555\d{4}$|^131655500\d{2}$/
 
