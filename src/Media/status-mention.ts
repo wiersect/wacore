@@ -10,7 +10,7 @@ import type {
 } from '../Types'
 import { delay } from '../Utils/generics'
 import { generateWAMessageFromContent } from '../Utils/messages'
-import { isJidGroup, jidNormalizedUser, STORIES_JID } from '../WABinary'
+import { isJidGroup, isLidUser, isPnUser, jidNormalizedUser, STORIES_JID } from '../WABinary'
 
 export type StatusMentionOptions = {
 	backgroundColor?: string
@@ -30,6 +30,11 @@ export type StatusMentionResult = {
 export type StatusMentionCapableSocket = {
 	authState: { creds: { me?: { id?: string } } }
 	groupMetadata: (jid: string) => Promise<GroupMetadata>
+	signalRepository?: {
+		lidMapping?: {
+			getPNForLID?: (lid: string) => Promise<string | null>
+		}
+	}
 	sendMessage: (
 		jid: string,
 		content: AnyMessageContent,
@@ -70,21 +75,38 @@ export const sendStatusMentionMessage = async (
 		}
 	}
 
+	const addResolvedRecipient = async (jid: string | undefined, explicitPn?: string | undefined) => {
+		if (explicitPn && isPnUser(explicitPn)) {
+			addRecipient(explicitPn)
+			return
+		}
+
+		if (jid && isLidUser(jid) && sock.signalRepository?.lidMapping?.getPNForLID) {
+			const mappedPn = await sock.signalRepository.lidMapping.getPNForLID(jid).catch(() => null)
+			if (mappedPn) {
+				addRecipient(mappedPn)
+				return
+			}
+		}
+
+		addRecipient(jid)
+	}
+
 	addRecipient(userJid)
 	for (const extra of options.statusJidList || []) {
-		addRecipient(extra)
+		await addResolvedRecipient(extra)
 	}
 
 	for (const target of normalizedTargets) {
 		if (!isJidGroup(target)) {
-			recipientSet.add(target)
+			await addResolvedRecipient(target)
 			continue
 		}
 
 		try {
 			const meta = await sock.groupMetadata(target)
 			for (const participant of meta.participants) {
-				addRecipient(participant.id)
+				await addResolvedRecipient(participant.id, participant.phoneNumber)
 			}
 		} catch {
 			// Continue even if group metadata could not be fetched

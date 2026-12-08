@@ -15,9 +15,53 @@ import {
 } from '../WABinary'
 import { makeChatsSocket } from './chats'
 
+const collectGroupLidMappings = (metas: GroupMetadata[]): { lid: string; pn: string }[] => {
+	const seen = new Set<string>()
+	const pairs: { lid: string; pn: string }[] = []
+	const pushPair = (lid: string | undefined, pn: string | undefined) => {
+		if (!lid || !pn || !isLidUser(lid) || !isPnUser(pn)) {
+			return
+		}
+
+		const key = `${lid}:${pn}`
+		if (seen.has(key)) {
+			return
+		}
+
+		seen.add(key)
+		pairs.push({ lid, pn })
+	}
+
+	for (const meta of metas) {
+		pushPair(meta.owner, meta.ownerPn)
+		pushPair(meta.subjectOwner, meta.subjectOwnerPn)
+		pushPair(meta.descOwner, meta.descOwnerPn)
+		for (const p of meta.participants) {
+			if (isLidUser(p.id) && p.phoneNumber) {
+				pushPair(p.id, p.phoneNumber)
+			} else if (isPnUser(p.id) && p.lid) {
+				pushPair(p.lid, p.id)
+			}
+		}
+	}
+
+	return pairs
+}
+
 export const makeGroupsSocket = (config: SocketConfig) => {
 	const sock = makeChatsSocket(config)
 	const { authState, ev, query, upsertMessage } = sock
+
+	const storeGroupLidMappings = async (metas: GroupMetadata[]) => {
+		const pairs = collectGroupLidMappings(metas)
+		if (!pairs.length) {
+			return
+		}
+
+		await sock.signalRepository?.lidMapping
+			?.storeLIDPNMappings(pairs)
+			.catch(err => config.logger.debug({ err, count: pairs.length }, 'failed to store group LID-PN mappings'))
+	}
 
 	const groupQuery = async (jid: string, type: 'get' | 'set', content: BinaryNode[]) =>
 		query({
@@ -32,7 +76,9 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 
 	const groupMetadata = async (jid: string) => {
 		const result = await groupQuery(jid, 'get', [{ tag: 'query', attrs: { request: 'interactive' } }])
-		return extractGroupMetadata(result)
+		const meta = extractGroupMetadata(result)
+		await storeGroupLidMappings([meta])
+		return meta
 	}
 
 	const groupFetchAllParticipating = async () => {
@@ -68,8 +114,9 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 			}
 		}
 
-		// TODO: properly parse LID / PN DATA
-		sock.ev.emit('groups.update', Object.values(data))
+		const metas = Object.values(data)
+		await storeGroupLidMappings(metas)
+		sock.ev.emit('groups.update', metas)
 
 		return data
 	}
@@ -102,7 +149,9 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 					}))
 				}
 			])
-			return extractGroupMetadata(result)
+			const meta = extractGroupMetadata(result)
+			await storeGroupLidMappings([meta])
+			return meta
 		},
 		groupLeave: async (id: string) => {
 			await groupQuery('@g.us', 'set', [
@@ -278,7 +327,9 @@ export const makeGroupsSocket = (config: SocketConfig) => {
 		),
 		groupGetInviteInfo: async (code: string) => {
 			const results = await groupQuery('@g.us', 'get', [{ tag: 'invite', attrs: { code } }])
-			return extractGroupMetadata(results)
+			const meta = extractGroupMetadata(results)
+			await storeGroupLidMappings([meta])
+			return meta
 		},
 		groupToggleEphemeral: async (jid: string, ephemeralExpiration: number) => {
 			const content: BinaryNode = ephemeralExpiration

@@ -35,16 +35,28 @@ const storeMappingFromEnvelope = async (
 	decryptionJid: string,
 	logger: ILogger
 ): Promise<void> => {
-	// TODO: Handle hosted IDs
 	const { senderAlt } = extractAddressingContext(stanza)
+	if (!senderAlt) {
+		return
+	}
 
-	if (senderAlt && isLidUser(senderAlt) && isPnUser(sender) && decryptionJid === sender) {
+	if (isLidUser(senderAlt) && isPnUser(sender)) {
 		try {
 			await repository.lidMapping.storeLIDPNMappings([{ lid: senderAlt, pn: sender }])
-			await repository.migrateSession(sender, senderAlt)
-			logger.debug({ sender, senderAlt }, 'Stored LID mapping from envelope')
+			if (decryptionJid === sender) {
+				await repository.migrateSession(sender, senderAlt)
+			}
+
+			logger.debug({ sender, senderAlt }, 'Stored PN->LID mapping from envelope')
 		} catch (error) {
-			logger.warn({ sender, senderAlt, error }, 'Failed to store LID mapping')
+			logger.warn({ sender, senderAlt, error }, 'Failed to store PN->LID mapping')
+		}
+	} else if (isLidUser(sender) && isPnUser(senderAlt)) {
+		try {
+			await repository.lidMapping.storeLIDPNMappings([{ lid: sender, pn: senderAlt }])
+			logger.debug({ sender, senderAlt }, 'Stored LID->PN mapping from envelope')
+		} catch (error) {
+			logger.warn({ sender, senderAlt, error }, 'Failed to store LID->PN mapping')
 		}
 	}
 }

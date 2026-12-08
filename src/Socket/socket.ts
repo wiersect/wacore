@@ -559,6 +559,7 @@ export const makeSocket = (config: SocketConfig) => {
 	const ev = makeEventBuffer(logger)
 
 	const { creds } = authState
+	const isSessionRegistered = () => Boolean(creds.me?.id && (!creds.pairingCode || creds.registered || creds.account))
 	// add transaction capability
 	const keys = addTransactionCapability(authState.keys, logger, transactionOpts)
 	const signalRepository = makeSignalRepository({ creds, keys }, logger, pnFromLIDUSync)
@@ -645,11 +646,11 @@ export const makeSocket = (config: SocketConfig) => {
 		const keyEnc = noise.processHandshake(handshake, creds.noiseKey)
 
 		let node: proto.IClientPayload
-		if (!creds.me) {
+		if (!isSessionRegistered()) {
 			node = generateRegistrationNode(creds, config)
 			logger.info({ node }, 'not logged in, attempting registration...')
 		} else {
-			node = generateLoginNode(creds.me.id, config)
+			node = generateLoginNode(creds.me!.id, config)
 			logger.info({ node }, 'logging in...')
 		}
 
@@ -663,7 +664,6 @@ export const makeSocket = (config: SocketConfig) => {
 			}).finish()
 		)
 		await noise.finishInit()
-		startKeepAliveRequest()
 	}
 
 	const getAvailablePreKeysOnServer = async () => {
@@ -936,7 +936,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 		process.nextTick(() => {
 			if (closed) return
-			if (creds.me?.id) {
+			if (isSessionRegistered()) {
 				// start buffering important events
 				// if we're logged in
 				ev.buffer()
@@ -1013,7 +1013,7 @@ export const makeSocket = (config: SocketConfig) => {
 					statusCode,
 					initiatedBy,
 					attempt: reconnectAttempt + 1,
-					isLoggedIn: !!authState.creds.me?.id
+					isLoggedIn: isSessionRegistered()
 				})
 			} catch (err) {
 				logger.error({ err }, 'reconnect policy threw; not reconnecting')
@@ -1271,6 +1271,10 @@ export const makeSocket = (config: SocketConfig) => {
 
 		clearInterval(keepAliveReq)
 		keepAliveReq = setInterval(() => {
+			if (status !== 'open') {
+				return
+			}
+
 			if (!lastDateRecv) {
 				lastDateRecv = new Date()
 			}
@@ -1474,7 +1478,7 @@ export const makeSocket = (config: SocketConfig) => {
 
 			const refNode = refNodes.shift()
 			if (!refNode) {
-				void onConnectionEnd(new Boom('QR refs attempts ended', { statusCode: DisconnectReason.timedOut }), 'local')
+				void onConnectionEnd(new Boom('QR refs attempts ended', { statusCode: DisconnectReason.timedOut }), 'server')
 				return
 			}
 
@@ -1561,6 +1565,8 @@ export const makeSocket = (config: SocketConfig) => {
 		ev.emit('creds.update', { me: { ...authState.creds.me!, lid: node.attrs.lid } })
 
 		status = 'open'
+		lastDateRecv = new Date()
+		startKeepAliveRequest()
 		reconnectAttempt = 0
 		ev.emit('connection.update', { connection: 'open' })
 		settleConnect()

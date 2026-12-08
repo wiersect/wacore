@@ -1,4 +1,5 @@
 import { Boom } from '@hapi/boom'
+import { openSqliteSnapshotTable, type SqliteDatabaseTarget, type SqliteSnapshotHandle } from '../Store/sqlite-kv'
 import { jidNormalizedUser } from '../WABinary'
 
 export type EconomyProfile = {
@@ -49,6 +50,7 @@ export class WiersectEconomyEngine {
 	private readonly dailyStreakBonus: number
 	private readonly dailyCooldownMs: number
 	private readonly xpScale: number
+	private sqliteHandle?: SqliteSnapshotHandle
 
 	constructor(options: EconomyOptions = {}) {
 		this.startingCoins = Math.max(0, options.startingCoins ?? 100)
@@ -56,6 +58,42 @@ export class WiersectEconomyEngine {
 		this.dailyStreakBonus = Math.max(0, options.dailyStreakBonus ?? 50)
 		this.dailyCooldownMs = Math.max(1_000, options.dailyCooldownMs ?? 24 * 60 * 60 * 1_000)
 		this.xpScale = Math.max(10, options.xpScale ?? 100)
+	}
+
+	private persistState(): void {
+		this.sqliteHandle?.save(this.exportSnapshot())
+	}
+
+	async bindSqlite(dbPathOrHandle: SqliteDatabaseTarget, namespace = 'economy'): Promise<this> {
+		this.close()
+		this.sqliteHandle = await openSqliteSnapshotTable(dbPathOrHandle, namespace)
+		const saved = this.sqliteHandle.load<EconomyProfile[]>()
+		if (Array.isArray(saved) && saved.length > 0) {
+			this.importSnapshot(saved)
+		} else {
+			this.persistState()
+		}
+
+		return this
+	}
+
+	close(): void {
+		this.sqliteHandle?.close()
+		this.sqliteHandle = undefined
+	}
+
+	exportSnapshot(): EconomyProfile[] {
+		return Array.from(this.profiles.values()).map(profile => ({ ...profile }))
+	}
+
+	importSnapshot(profiles: EconomyProfile[]): void {
+		this.profiles.clear()
+		for (const profile of profiles) {
+			const key = norm(profile.jid)
+			this.profiles.set(key, { ...profile, jid: key })
+		}
+
+		this.persistState()
 	}
 
 	private computeLevel(xp: number): number {
@@ -77,6 +115,7 @@ export class WiersectEconomyEngine {
 		assertFiniteNumber(delta, 'delta')
 		const profile = this.getProfile(jid)
 		profile.coins = Math.max(0, profile.coins + Math.round(delta))
+		this.persistState()
 		return profile
 	}
 
@@ -90,6 +129,7 @@ export class WiersectEconomyEngine {
 
 		profile.coins -= amt
 		profile.bank += amt
+		this.persistState()
 		return profile
 	}
 
@@ -103,6 +143,7 @@ export class WiersectEconomyEngine {
 
 		profile.bank -= amt
 		profile.coins += amt
+		this.persistState()
 		return profile
 	}
 
@@ -129,6 +170,7 @@ export class WiersectEconomyEngine {
 		const net = amt - tax
 		sender.coins -= amt
 		receiver.coins += net
+		this.persistState()
 		return { sent: net, tax, sender, receiver }
 	}
 
@@ -141,6 +183,7 @@ export class WiersectEconomyEngine {
 		const previousLevel = profile.level
 		profile.xp = Math.max(0, profile.xp + Math.max(0, Math.round(amount)))
 		profile.level = this.computeLevel(profile.xp)
+		this.persistState()
 		return {
 			profile,
 			leveledUp: profile.level > previousLevel,
@@ -162,6 +205,7 @@ export class WiersectEconomyEngine {
 		const reward = this.dailyBaseReward + (profile.streak - 1) * this.dailyStreakBonus
 		profile.coins += reward
 		profile.lastDailyAt = now
+		this.persistState()
 		return { ok: true, reward, streak: profile.streak, nextClaimInMs: this.dailyCooldownMs }
 	}
 
@@ -253,3 +297,12 @@ export class WiersectEconomyEngine {
 
 export const createEconomyEngine = (options?: EconomyOptions): WiersectEconomyEngine =>
 	new WiersectEconomyEngine(options)
+
+export const createSqliteEconomyEngine = async (
+	dbPathOrHandle: SqliteDatabaseTarget,
+	options?: EconomyOptions,
+	namespace = 'economy'
+): Promise<WiersectEconomyEngine> => {
+	const engine = new WiersectEconomyEngine(options)
+	return engine.bindSqlite(dbPathOrHandle, namespace)
+}

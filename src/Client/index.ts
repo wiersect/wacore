@@ -44,7 +44,13 @@ import {
 	WiersectDedupGuard,
 	WiersectDurableOutbox
 } from '../Outbox'
-import { type CustomPairingCodeOptions, requestCustomPairingCode } from '../Pairing'
+import {
+	type CustomPairingCodeOptions,
+	type CustomPairingResult,
+	normalizeCustomPairingCode,
+	normalizePhoneNumber,
+	requestCustomPairingCode
+} from '../Pairing'
 import type { PluginTeardown, WiersectPlugin } from '../Plugins'
 import { type WiersectQueueOptions, WiersectSendQueue } from '../Queue'
 import { createWiersectRedisStore } from '../Redis'
@@ -57,7 +63,12 @@ import {
 	type SentinelXClientOptions,
 	WiersectSentinelXClient
 } from '../SentinelX'
-import { type SerializedMessage, serializeMessage, type SerializerSocketContext } from '../Serializer'
+import {
+	resolveMessageSenderPn,
+	type SerializedMessage,
+	serializeMessage,
+	type SerializerSocketContext
+} from '../Serializer'
 import { useWiersectAuthState, type WiersectAuthHandle, type WiersectSessionTarget } from '../Session'
 import { makeCommunitiesSocket } from '../Socket/communities'
 import {
@@ -83,7 +94,7 @@ import type {
 	WAMessageKey,
 	WAPresence
 } from '../Types'
-import { delay } from '../Utils/generics'
+import { delay, fetchLatestWiersectVersion } from '../Utils/generics'
 import { isJidNewsletter, isJidStatusBroadcast } from '../WABinary'
 
 export type OfflineTransportOverrides = {
@@ -155,6 +166,15 @@ export type WiersectClientConfig = UserFacingSocketConfig & {
 	offlineTransport?: OfflineTransportOverrides
 }
 
+export type WiersectAutoPairingConfig = CustomPairingCodeOptions & {
+	phoneNumber: string
+	customCode?: string
+	/** Delay in ms after the first `pair-device` QR token before requesting pairing code (default: `1500`) */
+	delayMs?: number
+	/** Callback invoked whenever a pairing code is requested or refreshed on reconnect */
+	onCode?: (result: CustomPairingResult) => void | Promise<void>
+}
+
 export type WiersectConnectConfig = Omit<WiersectClientConfig, 'auth' | 'store'> & {
 	/**
 	 * Unified session target (`':memory:'`, `'redis://...'`, `'./session.db'` SQLite,
@@ -169,6 +189,16 @@ export type WiersectConnectConfig = Omit<WiersectClientConfig, 'auth' | 'store'>
 	 * `'./store.db'` (auto-opens `WiersectSqliteStore`), or `{ sqlitePath }`.
 	 */
 	store?: WiersectClientConfig['store'] | string | (WiersectStoreOptions & { sqlitePath?: string })
+	/**
+	 * Automatically fetch the latest WhatsApp Web client revision with a short timeout
+	 * and safe fallback to the bundled version when `version` is not manually provided.
+	 */
+	autoFetchVersion?: boolean | { timeoutMs?: number; sourceUrl?: string }
+	/**
+	 * First-class phone-number pairing configuration: validates phone/Crockford code upfront,
+	 * waits for `pair-device` + `delayMs`, and auto-requests a fresh code if disconnected before login.
+	 */
+	pairing?: WiersectAutoPairingConfig
 }
 
 export type OnMessageOptions = {
@@ -433,6 +463,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 
 	const serializerContext: SerializerSocketContext = {
 		authState: sock.authState,
+		signalRepository: sock.signalRepository,
 		sendMessage: queuedSendMessage,
 		readMessages: effectiveReadMessages,
 		updateMediaMessage: sock.updateMediaMessage,
@@ -562,7 +593,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			return
 		}
 
-		const serialized = serialize(raw)
+		const serialized = await resolveMessageSenderPn(serializerContext, serialize(raw))
 
 		if (isNotify && routerOption !== false && router.hasRoutes) {
 			void router.dispatch(serializerContext, raw).catch(err => {
@@ -576,6 +607,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 				id: serialized.id,
 				chat: serialized.chat,
 				sender: serialized.sender,
+				senderPn: serialized.senderPn,
 				pushName: serialized.pushName,
 				isGroup: serialized.isGroup,
 				type: serialized.type,
@@ -663,6 +695,7 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			{
 				authState: sock.authState,
 				groupMetadata: effectiveGroupMetadata,
+				signalRepository: sock.signalRepository,
 				sendMessage: queuedSendMessage,
 				relayMessage: sock.relayMessage
 			},
@@ -1033,13 +1066,121 @@ export type ConnectedWiersectClient = WiersectClient & {
 	readonly sessionBackend: WiersectAuthHandle['backend'] | 'custom'
 }
 
+const fetchAutoVersionSafe = async (
+	option: boolean | { timeoutMs?: number; sourceUrl?: string },
+	logger?: WiersectClientConfig['logger']
+) => {
+	const timeoutMs = typeof option === 'object' ? (option.timeoutMs ?? 4_000) : 4_000
+	const sourceUrl = typeof option === 'object' ? option.sourceUrl : undefined
+	const controller = new AbortController()
+	const timer = setTimeout(() => controller.abort(), timeoutMs)
+	timer.unref?.()
+	try {
+		const res = await fetchLatestWiersectVersion({ signal: controller.signal, sourceUrl })
+		return res.version
+	} catch (err) {
+		logger?.debug({ err }, 'autoFetchVersion failed; falling back to bundled WA Web version')
+		return undefined
+	} finally {
+		clearTimeout(timer)
+	}
+}
+
+const attachAutoPairing = (
+	client: WiersectClient,
+	pairing: WiersectAutoPairingConfig,
+	logger?: WiersectClientConfig['logger']
+): (() => void) => {
+	let requestedForCycle = false
+	let active = true
+	let delayTimer: NodeJS.Timeout | undefined
+
+	const clearTimer = () => {
+		if (delayTimer) {
+			clearTimeout(delayTimer)
+			delayTimer = undefined
+		}
+	}
+
+	const isRegistered = () =>
+		Boolean(client.authState.creds.me?.id && (client.authState.creds.registered || client.authState.creds.account))
+
+	const detach = () => {
+		if (!active) {
+			return
+		}
+
+		active = false
+		clearTimer()
+		client.ev.off('connection.update', onConnectionUpdate)
+	}
+
+	const onConnectionUpdate = (update: BaileysEventMap['connection.update']) => {
+		if (!active) {
+			return
+		}
+
+		if (update.connection === 'open' || isRegistered()) {
+			detach()
+			return
+		}
+
+		if (update.connection === 'connecting' || update.connection === 'close') {
+			requestedForCycle = false
+			clearTimer()
+			return
+		}
+
+		if (!update.qr || requestedForCycle) {
+			return
+		}
+
+		requestedForCycle = true
+		const waitMs = Math.max(0, pairing.delayMs ?? 1500)
+		clearTimer()
+		delayTimer = setTimeout(() => {
+			delayTimer = undefined
+			if (!active || isRegistered()) {
+				return
+			}
+
+			void client
+				.requestCustomPairingCode(pairing.phoneNumber, pairing.customCode, {
+					padRandom: pairing.padRandom,
+					printBanner: pairing.printBanner ?? true,
+					useColor: pairing.useColor
+				})
+				.then(async result => {
+					if (active && pairing.onCode) {
+						await pairing.onCode(result)
+					}
+				})
+				.catch(err => {
+					requestedForCycle = false
+					logger?.warn({ err }, 'Automatic pairing code request failed')
+				})
+		}, waitMs)
+		delayTimer.unref?.()
+	}
+
+	client.ev.on('connection.update', onConnectionUpdate)
+	return detach
+}
+
 /**
  * High-level async one-liner to initialize auth state (`:memory:`, `redis://`, AES-256-GCM `.vault`,
  * single-file SQLite `.db`, or multi-file folder), optionally open a `WiersectSqliteStore` or
  * `WiersectRedisStore`, auto-wire `creds.update -> saveCreds`, and launch a `WiersectClient`.
  */
 export const connectWiersect = async (config: WiersectConnectConfig = {}): Promise<ConnectedWiersectClient> => {
-	const { session, auth: directAuth, store: storeOption, ...clientOptions } = config
+	const { session, auth: directAuth, store: storeOption, autoFetchVersion, pairing, ...clientOptions } = config
+
+	if (pairing) {
+		normalizePhoneNumber(pairing.phoneNumber)
+		if (pairing.customCode !== undefined) {
+			normalizeCustomPairingCode(pairing.customCode, { padRandom: pairing.padRandom })
+		}
+	}
 
 	let authHandle: WiersectAuthHandle | undefined
 	let createdStore: WiersectStoreContract | undefined
@@ -1054,6 +1195,22 @@ export const connectWiersect = async (config: WiersectConnectConfig = {}): Promi
 			authState = authHandle.state
 			sessionBackend = authHandle.backend
 		}
+
+		// Clean up dirty half-paired credentials (e.g. disconnected after requestPairingCode before pair-success)
+		if (authState.creds.me && !authState.creds.registered && !authState.creds.account) {
+			clientOptions.logger?.warn(
+				{ staleMe: authState.creds.me.id },
+				'Detected incomplete half-paired session credentials; resetting pre-registration state to prevent 401 loggedOut'
+			)
+			authState.creds.me = undefined
+			authState.creds.pairingCode = undefined
+			await authHandle?.saveCreds()
+		}
+
+		const resolvedVersion =
+			!clientOptions.version && autoFetchVersion
+				? await fetchAutoVersionSafe(autoFetchVersion, clientOptions.logger)
+				: clientOptions.version
 
 		let resolvedStoreOption: WiersectClientConfig['store']
 		if (typeof storeOption === 'string') {
@@ -1089,6 +1246,7 @@ export const connectWiersect = async (config: WiersectConnectConfig = {}): Promi
 
 		const client = createWiersectClient({
 			...clientOptions,
+			...(resolvedVersion ? { version: resolvedVersion } : {}),
 			...(effectiveAutoReconnect !== undefined ? { autoReconnect: effectiveAutoReconnect } : {}),
 			auth: authState,
 			store: resolvedStoreOption
@@ -1118,9 +1276,15 @@ export const connectWiersect = async (config: WiersectConnectConfig = {}): Promi
 				}
 			: undefined
 
+		const detachAutoPairing =
+			pairing && !(authState.creds.me?.id && (authState.creds.registered || authState.creds.account))
+				? attachAutoPairing(client, pairing, clientOptions.logger)
+				: undefined
+
 		const closeSession = (): Promise<void> => {
 			if (!closeSessionPromise) {
 				closeSessionPromise = (async () => {
+					detachAutoPairing?.()
 					if (onCredsUpdate) {
 						client.ev.off('creds.update', onCredsUpdate)
 					}
@@ -1138,6 +1302,7 @@ export const connectWiersect = async (config: WiersectConnectConfig = {}): Promi
 		}
 
 		client.registerSocketEndHandler(async () => {
+			detachAutoPairing?.()
 			await closeSession().catch(() => {})
 		})
 

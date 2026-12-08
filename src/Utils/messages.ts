@@ -37,7 +37,7 @@ import type {
 	WATextMessage
 } from '../Types'
 import { WAMessageStatus, WAProto } from '../Types'
-import { isJidGroup, isJidNewsletter, isJidStatusBroadcast, jidNormalizedUser } from '../WABinary'
+import { isJidGroup, isJidNewsletter, isJidStatusBroadcast, isLidUser, jidNormalizedUser } from '../WABinary'
 import { sha256 } from './crypto'
 import { generateMessageIDV2, getKeyAuthor, unixTimestampSeconds } from './generics'
 import type { ILogger } from './logger'
@@ -891,7 +891,7 @@ export const generateWAMessageContent = async (
 	}
 
 	if (hasOptionalProperty(message, 'viewOnce') && !!message.viewOnce) {
-		m = { viewOnceMessage: { message: m } }
+		m = m.audioMessage ? { viewOnceMessageV2Extension: { message: m } } : { viewOnceMessageV2: { message: m } }
 	}
 
 	if (hasOptionalProperty(message, 'edit')) {
@@ -918,12 +918,16 @@ export const generateWAMessageContent = async (
 	if (
 		m.interactiveMessage ||
 		m.viewOnceMessage?.message?.interactiveMessage ||
+		m.viewOnceMessageV2?.message?.interactiveMessage ||
 		m.templateMessage ||
 		m.buttonsMessage ||
 		m.listMessage ||
 		m.viewOnceMessage?.message?.templateMessage ||
 		m.viewOnceMessage?.message?.buttonsMessage ||
-		m.viewOnceMessage?.message?.listMessage
+		m.viewOnceMessage?.message?.listMessage ||
+		m.viewOnceMessageV2?.message?.templateMessage ||
+		m.viewOnceMessageV2?.message?.buttonsMessage ||
+		m.viewOnceMessageV2?.message?.listMessage
 	) {
 		m.messageContextInfo = {
 			deviceListMetadata: {},
@@ -956,11 +960,16 @@ export const generateWAMessageFromContent = (
 	const innerMessage = normalizeMessageContent(message)!
 	const key = getContentType(innerMessage)! as Exclude<keyof proto.IMessage, 'conversation'>
 	const timestamp = unixTimestampSeconds(options.timestamp)
-	const { quoted, userJid } = options
+	const { quoted, userJid, userLid } = options
 
 	if (quoted && !isJidNewsletter(jid)) {
+		const preferLidSelf =
+			Boolean(userLid) &&
+			(isLidUser(jid) || isLidUser(quoted.key.participant ?? undefined) || quoted.key.addressingMode === 'lid')
 		const participant = quoted.key.fromMe
-			? userJid // TODO: Add support for LIDs
+			? preferLidSelf
+				? userLid
+				: userJid
 			: quoted.participant || quoted.key.participant || quoted.key.remoteJid
 
 		let quotedMsg = normalizeMessageContent(quoted.message)!
@@ -1020,7 +1029,7 @@ export const generateWAMessageFromContent = (
 		message: message,
 		messageTimestamp: timestamp,
 		messageStubParameters: [],
-		participant: isJidGroup(jid) || isJidStatusBroadcast(jid) ? userJid : undefined, // TODO: Add support for LIDs
+		participant: isJidGroup(jid) || isJidStatusBroadcast(jid) ? userJid : isLidUser(jid) ? userLid : undefined,
 		status: WAMessageStatus.PENDING
 	}
 	return WAProto.WebMessageInfo.fromObject(messageJSON) as WAMessage

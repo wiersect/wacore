@@ -1,4 +1,5 @@
 import type { AiCompletionProvider, AiMessage } from '../Ai'
+import { WIERSECT_VERSION } from '../Branding'
 import type { WiersectMcpServer } from '../Mcp'
 import type { PluginHostClient, WiersectPlugin } from '../Plugins'
 import type { RouterContext } from '../Router'
@@ -1434,7 +1435,7 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 
 	return {
 		name: 'wiersect:sentinelx',
-		version: '4.1.0',
+		version: WIERSECT_VERSION,
 		setup: client => {
 			if (!client.router) {
 				return

@@ -1,8 +1,8 @@
 {
   "name": "@wiersect/wacore",
   "type": "module",
-  "version": "4.1.0",
-  "description": "Wiersect WhatsApp Multi-Device Ultra Platform v4.1 — 45 ESM Subpaths: Opt-In SentinelX Tools SDK, Zero-Dep QR/PNG, RBAC/VIP/Quotas, CRM Live-Agent Handoff, JSON Workflow DAG, Multi-Language i18n, Gamification Economy, Spintax Campaigns, AI Prompt-Injection Guard, Media Inspector/Transcode, Encrypted WBKP Backup, CLI, Web Dashboard, MCP Server & 9 Session Backends",
+  "version": "4.2.0",
+  "description": "Wiersect WhatsApp Multi-Device Ultra Platform v4.2 — 45 ESM Subpaths: Hardened MD Protocol, Custom Crockford Pairing, Bidirectional LID/PN Resolution, Auto-BizBot Interactive UI, SQLite RBAC/Economy/Cart, Opt-In SentinelX Tools SDK, Zero-Dep QR/PNG, CRM, Workflows, i18n, Campaigns, AI Guard, Media Transcode, WBKP Backup, CLI, Dashboard, MCP & 9 Session Backends",
   "keywords": [
     "whatsapp",
     "whatsapp-api",

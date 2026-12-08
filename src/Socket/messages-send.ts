@@ -1328,7 +1328,9 @@ export const makeMessagesSocket = (
 				nodesToPush.push(getBizBinaryNode(effectiveContent ?? reportingMessage ?? message))
 			}
 
-			if (ai && is1on1Send && !hasBizBotNode(nodesToPush)) {
+			const shouldAttachBizBot =
+				ai === true || (ai !== false && !isNewsletter && !isRetryResend && shouldIncludeBizBinaryNode(effectiveContent))
+			if (shouldAttachBizBot && is1on1Send && !hasBizBotNode(nodesToPush)) {
 				nodesToPush.push({
 					tag: 'bot',
 					attrs: { biz_bot: '1' }
@@ -1932,6 +1934,7 @@ export const makeMessagesSocket = (
 				const generationOptions: MessageGenerationOptions = {
 					logger,
 					userJid,
+					userLid: sock.authState.creds.me?.lid,
 					getUrlInfo: text =>
 						getUrlInfo(text, {
 							thumbnailWidth: linkPreviewImageThumbnailWidth,
@@ -1972,7 +1975,8 @@ export const makeMessagesSocket = (
 				const isEventMsg = 'event' in content && !!content.event
 				const isPinMsg = 'pin' in content && !!content.pin
 				const isPollMessage = 'poll' in content && !!content.poll
-				const isAiMsg = Boolean(options.ai || ('ai' in content && content.ai))
+				const explicitAi = options.ai !== undefined ? options.ai : 'ai' in content ? content.ai : undefined
+				const isAiMsg = explicitAi === true
 				const additionalAttributes: BinaryNodeAttributes = { ...(options.additionalAttributes || {}) }
 				const additionalNodes: BinaryNode[] = [...(options.additionalNodes || [])]
 
@@ -2028,7 +2032,7 @@ export const makeMessagesSocket = (
 					statusJidList: options.statusJidList,
 					additionalNodes,
 					addBizNode: options.addBizNode,
-					ai: isAiMsg,
+					ai: explicitAi,
 					newsletterMessage: fullMsg
 				})
 

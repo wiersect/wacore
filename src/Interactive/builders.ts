@@ -135,7 +135,6 @@ export const prepareInteractiveHeaderMedia = async (
 		return prepareMedia(
 			{
 				image: input.image,
-				caption: input.caption,
 				jpegThumbnail
 			},
 			options
@@ -146,7 +145,6 @@ export const prepareInteractiveHeaderMedia = async (
 		return prepareMedia(
 			{
 				video: input.video,
-				caption: input.caption,
 				gifPlayback: input.gifPlayback,
 				jpegThumbnail
 			},
@@ -159,8 +157,7 @@ export const prepareInteractiveHeaderMedia = async (
 			{
 				document: input.document,
 				mimetype: input.mimetype || 'application/pdf',
-				fileName: input.fileName,
-				caption: input.caption
+				fileName: input.fileName
 			},
 			options
 		)

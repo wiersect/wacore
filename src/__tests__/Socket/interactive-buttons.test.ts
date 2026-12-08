@@ -414,6 +414,43 @@ describe('interactive buttons modification', () => {
 			expect(getBinaryNodeChild(groupStanza, 'biz')).toBeDefined()
 		})
 
+		it('auto-attaches <bot biz_bot="1"/> on 1:1 interactiveButtons unless ai:false, and omits <bot> on plain text and groups', async () => {
+			await sock.sendMessage(peer, {
+				text: 'Auto biz_bot 1:1',
+				interactiveButtons: [{ id: 'go', text: 'Go' }]
+			})
+
+			const autoPrivateStanza = sendNode.mock.calls[0]![0]
+			expect(getBinaryNodeChild(autoPrivateStanza, 'biz')).toBeDefined()
+			expect(getBinaryNodeChild(autoPrivateStanza, 'bot')?.attrs).toEqual({ biz_bot: '1' })
+
+			await sock.sendMessage(
+				peer,
+				{
+					text: 'Opt-out biz_bot',
+					interactiveButtons: [{ id: 'go', text: 'Go' }]
+				},
+				{ ai: false }
+			)
+
+			const optOutStanza = sendNode.mock.calls[1]![0]
+			expect(getBinaryNodeChild(optOutStanza, 'biz')).toBeDefined()
+			expect(getBinaryNodeChild(optOutStanza, 'bot')).toBeUndefined()
+
+			await sock.sendMessage(peer, { text: 'Plain text 1:1' })
+			const plainStanza = sendNode.mock.calls[2]![0]
+			expect(getBinaryNodeChild(plainStanza, 'biz')).toBeUndefined()
+			expect(getBinaryNodeChild(plainStanza, 'bot')).toBeUndefined()
+
+			await sock.sendMessage(group, {
+				text: 'Group interactive',
+				interactiveButtons: [{ id: 'go', text: 'Go' }]
+			})
+			const groupStanza = sendNode.mock.calls[3]![0]
+			expect(getBinaryNodeChild(groupStanza, 'biz')).toBeDefined()
+			expect(getBinaryNodeChild(groupStanza, 'bot')).toBeUndefined()
+		})
+
 		it('does not duplicate <biz> when caller supplies a custom <biz> node in additionalNodes', async () => {
 			await sock.sendMessage(
 				peer,

@@ -11,7 +11,7 @@ import type {
 } from '../Types'
 import type { ILogger } from '../Utils/logger'
 import { downloadMediaMessage, getContentType, getDevice } from '../Utils/messages'
-import { isJidGroup, isJidNewsletter, jidNormalizedUser, STORIES_JID } from '../WABinary'
+import { isJidGroup, isJidNewsletter, isLidUser, isPnUser, jidNormalizedUser, STORIES_JID } from '../WABinary'
 
 export type SerializerSocketContext = {
 	authState?: {
@@ -21,6 +21,12 @@ export type SerializerSocketContext = {
 				lid?: string
 				name?: string
 			}
+		}
+	}
+	signalRepository?: {
+		lidMapping?: {
+			getPNForLID?: (lid: string) => Promise<string | null>
+			getLIDForPN?: (pn: string) => Promise<string | null>
 		}
 	}
 	sendMessage: (
@@ -73,6 +79,10 @@ export type SerializedMessage = {
 	fromMe: boolean
 	sender: string
 	senderAlt: string | undefined
+	/** Resolved phone-number JID (`@s.whatsapp.net`) of the sender when available (including via LID mapping) */
+	senderPn: string | undefined
+	/** Resolved LID JID (`@lid`) of the sender when available */
+	senderLid: string | undefined
 	pushName: string | undefined
 	device: ReturnType<typeof getDevice>
 	type: MessageType | undefined
@@ -107,6 +117,7 @@ export type SerializedMessage = {
 const MEDIA_MESSAGE_TYPES = new Set<MessageType>([
 	'imageMessage',
 	'videoMessage',
+	'ptvMessage',
 	'audioMessage',
 	'documentMessage',
 	'stickerMessage'
@@ -278,6 +289,7 @@ export const extractMessageText = (content: proto.IMessage | null | undefined): 
 		unwrapped.extendedTextMessage?.text ||
 		unwrapped.imageMessage?.caption ||
 		unwrapped.videoMessage?.caption ||
+		unwrapped.ptvMessage?.caption ||
 		unwrapped.documentMessage?.caption ||
 		unwrapped.interactiveMessage?.body?.text ||
 		unwrapped.buttonsMessage?.contentText ||
@@ -287,6 +299,7 @@ export const extractMessageText = (content: proto.IMessage | null | undefined): 
 		unwrapped.pollCreationMessage?.name ||
 		unwrapped.pollCreationMessageV2?.name ||
 		unwrapped.pollCreationMessageV3?.name ||
+		unwrapped.pollCreationMessageV5?.name ||
 		unwrapped.eventMessage?.name ||
 		''
 	)
@@ -317,7 +330,26 @@ export const serializeMessage = (sock: SerializerSocketContext, raw: WAMessage):
 	const meId = normalizeJidSafe(sock.authState?.creds?.me?.id)
 	const meLid = normalizeJidSafe(sock.authState?.creds?.me?.lid)
 	const sender = fromMe ? meId : normalizeJidSafe(isGroup || isStatus ? key.participant || rawChat : rawChat)
-	const senderAlt = key.participantAlt || key.remoteJidAlt || undefined
+	const rawAlt = key.participantAlt || key.remoteJidAlt || undefined
+	const senderAlt = rawAlt ? normalizeJidSafe(rawAlt) : undefined
+	const senderPn = fromMe
+		? isPnUser(meId)
+			? meId
+			: undefined
+		: isPnUser(sender)
+			? sender
+			: senderAlt && isPnUser(senderAlt)
+				? senderAlt
+				: undefined
+	const senderLid = fromMe
+		? meLid && isLidUser(meLid)
+			? meLid
+			: undefined
+		: isLidUser(sender)
+			? sender
+			: senderAlt && isLidUser(senderAlt)
+				? senderAlt
+				: undefined
 
 	const { content, isViewOnce, isEdited } = unwrapMessageContent(raw.message)
 	const type = getContentType(content)
@@ -387,6 +419,8 @@ export const serializeMessage = (sock: SerializerSocketContext, raw: WAMessage):
 		fromMe,
 		sender,
 		senderAlt,
+		senderPn,
+		senderLid,
 		pushName: raw.pushName || undefined,
 		device: getDevice(id),
 		type,
@@ -430,4 +464,30 @@ export const serializeMessage = (sock: SerializerSocketContext, raw: WAMessage):
 				downloadContext
 			)
 	}
+}
+
+/**
+ * Enriches a `SerializedMessage` with `senderPn` by querying `signalRepository.lidMapping.getPNForLID()`
+ * whenever the sender arrived as an `@lid` without an inline phone-number alternate JID.
+ */
+export const resolveMessageSenderPn = async (
+	sock: SerializerSocketContext,
+	msg: SerializedMessage
+): Promise<SerializedMessage> => {
+	if (msg.senderPn || !msg.senderLid || !sock.signalRepository?.lidMapping?.getPNForLID) {
+		return msg
+	}
+
+	const mapped = await sock.signalRepository.lidMapping.getPNForLID(msg.senderLid).catch(() => null)
+	if (mapped) {
+		const normPn = normalizeJidSafe(mapped)
+		if (normPn) {
+			msg.senderPn = normPn
+			if (!msg.senderAlt) {
+				msg.senderAlt = normPn
+			}
+		}
+	}
+
+	return msg
 }

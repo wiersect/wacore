@@ -1,5 +1,6 @@
 import { Boom } from '@hapi/boom'
 import type { RouterContext, RouterMiddleware } from '../Router'
+import { openSqliteSnapshotTable, type SqliteDatabaseTarget, type SqliteSnapshotHandle } from '../Store/sqlite-kv'
 import { jidNormalizedUser } from '../WABinary'
 
 export type RbacRole = 'banned' | 'guest' | 'user' | 'vip' | 'moderator' | 'admin' | 'superadmin' | 'owner'
@@ -50,7 +51,14 @@ const DEFAULT_ROLE_PERMS: Record<RbacRole, string[]> = {
 
 const hasOwn = (obj: object, key: string): boolean => Object.prototype.hasOwnProperty.call(obj, key)
 
-const normJid = (jid: string): string => jidNormalizedUser(jid) || jid
+const normJid = (jid: string): string => {
+	const trimmed = jid.trim()
+	if (/^\+?\d{7,15}$/.test(trimmed)) {
+		return `${trimmed.replace(/\D/g, '')}@s.whatsapp.net`
+	}
+
+	return jidNormalizedUser(trimmed) || trimmed
+}
 
 const utcDayKey = (now: number): string => new Date(now).toISOString().slice(0, 10)
 
@@ -99,14 +107,54 @@ export class WiersectRbac {
 	private readonly users = new Map<string, RbacUserRecord>()
 	private readonly rolePermissions: Record<RbacRole, string[]>
 	private readonly dailyQuotas: Record<string, QuotaTierLimits>
+	private readonly initialOwners: string[]
+	private sqliteHandle?: SqliteSnapshotHandle
 
 	constructor(options: RbacOptions = {}) {
 		this.rolePermissions = { ...DEFAULT_ROLE_PERMS, ...(options.rolePermissions ?? {}) }
 		this.dailyQuotas = { ...(options.dailyQuotas ?? {}) }
+		this.initialOwners = [...(options.owners ?? [])]
 
-		for (const ownerJid of options.owners ?? []) {
+		for (const ownerJid of this.initialOwners) {
 			this.setRole(ownerJid, 'owner')
 		}
+	}
+
+	private persistState(): void {
+		this.sqliteHandle?.save(this.exportSnapshot())
+	}
+
+	async bindSqlite(dbPathOrHandle: SqliteDatabaseTarget, namespace = 'rbac'): Promise<this> {
+		this.close()
+		this.sqliteHandle = await openSqliteSnapshotTable(dbPathOrHandle, namespace)
+		const saved = this.sqliteHandle.load<RbacUserRecord[]>()
+		if (Array.isArray(saved) && saved.length > 0) {
+			this.users.clear()
+			for (const rec of saved) {
+				const normalized = normJid(rec.jid)
+				this.users.set(normalized, {
+					...rec,
+					jid: normalized,
+					permissions: [...rec.permissions],
+					quotaUsed: { ...rec.quotaUsed }
+				})
+			}
+
+			for (const ownerJid of this.initialOwners) {
+				const rec = this.getOrCreate(ownerJid)
+				rec.role = 'owner'
+				rec.baseRole = 'owner'
+			}
+		} else {
+			this.persistState()
+		}
+
+		return this
+	}
+
+	close(): void {
+		this.sqliteHandle?.close()
+		this.sqliteHandle = undefined
 	}
 
 	private getOrCreate(jid: string): RbacUserRecord {
@@ -129,24 +177,30 @@ export class WiersectRbac {
 		}
 	}
 
-	private resolveContextJids(ctx: Pick<RouterContext, 'sender' | 'senderAlt'>): string[] {
-		const primary = normJid(ctx.sender)
-		const alt = ctx.senderAlt ? normJid(ctx.senderAlt) : undefined
-		if (!alt || alt === primary) {
-			return [primary]
+	private resolveContextJids(
+		ctx: Pick<RouterContext, 'sender' | 'senderAlt'> & { senderPn?: string; senderLid?: string }
+	): string[] {
+		const rawCandidates = [ctx.senderPn, ctx.sender, ctx.senderAlt, ctx.senderLid].filter((j): j is string =>
+			Boolean(j)
+		)
+		const unique: string[] = []
+		for (const candidate of rawCandidates) {
+			const normalized = normJid(candidate)
+			if (normalized && !unique.includes(normalized)) {
+				unique.push(normalized)
+			}
 		}
 
-		const hasPrimary = this.users.has(primary)
-		const hasAlt = this.users.has(alt)
-		if (!hasPrimary && hasAlt) {
-			return [alt]
+		if (unique.length === 0) {
+			return [normJid(ctx.sender)]
 		}
 
-		if (hasPrimary && !hasAlt) {
-			return [primary]
+		const registered = unique.filter(j => this.users.has(j))
+		if (registered.length > 0) {
+			return registered
 		}
 
-		return hasPrimary && hasAlt ? [primary, alt] : [primary]
+		return [unique[0]!]
 	}
 
 	setRole(jid: string, role: RbacRole): RbacUserRecord {
@@ -161,6 +215,7 @@ export class WiersectRbac {
 			rec.baseRole = 'user'
 		}
 
+		this.persistState()
 		return rec
 	}
 
@@ -192,6 +247,7 @@ export class WiersectRbac {
 			rec.role = 'vip'
 		}
 
+		this.persistState()
 		return rec
 	}
 
@@ -213,6 +269,7 @@ export class WiersectRbac {
 		const rec = this.getOrCreate(jid)
 		if (!rec.permissions.includes(permission)) {
 			rec.permissions.push(permission)
+			this.persistState()
 		}
 	}
 
@@ -223,6 +280,7 @@ export class WiersectRbac {
 		}
 
 		rec.permissions = rec.permissions.filter(p => p !== permission)
+		this.persistState()
 	}
 
 	hasRole(jid: string, minRole: RbacRole, now = Date.now()): boolean {
@@ -247,6 +305,7 @@ export class WiersectRbac {
 
 		const rec = this.getOrCreate(jid)
 		rec.credits = Math.max(0, rec.credits + amount)
+		this.persistState()
 		return rec.credits
 	}
 
@@ -261,6 +320,7 @@ export class WiersectRbac {
 		}
 
 		rec.credits -= amount
+		this.persistState()
 		return true
 	}
 
@@ -306,6 +366,7 @@ export class WiersectRbac {
 		}
 
 		rec.quotaUsed[feature] = used + cost
+		this.persistState()
 		return { allowed: true, remaining: Math.max(0, limit - (rec.quotaUsed[feature] ?? 0)), limit }
 	}
 
@@ -330,6 +391,8 @@ export class WiersectRbac {
 				quotaUsed: { ...rec.quotaUsed }
 			})
 		}
+
+		this.persistState()
 	}
 
 	requireRole(minRole: RbacRole, onDeny?: (ctx: RouterContext) => void | Promise<void>): RouterMiddleware {
@@ -399,3 +462,12 @@ export class WiersectRbac {
 }
 
 export const createRbac = (options?: RbacOptions): WiersectRbac => new WiersectRbac(options)
+
+export const createSqliteRbac = async (
+	dbPathOrHandle: SqliteDatabaseTarget,
+	options?: RbacOptions,
+	namespace = 'rbac'
+): Promise<WiersectRbac> => {
+	const rbac = new WiersectRbac(options)
+	return rbac.bindSqlite(dbPathOrHandle, namespace)
+}

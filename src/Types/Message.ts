@@ -583,6 +583,7 @@ export type MiscMessageGenerationOptions = MinimalRelayOptions & {
 }
 export type MessageGenerationOptionsFromContent = MiscMessageGenerationOptions & {
 	userJid: string
+	userLid?: string
 }
 
 export type WAMediaUploadFunction = (

@@ -102,24 +102,29 @@ describe('@wiersect/wacore modules', () => {
 			expect(normalizePhoneNumber('+62 812-3456-7890')).toBe('6281234567890')
 			expect(() => normalizePhoneNumber('123')).toThrow()
 
-			expect(normalizeCustomPairingCode('wier-sect')).toEqual({
-				code: 'WIERSECT',
-				formatted: 'WIER-SECT'
+			expect(normalizeCustomPairingCode('w1er-sect')).toEqual({
+				code: 'W1ERSECT',
+				formatted: 'W1ER-SECT'
 			})
 
-			const padded = normalizeCustomPairingCode('wier', { padRandom: true })
-			expect(padded.code).toMatch(/^WIER[1-9A-HJ-NP-TV-Z]{4}$/)
-			expect(padded.formatted).toMatch(/^WIER-[1-9A-HJ-NP-TV-Z]{4}$/)
+			expect(() => normalizeCustomPairingCode('WIERSECT')).toThrow(/0, I, O, or U/)
+			expect(() => normalizeCustomPairingCode('BOTWA001')).toThrow(/0, I, O, or U/)
+			expect(() => normalizeCustomPairingCode('VELOXMD8')).toThrow(/0, I, O, or U/)
+			expect(() => normalizeCustomPairingCode('TESTUUUU')).toThrow(/0, I, O, or U/)
+
+			const padded = normalizeCustomPairingCode('w1er', { padRandom: true })
+			expect(padded.code).toMatch(/^W1ER[1-9A-HJ-NP-TV-Z]{4}$/)
+			expect(padded.formatted).toMatch(/^W1ER-[1-9A-HJ-NP-TV-Z]{4}$/)
 
 			const random = normalizeCustomPairingCode()
 			expect(random.code).toHaveLength(8)
-			expect(random.formatted).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/)
+			expect(random.formatted).toMatch(/^[1-9A-HJ-NP-TV-Z]{4}-[1-9A-HJ-NP-TV-Z]{4}$/)
 
 			const requestPairingCode = jest.fn(async (_phone: string, code?: string) => code ?? 'ABCDEFGH')
-			const res = await requestCustomPairingCode({ requestPairingCode }, '+62 811-2233-4455', 'wier-sect')
-			expect(requestPairingCode).toHaveBeenCalledWith('6281122334455', 'WIERSECT')
-			expect(res.formatted).toBe('WIER-SECT')
-			expect(res.banner).toContain('WIER-SECT')
+			const res = await requestCustomPairingCode({ requestPairingCode }, '+62 811-2233-4455', 'w1er-sect')
+			expect(requestPairingCode).toHaveBeenCalledWith('6281122334455', 'W1ERSECT')
+			expect(res.formatted).toBe('W1ER-SECT')
+			expect(res.banner).toContain('W1ER-SECT')
 		})
 	})
 

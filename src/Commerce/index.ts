@@ -1,6 +1,7 @@
 import { Boom } from '@hapi/boom'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { createCarousel, createInteractive } from '../Interactive'
+import { openSqliteSnapshotTable, type SqliteDatabaseTarget, type SqliteSnapshotHandle } from '../Store/sqlite-kv'
 import type { AnyRegularMessageContent } from '../Types'
 import { jidNormalizedUser } from '../WABinary'
 
@@ -58,6 +59,18 @@ type StoredCart = {
 	items: Map<string, { product: CommerceProduct; quantity: number }>
 	discountCode?: string
 	expiresAt: number
+}
+
+export type CartManagerSnapshot = {
+	products: CommerceProduct[]
+	discounts: DiscountRule[]
+	carts: Array<{
+		customerJid: string
+		items: Array<{ product: CommerceProduct; quantity: number }>
+		discountCode?: string
+		expiresAt: number
+	}>
+	orders: CommerceOrder[]
 }
 
 const ZERO_DECIMAL_CURRENCIES = new Set([
@@ -121,6 +134,7 @@ export class WiersectCartManager {
 	private readonly currency: string
 	private readonly taxRate: number
 	private readonly ttlMs: number
+	private sqliteHandle?: SqliteSnapshotHandle
 
 	constructor(options: CartManagerOptions = {}) {
 		if (options.taxRate !== undefined) {
@@ -136,6 +150,84 @@ export class WiersectCartManager {
 		this.ttlMs = Math.max(5_000, options.ttlMs ?? 3_600_000)
 	}
 
+	private persistState(): void {
+		this.sqliteHandle?.save(this.exportSnapshot())
+	}
+
+	async bindSqlite(dbPathOrHandle: SqliteDatabaseTarget, namespace = 'cart'): Promise<this> {
+		this.close()
+		this.sqliteHandle = await openSqliteSnapshotTable(dbPathOrHandle, namespace)
+		const saved = this.sqliteHandle.load<CartManagerSnapshot>()
+		if (saved && typeof saved === 'object') {
+			this.importSnapshot(saved)
+		} else {
+			this.persistState()
+		}
+
+		return this
+	}
+
+	close(): void {
+		this.sqliteHandle?.close()
+		this.sqliteHandle = undefined
+	}
+
+	exportSnapshot(): CartManagerSnapshot {
+		return {
+			products: Array.from(this.products.values()).map(p => ({ ...p })),
+			discounts: Array.from(this.discounts.values()).map(d => ({ ...d })),
+			carts: Array.from(this.carts.entries()).map(([customerJid, cart]) => ({
+				customerJid,
+				items: Array.from(cart.items.values()).map(entry => ({
+					product: { ...entry.product },
+					quantity: entry.quantity
+				})),
+				...(cart.discountCode ? { discountCode: cart.discountCode } : {}),
+				expiresAt: cart.expiresAt
+			})),
+			orders: Array.from(this.orders.values()).map(order => ({
+				...order,
+				items: order.items.map(i => ({ ...i, product: { ...i.product } }))
+			}))
+		}
+	}
+
+	importSnapshot(snapshot: CartManagerSnapshot): void {
+		this.products.clear()
+		for (const p of snapshot.products ?? []) {
+			this.products.set(p.id, { ...p })
+		}
+
+		this.discounts.clear()
+		for (const d of snapshot.discounts ?? []) {
+			this.discounts.set(d.code.trim().toUpperCase(), { ...d, code: d.code.trim().toUpperCase() })
+		}
+
+		this.carts.clear()
+		for (const c of snapshot.carts ?? []) {
+			const items = new Map<string, { product: CommerceProduct; quantity: number }>()
+			for (const entry of c.items ?? []) {
+				items.set(entry.product.id, { product: { ...entry.product }, quantity: entry.quantity })
+			}
+
+			this.carts.set(normJid(c.customerJid), {
+				items,
+				...(c.discountCode ? { discountCode: c.discountCode } : {}),
+				expiresAt: c.expiresAt
+			})
+		}
+
+		this.orders.clear()
+		for (const o of snapshot.orders ?? []) {
+			this.orders.set(o.orderId, {
+				...o,
+				items: o.items.map(i => ({ ...i, product: { ...i.product } }))
+			})
+		}
+
+		this.persistState()
+	}
+
 	registerProduct(product: CommerceProduct): this {
 		assertNonNegativeFinite(product.price, 'product price')
 		if (product.stock !== undefined) {
@@ -143,6 +235,7 @@ export class WiersectCartManager {
 		}
 
 		this.products.set(product.id, { ...product, currency: product.currency ?? this.currency })
+		this.persistState()
 		return this
 	}
 
@@ -162,6 +255,7 @@ export class WiersectCartManager {
 		}
 
 		this.discounts.set(rule.code.trim().toUpperCase(), { ...rule, code: rule.code.trim().toUpperCase() })
+		this.persistState()
 		return this
 	}
 
@@ -205,6 +299,7 @@ export class WiersectCartManager {
 		}
 
 		cart.items.set(product.id, { product: liveProduct, quantity: nextQty })
+		this.persistState()
 		return this.getSummary(key)
 	}
 
@@ -232,6 +327,7 @@ export class WiersectCartManager {
 			entry.quantity = qty
 		}
 
+		this.persistState()
 		return this.getSummary(key)
 	}
 
@@ -239,11 +335,13 @@ export class WiersectCartManager {
 		const key = normJid(jid)
 		const cart = this.carts.get(key)
 		cart?.items.delete(productId)
+		this.persistState()
 		return this.getSummary(key)
 	}
 
 	clearCart(jid: string): void {
 		this.carts.delete(normJid(jid))
+		this.persistState()
 	}
 
 	applyDiscount(jid: string, code: string): CartSummary {
@@ -256,6 +354,7 @@ export class WiersectCartManager {
 		const key = normJid(jid)
 		const cart = this.getOrCreateCart(key)
 		cart.discountCode = normalized
+		this.persistState()
 		return this.getSummary(key)
 	}
 
@@ -353,6 +452,7 @@ export class WiersectCartManager {
 		}
 		this.orders.set(orderId, order)
 		this.carts.delete(key)
+		this.persistState()
 		return order
 	}
 
@@ -377,11 +477,21 @@ export class WiersectCartManager {
 		}
 
 		order.status = status
+		this.persistState()
 		return order
 	}
 }
 
 export const createCartManager = (options?: CartManagerOptions): WiersectCartManager => new WiersectCartManager(options)
+
+export const createSqliteCartManager = async (
+	dbPathOrHandle: SqliteDatabaseTarget,
+	options?: CartManagerOptions,
+	namespace = 'cart'
+): Promise<WiersectCartManager> => {
+	const manager = new WiersectCartManager(options)
+	return manager.bindSqlite(dbPathOrHandle, namespace)
+}
 
 /**
  * Formats a clean WhatsApp receipt text block for a `CommerceOrder` or `CartSummary`.

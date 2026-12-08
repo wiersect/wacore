@@ -389,4 +389,5 @@ export class WiersectMemoryStore {
 export const createWiersectStore = (options?: WiersectStoreOptions): WiersectMemoryStore =>
 	new WiersectMemoryStore(options)
 
+export * from './sqlite-kv'
 export * from './sqlite-store'

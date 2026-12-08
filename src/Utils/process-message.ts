@@ -154,27 +154,31 @@ async function storeTcTokensFromHistorySync(
 	}
 }
 
+const normalizeCleanJid = (jid: string): string => {
+	if (isHostedPnUser(jid) || isHostedLidUser(jid)) {
+		return jidEncode(jidDecode(jid)?.user!, isHostedPnUser(jid) ? 's.whatsapp.net' : 'lid')
+	}
+
+	return jidNormalizedUser(jid)
+}
+
 /** Cleans a received message to further processing */
 export const cleanMessage = (message: WAMessage, meId: string, meLid: string) => {
-	// ensure remoteJid and participant doesn't have device or agent in it
-	if (isHostedPnUser(message.key.remoteJid!) || isHostedLidUser(message.key.remoteJid!)) {
-		message.key.remoteJid = jidEncode(
-			jidDecode(message.key?.remoteJid!)?.user!,
-			isHostedPnUser(message.key.remoteJid!) ? 's.whatsapp.net' : 'lid'
-		)
-	} else {
-		message.key.remoteJid = jidNormalizedUser(message.key.remoteJid!)
+	// ensure remoteJid, participant, and alt JIDs don't carry device or agent suffixes
+	if (message.key.remoteJid) {
+		message.key.remoteJid = normalizeCleanJid(message.key.remoteJid)
+	}
+
+	if (message.key.remoteJidAlt) {
+		message.key.remoteJidAlt = normalizeCleanJid(message.key.remoteJidAlt)
 	}
 
 	if (message.key.participant) {
-		if (isHostedPnUser(message.key.participant) || isHostedLidUser(message.key.participant)) {
-			message.key.participant = jidEncode(
-				jidDecode(message.key.participant)?.user!,
-				isHostedPnUser(message.key.participant) ? 's.whatsapp.net' : 'lid'
-			)
-		} else {
-			message.key.participant = jidNormalizedUser(message.key.participant)
-		}
+		message.key.participant = normalizeCleanJid(message.key.participant)
+	}
+
+	if (message.key.participantAlt) {
+		message.key.participantAlt = normalizeCleanJid(message.key.participantAlt)
 	}
 
 	const content = normalizeMessageContent(message.message)

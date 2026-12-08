@@ -85,9 +85,9 @@ describe('createWiersectClient integration', () => {
 		).toBe('go_1')
 
 		// Custom pairing code formats cleanly through the live client
-		const pairRes = await client.requestCustomPairingCode('+62 812-3456-7890', 'wier-sect')
-		expect(pairRes.code).toBe('WIERSECT')
-		expect(pairRes.formatted).toBe('WIER-SECT')
+		const pairRes = await client.requestCustomPairingCode('+62 812-3456-7890', 'w1er-sect')
+		expect(pairRes.code).toBe('W1ERSECT')
+		expect(pairRes.formatted).toBe('W1ER-SECT')
 		expect(pairRes.phoneNumber).toBe('6281234567890')
 
 		await client.destroy()

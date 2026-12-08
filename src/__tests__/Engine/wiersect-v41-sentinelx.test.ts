@@ -32,7 +32,7 @@ describe('@wiersect/wacore v4.1.0 opt-in SentinelX Tools ecosystem (@wiersect/wa
 	})
 
 	it('remains 100% opt-in with zero activation when not configured', async () => {
-		expect(WIERSECT_VERSION).toBe('4.1.0')
+		expect(WIERSECT_VERSION).toBe('4.2.0')
 		expect(DEFAULT_SENTINELX_ORIGIN).toBe('https://tools.sentinelx.me')
 
 		const harness = createWiersectTestHarness({ mcp: true })

@@ -68,13 +68,21 @@ export const normalizeCustomPairingCode = (
 		const cleaned = customCode.replace(/[\s-]+/g, '').toUpperCase()
 		if (cleaned.length === 0 && opts.padRandom) {
 			code = randomCrockfordChars(8)
-		} else if (!/^[A-Z0-9]+$/.test(cleaned)) {
-			throw new Boom('Custom pairing code must contain only A-Z and 0-9 characters', { statusCode: 400 })
+		} else if (/[0IOU]/.test(cleaned)) {
+			throw new Boom(
+				'Custom pairing code cannot contain 0, I, O, or U (WhatsApp Crockford Base32 alphabet only allows 1-9 and A-Z excluding I, O, U)',
+				{ statusCode: 400 }
+			)
+		} else if (!/^[1-9A-HJ-NP-TV-Z]+$/.test(cleaned)) {
+			throw new Boom(
+				'Custom pairing code must contain only WhatsApp Crockford Base32 characters (1-9 and A-Z excluding I, O, U)',
+				{ statusCode: 400 }
+			)
 		} else if (cleaned.length < 8 && opts.padRandom) {
 			code = cleaned + randomCrockfordChars(8 - cleaned.length)
 		} else if (cleaned.length !== 8) {
 			throw new Boom(
-				`Custom pairing code must be exactly 8 alphanumeric characters (got ${cleaned.length}; pass padRandom: true to auto-pad)`,
+				`Custom pairing code must be exactly 8 Crockford Base32 characters (got ${cleaned.length}; pass padRandom: true to auto-pad)`,
 				{ statusCode: 400 }
 			)
 		} else {

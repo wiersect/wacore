@@ -1,6 +1,20 @@
-import { type SerializedMessage, serializeMessage, type SerializerSocketContext } from '../Serializer'
+import {
+	resolveMessageSenderPn,
+	type SerializedMessage,
+	serializeMessage,
+	type SerializerSocketContext
+} from '../Serializer'
 import type { BaileysEventEmitter, WAMessage } from '../Types'
-import { areJidsSameUser } from '../WABinary'
+import { areJidsSameUser, jidNormalizedUser } from '../WABinary'
+
+const toComparableJid = (jid: string): string => {
+	const trimmed = jid.trim()
+	if (/^\+?\d{7,15}$/.test(trimmed)) {
+		return `${trimmed.replace(/\D/g, '')}@s.whatsapp.net`
+	}
+
+	return jidNormalizedUser(trimmed) || trimmed
+}
 
 export type RouterContext = SerializedMessage & {
 	client: SerializerSocketContext
@@ -33,7 +47,7 @@ export type RegisteredCommandInfo = {
 	usage?: string
 }
 
-export type RouterMediaType = 'image' | 'video' | 'audio' | 'document' | 'sticker' | 'any'
+export type RouterMediaType = 'image' | 'video' | 'ptv' | 'audio' | 'document' | 'sticker' | 'any'
 
 export type WiersectRouterOptions = {
 	/** Command prefixes (default: `['!', '.', '/']`) */
@@ -96,9 +110,11 @@ export const Filters = {
 	},
 
 	fromUsers: (allowedJids: string[], onReject?: (ctx: RouterContext) => void | Promise<void>): RouterMiddleware => {
+		const normalizedAllowed = allowedJids.map(toComparableJid)
 		return async (ctx, next) => {
-			const matched = allowedJids.some(
-				jid => areJidsSameUser(jid, ctx.sender) || (ctx.senderAlt ? areJidsSameUser(jid, ctx.senderAlt) : false)
+			const candidates = [ctx.sender, ctx.senderPn, ctx.senderAlt, ctx.senderLid].filter((j): j is string => Boolean(j))
+			const matched = normalizedAllowed.some(allowed =>
+				candidates.some(candidate => areJidsSameUser(allowed, candidate))
 			)
 			if (!matched) {
 				await onReject?.(ctx)
@@ -122,7 +138,7 @@ export const Filters = {
 				}
 			}
 
-			const key = `${ctx.sender}:${ctx.command ?? ctx.buttonId ?? 'msg'}`
+			const key = `${ctx.senderPn || ctx.sender}:${ctx.command ?? ctx.buttonId ?? 'msg'}`
 			const last = timestamps.get(key)
 			if (last !== undefined && now - last < durationMs) {
 				await onCooldown?.(ctx, durationMs - (now - last))
@@ -144,10 +160,15 @@ const matchesMediaType = (messageType: SerializedMessage['type'], expected: Rout
 		return (
 			messageType === 'imageMessage' ||
 			messageType === 'videoMessage' ||
+			messageType === 'ptvMessage' ||
 			messageType === 'audioMessage' ||
 			messageType === 'documentMessage' ||
 			messageType === 'stickerMessage'
 		)
+	}
+
+	if (expected === 'video') {
+		return messageType === 'videoMessage' || messageType === 'ptvMessage'
 	}
 
 	return messageType === `${expected}Message`
@@ -325,7 +346,7 @@ export class WiersectRouter {
 			return false
 		}
 
-		const serialized = serializeMessage(sock, raw)
+		const serialized = await resolveMessageSenderPn(sock, serializeMessage(sock, raw))
 		if (this.ignoreStatus && serialized.isStatus) {
 			return false
 		}

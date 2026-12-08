@@ -1261,15 +1261,32 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 				}
 
 				break
-			case 'link_code_companion_reg':
+			case 'link_code_companion_reg': {
 				const linkCodeCompanionReg = getBinaryNodeChild(node, 'link_code_companion_reg')
-				const ref = toRequiredBuffer(getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_ref'))
-				const primaryIdentityPublicKey = toRequiredBuffer(
-					getBinaryNodeChildBuffer(linkCodeCompanionReg, 'primary_identity_pub')
+				const refBuf = getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_ref')
+				const primaryIdentityBuf = getBinaryNodeChildBuffer(linkCodeCompanionReg, 'primary_identity_pub')
+				const primaryEphemeralWrappedBuf = getBinaryNodeChildBuffer(
+					linkCodeCompanionReg,
+					'link_code_pairing_wrapped_primary_ephemeral_pub'
 				)
-				const primaryEphemeralPublicKeyWrapped = toRequiredBuffer(
-					getBinaryNodeChildBuffer(linkCodeCompanionReg, 'link_code_pairing_wrapped_primary_ephemeral_pub')
-				)
+				if (
+					!linkCodeCompanionReg ||
+					!refBuf ||
+					!primaryIdentityBuf ||
+					!primaryEphemeralWrappedBuf ||
+					!authState.creds.pairingCode ||
+					!authState.creds.me?.id
+				) {
+					logger.debug(
+						{ stage: linkCodeCompanionReg?.attrs?.stage },
+						'ignoring intermediate link_code_companion_reg notification'
+					)
+					break
+				}
+
+				const ref = toRequiredBuffer(refBuf)
+				const primaryIdentityPublicKey = toRequiredBuffer(primaryIdentityBuf)
+				const primaryEphemeralPublicKeyWrapped = toRequiredBuffer(primaryEphemeralWrappedBuf)
 				const codePairingPublicKey = await decipherLinkPublicKey(primaryEphemeralPublicKeyWrapped)
 				const companionSharedKey = Curve.sharedKey(
 					authState.creds.pairingEphemeralKeyPair.private,
@@ -1304,7 +1321,7 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						{
 							tag: 'link_code_companion_reg',
 							attrs: {
-								jid: authState.creds.me!.id,
+								jid: authState.creds.me.id,
 								stage: 'companion_finish'
 							},
 							content: [
@@ -1327,9 +1344,10 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 						}
 					]
 				})
-				authState.creds.registered = true
-				ev.emit('creds.update', authState.creds)
+				ev.emit('creds.update', { advSecretKey: authState.creds.advSecretKey })
 				break
+			}
+
 			case 'privacy_token':
 				await handlePrivacyTokenNotification(node)
 				break
@@ -1418,9 +1436,17 @@ export const makeMessagesRecvSocket = (config: SocketConfig) => {
 	}
 
 	async function decipherLinkPublicKey(data: Uint8Array | Buffer) {
+		if (!authState.creds.pairingCode) {
+			throw new Boom('Missing pairing code in credentials', { statusCode: 400 })
+		}
+
 		const buffer = toRequiredBuffer(data)
+		if (buffer.length < 80) {
+			throw new Boom(`Invalid wrapped primary ephemeral key buffer length: ${buffer.length}`, { statusCode: 400 })
+		}
+
 		const salt = buffer.slice(0, 32)
-		const secretKey = await derivePairingCodeKey(authState.creds.pairingCode!, salt)
+		const secretKey = await derivePairingCodeKey(authState.creds.pairingCode, salt)
 		const iv = buffer.slice(32, 48)
 		const payload = buffer.slice(48, 80)
 		return aesDecryptCTR(payload, secretKey, iv)
