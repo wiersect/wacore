@@ -74,6 +74,8 @@ export type SentinelXResponse<T = unknown> = {
 	url?: string
 	mime?: string
 	jobId?: string
+	cost?: number
+	quotaLeft?: number
 	raw: Record<string, unknown>
 }
 
@@ -83,13 +85,62 @@ export type SentinelXDownloadResult = {
 	url: string
 }
 
+export type SentinelXDownloaderMediaItem = {
+	url: string
+	mime?: string
+	type?: string
+	ext?: string
+	quality?: string
+	size?: string
+	thumbnail?: string
+}
+
+export type SentinelXDownloaderMetadata = {
+	title?: string
+	author?: string | null
+	username?: string | null
+	upload_date?: string | null
+	duration?: string | null
+	views?: number | null
+	likes?: number | null
+	comments?: number | null
+	shares?: number | null
+	description?: string | null
+	thumbnail?: string
+	url?: string
+	mime?: string
+	ext?: string
+	size?: string
+	result?: SentinelXDownloaderMediaItem[]
+}
+
+export type SentinelXGameQuestion = {
+	index?: number
+	soal?: string
+	jawaban?: string | string[]
+	deskripsi?: string
+	name?: string
+	judul?: string
+	artist?: string
+	artis?: string
+	img?: string
+	gambar?: string
+	audio?: string
+	link_song?: string
+	mediaUrl?: string
+}
+
 export type SentinelXGameName =
 	| 'bendera'
 	| 'caklontong'
 	| 'family100'
 	| 'hewan'
+	| 'kodam'
 	| 'pemain-bola'
+	| 'tebakbendera'
 	| 'tebakgambar'
+	| 'tebakgame'
+	| 'tebakkabupaten'
 	| 'tebakkalimat'
 	| 'tebakkata'
 	| 'tebaklagu'
@@ -268,11 +319,13 @@ const MEDIA_URL_KEYS = [
 	'video_url',
 	'audio',
 	'mp3',
+	'link_song',
 	'image',
 	'image_url',
 	'download',
 	'download_url',
 	'link',
+	'preview',
 	'gambar',
 	'img'
 ] as const
@@ -311,6 +364,36 @@ const asHttpUrl = (value: unknown): string | undefined => {
 	return str && /^https?:\/\/\S+$/i.test(str) ? str : undefined
 }
 
+const inferMimeFromTypeHint = (hint: string | undefined): string | undefined => {
+	const normalized = asNonEmptyString(hint)?.toLowerCase()
+	if (!normalized) {
+		return undefined
+	}
+
+	if (/^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(normalized)) {
+		return normalized
+	}
+
+	const extKey = normalized.startsWith('.') ? normalized : `.${normalized}`
+	if (hasOwn(EXT_MIME_MAP, extKey)) {
+		return EXT_MIME_MAP[extKey]
+	}
+
+	if (normalized === 'video') {
+		return 'video/mp4'
+	}
+
+	if (normalized === 'image' || normalized === 'photo') {
+		return 'image/jpeg'
+	}
+
+	if (normalized === 'audio' || normalized === 'music') {
+		return 'audio/mpeg'
+	}
+
+	return undefined
+}
+
 const inferMimeFromKeyOrUrl = (key: string | undefined, url: string): string | undefined => {
 	try {
 		const pathname = new URL(url).pathname.toLowerCase()
@@ -329,7 +412,7 @@ const inferMimeFromKeyOrUrl = (key: string | undefined, url: string): string | u
 		return 'video/mp4'
 	}
 
-	if (key === 'audio' || key === 'mp3') {
+	if (key === 'audio' || key === 'mp3' || key === 'link_song' || key === 'preview') {
 		return 'audio/mpeg'
 	}
 
@@ -341,7 +424,11 @@ const inferMimeFromKeyOrUrl = (key: string | undefined, url: string): string | u
 }
 
 const findMediaInObject = (node: Record<string, unknown>, depth: number): { url?: string; mime?: string } => {
-	const localMime = asNonEmptyString(node.mime) ?? asNonEmptyString(node.mimetype)
+	const localMime =
+		asNonEmptyString(node.mime) ??
+		asNonEmptyString(node.mimetype) ??
+		inferMimeFromTypeHint(asNonEmptyString(node.ext)) ??
+		inferMimeFromTypeHint(asNonEmptyString(node.type))
 
 	for (const key of MEDIA_URL_KEYS) {
 		const url = asHttpUrl(node[key])
@@ -421,6 +508,228 @@ const extractUrlAndMime = (data: unknown, raw: Record<string, unknown>): { url?:
 		url: fromRaw.url,
 		mime: fromData.mime ?? fromRaw.mime ?? rawMime
 	}
+}
+
+const extractBillingMeta = (json: Record<string, unknown>): { cost?: number; quotaLeft?: number } => {
+	const dataObj = isRecord(json.data) ? json.data : undefined
+	const rawCost = typeof json.cost === 'number' ? json.cost : dataObj?.cost
+	const rawQuotaLeft = typeof json.quota_left === 'number' ? json.quota_left : dataObj?.quota_left
+	const cost = typeof rawCost === 'number' && Number.isFinite(rawCost) ? rawCost : undefined
+	const quotaLeft = typeof rawQuotaLeft === 'number' && Number.isFinite(rawQuotaLeft) ? rawQuotaLeft : undefined
+	return {
+		...(cost !== undefined ? { cost } : {}),
+		...(quotaLeft !== undefined ? { quotaLeft } : {})
+	}
+}
+
+const asNullableString = (value: unknown): string | null | undefined => {
+	if (value === null) {
+		return null
+	}
+
+	return asNonEmptyString(value)
+}
+
+const asNullableNumber = (value: unknown): number | null | undefined => {
+	if (value === null) {
+		return null
+	}
+
+	return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+const formatCompactCount = (n: number): string => {
+	if (n >= 1_000_000) {
+		return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+	}
+
+	if (n >= 1_000) {
+		return `${(n / 1_000).toFixed(1).replace(/\.0$/, '')}K`
+	}
+
+	return String(n)
+}
+
+const unwrapResponseData = (dataOrResponse: unknown): unknown => {
+	if (isRecord(dataOrResponse) && typeof dataOrResponse.status === 'boolean' && hasOwn(dataOrResponse, 'data')) {
+		return dataOrResponse.data
+	}
+
+	return dataOrResponse
+}
+
+/**
+ * Extracts normalized SentinelX `#games-format` question fields (unwrapping nested `data.data` when present)
+ * and resolves `mediaUrl` from `img`/`gambar` or `audio`/`link_song`.
+ */
+export const extractGameQuestion = (dataOrResponse: unknown): SentinelXGameQuestion => {
+	const unwrapped = unwrapResponseData(dataOrResponse)
+	const payload = isRecord(unwrapped) && isRecord(unwrapped.data) ? unwrapped.data : unwrapped
+	if (!isRecord(payload)) {
+		return {}
+	}
+
+	const img = asHttpUrl(payload.img)
+	const gambar = asHttpUrl(payload.gambar)
+	const audio = asHttpUrl(payload.audio)
+	const linkSong = asHttpUrl(payload.link_song)
+	const jawaban = Array.isArray(payload.jawaban)
+		? payload.jawaban.map(v => String(v).trim()).filter(Boolean)
+		: asNonEmptyString(payload.jawaban)
+
+	return {
+		index: typeof payload.index === 'number' && Number.isFinite(payload.index) ? payload.index : undefined,
+		soal: asNonEmptyString(payload.soal),
+		jawaban,
+		deskripsi: asNonEmptyString(payload.deskripsi),
+		name: asNonEmptyString(payload.name),
+		judul: asNonEmptyString(payload.judul),
+		artist: asNonEmptyString(payload.artist),
+		artis: asNonEmptyString(payload.artis),
+		img: img ?? gambar,
+		gambar: gambar ?? img,
+		audio: audio ?? linkSong,
+		link_song: linkSong ?? audio,
+		mediaUrl: img ?? gambar ?? audio ?? linkSong
+	}
+}
+
+/**
+ * Extracts normalized SentinelX `#downloader-metadata` fields and downloadable media items
+ * for both single-file (`tiktok`, `ytmp4`, `ytplay`) and multi-item `result[]` (`instagram`, `tiktok-slide`, `facebook`, `twitter`) responses.
+ */
+export const extractDownloaderMedia = (
+	dataOrResponse: unknown
+): { metadata: SentinelXDownloaderMetadata; items: SentinelXDownloaderMediaItem[] } => {
+	const unwrapped = unwrapResponseData(dataOrResponse)
+	const obj = isRecord(unwrapped) ? unwrapped : {}
+	const items: SentinelXDownloaderMediaItem[] = []
+
+	if (Array.isArray(obj.result)) {
+		for (const entry of obj.result) {
+			if (typeof entry === 'string') {
+				const url = asHttpUrl(entry)
+				if (url) {
+					items.push({ url, mime: inferMimeFromKeyOrUrl('url', url) })
+				}
+
+				continue
+			}
+
+			if (!isRecord(entry)) {
+				continue
+			}
+
+			const found = findMediaInObject(entry, 0)
+			if (!found.url) {
+				continue
+			}
+
+			items.push({
+				url: found.url,
+				mime: found.mime,
+				type: asNonEmptyString(entry.type),
+				ext: asNonEmptyString(entry.ext),
+				quality: asNonEmptyString(entry.quality),
+				size: asNonEmptyString(entry.size),
+				thumbnail: asHttpUrl(entry.thumbnail)
+			})
+		}
+	}
+
+	if (items.length === 0) {
+		const single = extractUrlAndMime(obj, isRecord(dataOrResponse) ? dataOrResponse : {})
+		if (single.url) {
+			items.push({
+				url: single.url,
+				mime: single.mime,
+				type: asNonEmptyString(obj.type),
+				ext: asNonEmptyString(obj.ext),
+				size: asNonEmptyString(obj.size),
+				thumbnail: asHttpUrl(obj.thumbnail)
+			})
+		}
+	}
+
+	const metadata: SentinelXDownloaderMetadata = {
+		title: asNonEmptyString(obj.title) ?? asNonEmptyString(obj.judul),
+		author: asNullableString(obj.author) ?? asNullableString(obj.artis),
+		username: asNullableString(obj.username),
+		upload_date: asNullableString(obj.upload_date),
+		duration: asNullableString(obj.duration) ?? asNullableString(obj.durasi),
+		views: asNullableNumber(obj.views),
+		likes: asNullableNumber(obj.likes),
+		comments: asNullableNumber(obj.comments),
+		shares: asNullableNumber(obj.shares),
+		description: asNullableString(obj.description),
+		thumbnail: asHttpUrl(obj.thumbnail),
+		url: items[0]?.url,
+		mime: items[0]?.mime,
+		ext: asNonEmptyString(obj.ext),
+		size: asNonEmptyString(obj.size),
+		...(items.length > 0 ? { result: items } : {})
+	}
+
+	return { metadata, items }
+}
+
+/**
+ * Formats SentinelX downloader metadata & engagement metrics into a concise WhatsApp caption.
+ * Skips `null` hidden metrics while preserving genuine `0` counts.
+ */
+export const formatDownloaderCaption = (dataOrResponse: unknown, fallbackLabel?: string): string => {
+	const { metadata } = extractDownloaderMedia(dataOrResponse)
+	const lines: string[] = []
+
+	if (metadata.title) {
+		lines.push(`*${metadata.title}*`)
+	}
+
+	const metaParts: string[] = []
+	if (metadata.author && metadata.username) {
+		metaParts.push(`👤 ${metadata.author} (${metadata.username})`)
+	} else if (metadata.author || metadata.username) {
+		metaParts.push(`👤 ${metadata.author ?? metadata.username}`)
+	}
+
+	if (metadata.duration) {
+		metaParts.push(`⏱️ ${metadata.duration}`)
+	}
+
+	if (metadata.upload_date) {
+		metaParts.push(`📅 ${metadata.upload_date}`)
+	}
+
+	if (metaParts.length > 0) {
+		lines.push(metaParts.join(' · '))
+	}
+
+	const statParts: string[] = []
+	if (typeof metadata.views === 'number') {
+		statParts.push(`👁️ ${formatCompactCount(metadata.views)}`)
+	}
+
+	if (typeof metadata.likes === 'number') {
+		statParts.push(`❤️ ${formatCompactCount(metadata.likes)}`)
+	}
+
+	if (typeof metadata.comments === 'number') {
+		statParts.push(`💬 ${formatCompactCount(metadata.comments)}`)
+	}
+
+	if (typeof metadata.shares === 'number') {
+		statParts.push(`🔁 ${formatCompactCount(metadata.shares)}`)
+	}
+
+	if (statParts.length > 0) {
+		lines.push(statParts.join(' · '))
+	}
+
+	if (lines.length === 0) {
+		return fallbackLabel ?? ''
+	}
+
+	return lines.join('\n')
 }
 
 const extractQuotaRefunded = (json: Record<string, unknown>): boolean => {
@@ -726,6 +1035,21 @@ export class WiersectSentinelXClient {
 		return uploaded.url
 	}
 
+	private async resolveOptionalMediaUrl(
+		input: SentinelXMediaInput | null | undefined,
+		signal?: AbortSignal
+	): Promise<string | undefined> {
+		if (input === undefined || input === null) {
+			return undefined
+		}
+
+		if (typeof input === 'string' && input.trim().length === 0) {
+			return undefined
+		}
+
+		return this.resolveMediaUrl(input, 'file', signal)
+	}
+
 	/**
 	 * Fetches a single status snapshot for an asynchronous SentinelX job (`GET /job-status`).
 	 */
@@ -787,12 +1111,14 @@ export class WiersectSentinelXClient {
 
 			const payload = isRecord(json.data) && hasOwn(json.data, 'result') ? json.data.result : json.data
 			const { url, mime } = extractUrlAndMime(payload, json)
+			const billing = extractBillingMeta(json)
 			return {
 				status: true,
 				data: payload as T,
 				url,
 				mime,
 				jobId,
+				...billing,
 				raw: json
 			}
 		}
@@ -862,11 +1188,13 @@ export class WiersectSentinelXClient {
 
 		const payload = hasOwn(json, 'data') ? json.data : json
 		const { url: mediaUrl, mime } = extractUrlAndMime(payload, json)
+		const billing = extractBillingMeta(json)
 		return {
 			status: true,
 			data: payload as T,
 			url: mediaUrl,
 			mime,
+			...billing,
 			raw: json
 		}
 	}
@@ -1083,33 +1411,33 @@ export class WiersectSentinelXClient {
 			return this.invoke('POST', 'maker/twibbon', { url, type }, opts)
 		},
 		welcome: async (
-			params: { name: string; pp: SentinelXMediaInput; bg?: SentinelXMediaInput },
+			params: { name: string; pp?: SentinelXMediaInput | null; bg?: SentinelXMediaInput | null },
 			opts?: SentinelXInvokeOptions
 		) => {
-			const pp = await this.resolveMediaUrl(params.pp, 'pp', opts?.signal)
-			const bg = params.bg ? await this.resolveMediaUrl(params.bg, 'bg', opts?.signal) : undefined
+			const pp = await this.resolveOptionalMediaUrl(params.pp, opts?.signal)
+			const bg = await this.resolveOptionalMediaUrl(params.bg, opts?.signal)
 			return this.invoke('POST', 'maker/welcome', { name: params.name, pp, bg }, opts)
 		},
 		goodbye: async (
-			params: { name: string; pp: SentinelXMediaInput; bg?: SentinelXMediaInput },
+			params: { name: string; pp?: SentinelXMediaInput | null; bg?: SentinelXMediaInput | null },
 			opts?: SentinelXInvokeOptions
 		) => {
-			const pp = await this.resolveMediaUrl(params.pp, 'pp', opts?.signal)
-			const bg = params.bg ? await this.resolveMediaUrl(params.bg, 'bg', opts?.signal) : undefined
+			const pp = await this.resolveOptionalMediaUrl(params.pp, opts?.signal)
+			const bg = await this.resolveOptionalMediaUrl(params.bg, opts?.signal)
 			return this.invoke('POST', 'maker/goodbye', { name: params.name, pp, bg }, opts)
 		},
 		welcomeVariant: async (
 			variant: 1 | 2 | 3 | 4 | 5 | 6 | 7,
 			params: Record<string, unknown> & {
 				pp: SentinelXMediaInput
-				ppgc?: SentinelXMediaInput
-				bg?: SentinelXMediaInput
+				ppgc?: SentinelXMediaInput | null
+				bg?: SentinelXMediaInput | null
 			},
 			opts?: SentinelXInvokeOptions
 		) => {
 			const pp = await this.resolveMediaUrl(params.pp, 'pp', opts?.signal)
-			const ppgc = params.ppgc ? await this.resolveMediaUrl(params.ppgc, 'ppgc', opts?.signal) : undefined
-			const bg = params.bg ? await this.resolveMediaUrl(params.bg, 'bg', opts?.signal) : undefined
+			const ppgc = await this.resolveOptionalMediaUrl(params.ppgc, opts?.signal)
+			const bg = await this.resolveOptionalMediaUrl(params.bg, opts?.signal)
 			return this.invoke('POST', `maker/welcome${variant}`, { ...params, pp, ppgc, bg }, opts)
 		},
 		profile: async (
@@ -1228,8 +1556,17 @@ export class WiersectSentinelXClient {
 
 	/** Category 6: Trivia & interactive chat games (`/game/*`, `/random/dice`, `/random/coinflip`). */
 	readonly games = {
-		play: (game: SentinelXGameName, opts?: SentinelXInvokeOptions) =>
-			this.invoke('GET', `game/${game}`, undefined, opts),
+		play: async (
+			game: SentinelXGameName,
+			opts?: SentinelXInvokeOptions
+		): Promise<SentinelXResponse<SentinelXGameQuestion>> => {
+			const res = await this.invoke('GET', `game/${game}`, undefined, opts)
+			const unwrapped = isRecord(res.data) && isRecord(res.data.data) ? res.data.data : res.data
+			return {
+				...res,
+				data: unwrapped as SentinelXGameQuestion
+			}
+		},
 		kodam: (nama?: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'game/kodam', { nama }, opts),
 		dice: (sides?: number, count?: number, opts?: SentinelXInvokeOptions) =>
 			this.invoke('GET', 'random/dice', { sides, count }, opts),
@@ -1496,6 +1833,16 @@ export type SentinelXPluginOptions = SentinelXClientOptions & {
 	categories?: SentinelXPluginCategory[]
 	/** Download SentinelX media URLs to a Buffer before replying so X-API-Key protected URLs work out of the box (default: `true`) */
 	downloadMediaAsBuffer?: boolean
+	/** Maximum number of media slides sent for multi-item downloader responses like `!ig` (default: `5`) */
+	maxMediaItems?: number
+	/** Reveal game answers in built-in `!caklontong` / `!tebakkata` / `!tebakgambar` / `!tebakbendera` messages (default: `false`) */
+	showGameAnswer?: boolean
+	/** Optional callback invoked when a game command fetches a question, allowing custom quiz session tracking */
+	onGameQuestion?: (
+		ctx: RouterContext,
+		game: SentinelXGameName,
+		question: SentinelXGameQuestion
+	) => void | Promise<void>
 }
 
 const DEFAULT_PLUGIN_CATEGORIES: SentinelXPluginCategory[] = [
@@ -1581,8 +1928,9 @@ const formatCompactJson = (data: unknown): string => {
 		return data
 	}
 
-	if (isRecord(data)) {
-		const pairs = Object.entries(data)
+	const unwrapped = isRecord(data) && Object.keys(data).length === 1 && isRecord(data.data) ? data.data : data
+	if (isRecord(unwrapped)) {
+		const pairs = Object.entries(unwrapped)
 			.filter(([, v]) => v !== null && v !== undefined && typeof v !== 'object')
 			.slice(0, 12)
 			.map(([k, v]) => `• *${k}*: ${String(v)}`)
@@ -1591,17 +1939,82 @@ const formatCompactJson = (data: unknown): string => {
 		}
 	}
 
-	return JSON.stringify(data, null, 2).slice(0, 3500)
+	return JSON.stringify(unwrapped, null, 2).slice(0, 3500)
+}
+
+const detectMediaKind = (
+	mime: string | undefined,
+	defaultKind: 'image' | 'video' | 'audio'
+): 'image' | 'video' | 'audio' => {
+	if (mime?.startsWith('image/')) {
+		return 'image'
+	}
+
+	if (mime?.startsWith('audio/')) {
+		return 'audio'
+	}
+
+	if (mime?.startsWith('video/')) {
+		return 'video'
+	}
+
+	return defaultKind
+}
+
+const replyDownloaderFromResult = async (
+	hostClient: PluginHostClient,
+	ctx: RouterContext,
+	sx: WiersectSentinelXClient,
+	res: SentinelXResponse,
+	defaultKind: 'image' | 'video' | 'audio',
+	fallbackCaption: string,
+	downloadAsBuffer: boolean,
+	maxItems: number
+): Promise<void> => {
+	const { items } = extractDownloaderMedia(res)
+	const caption = formatDownloaderCaption(res, fallbackCaption) || fallbackCaption
+	if (items.length === 0) {
+		await replyMediaFromResult(hostClient, ctx, sx, res, defaultKind, caption, downloadAsBuffer)
+		return
+	}
+
+	const slice = items.slice(0, Math.max(1, maxItems))
+	for (let i = 0; i < slice.length; i++) {
+		const item = slice[i]!
+		const itemKind = detectMediaKind(item.mime, defaultKind)
+		const itemRes: SentinelXResponse = { ...res, url: item.url, mime: item.mime ?? res.mime }
+		await replyMediaFromResult(hostClient, ctx, sx, itemRes, itemKind, i === 0 ? caption : undefined, downloadAsBuffer)
+	}
+}
+
+const formatGamePrompt = (title: string, q: SentinelXGameQuestion, showAnswer: boolean): string | undefined => {
+	const parts: string[] = [`*${title}*`]
+	if (q.soal) {
+		parts.push('', q.soal)
+	}
+
+	if (showAnswer && q.jawaban) {
+		const ansText = Array.isArray(q.jawaban) ? q.jawaban.join(', ') : q.jawaban
+		parts.push('', `_Jawaban: ${ansText}_`)
+		if (q.deskripsi) {
+			parts.push(`_${q.deskripsi}_`)
+		}
+	}
+
+	return parts.length > 1 || q.mediaUrl ? parts.join('\n') : undefined
 }
 
 /**
  * Opt-in `WiersectPlugin` mounting selectable SentinelX Tools bot commands (`!brat`, `!ttp`, `!remini`,
- * `!removebg`, `!ocr`, `!ssweb`, `!tiktok`, `!ig`, `!ytmp4`, `!sxai`, `!gempa`, `!kbbi`, `!jadwalsholat`,
- * `!doa`, `!caklontong`, `!tebakkata`) with full teardown support via `client.unregister('wiersect:sentinelx')`.
+ * `!removebg`, `!ocr`, `!ssweb`, `!tiktok`, `!ig`, `!fb`, `!twitter`, `!ytmp4`, `!sxai`, `!gempa`, `!kbbi`,
+ * `!jadwalsholat`, `!doa`, `!caklontong`, `!tebakkata`, `!tebakgambar`, `!tebakbendera`) with full teardown
+ * support via `client.unregister('wiersect:sentinelx')`.
  */
 export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectPlugin => {
 	const enabled = new Set<SentinelXPluginCategory>(options.categories ?? DEFAULT_PLUGIN_CATEGORIES)
 	const downloadAsBuffer = options.downloadMediaAsBuffer ?? true
+	const maxMediaItems = Math.max(1, options.maxMediaItems ?? 5)
+	const showGameAnswer = Boolean(options.showGameAnswer)
 
 	return {
 		name: 'wiersect:sentinelx',
@@ -1716,7 +2129,16 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.downloader.tiktok(target)
-					await replyMediaFromResult(client, ctx, sx, res, 'video', 'TikTok via SentinelX', downloadAsBuffer)
+					await replyDownloaderFromResult(
+						client,
+						ctx,
+						sx,
+						res,
+						'video',
+						'TikTok via SentinelX',
+						downloadAsBuffer,
+						maxMediaItems
+					)
 				})
 
 				addCmd('ig', 'Download media Instagram via SentinelX', '!ig <url>', async ctx => {
@@ -1727,7 +2149,56 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.downloader.instagram(target)
-					await replyMediaFromResult(client, ctx, sx, res, 'video', 'Instagram via SentinelX', downloadAsBuffer)
+					await replyDownloaderFromResult(
+						client,
+						ctx,
+						sx,
+						res,
+						'video',
+						'Instagram via SentinelX',
+						downloadAsBuffer,
+						maxMediaItems
+					)
+				})
+
+				addCmd('fb', 'Download media Facebook via SentinelX', '!fb <url>', async ctx => {
+					const target = ctx.argText.trim()
+					if (!target) {
+						await ctx.reply('Gunakan: !fb <url>')
+						return
+					}
+
+					const res = await sx.downloader.facebook(target)
+					await replyDownloaderFromResult(
+						client,
+						ctx,
+						sx,
+						res,
+						'video',
+						'Facebook via SentinelX',
+						downloadAsBuffer,
+						maxMediaItems
+					)
+				})
+
+				addCmd('twitter', 'Download media Twitter/X via SentinelX', '!twitter <url>', async ctx => {
+					const target = ctx.argText.trim()
+					if (!target) {
+						await ctx.reply('Gunakan: !twitter <url>')
+						return
+					}
+
+					const res = await sx.downloader.twitter(target)
+					await replyDownloaderFromResult(
+						client,
+						ctx,
+						sx,
+						res,
+						'video',
+						'Twitter/X via SentinelX',
+						downloadAsBuffer,
+						maxMediaItems
+					)
 				})
 
 				addCmd('ytmp4', 'Download video YouTube MP4 via SentinelX', '!ytmp4 <url>', async ctx => {
@@ -1738,7 +2209,16 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.downloader.ytmp4(target)
-					await replyMediaFromResult(client, ctx, sx, res, 'video', 'YouTube MP4 via SentinelX', downloadAsBuffer)
+					await replyDownloaderFromResult(
+						client,
+						ctx,
+						sx,
+						res,
+						'video',
+						'YouTube MP4 via SentinelX',
+						downloadAsBuffer,
+						maxMediaItems
+					)
 				})
 			}
 
@@ -1794,12 +2274,32 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 			if (enabled.has('games')) {
 				addCmd('caklontong', 'Main tebak-tebakan Cak Lontong via SentinelX', '!caklontong', async ctx => {
 					const res = await sx.games.play('caklontong')
-					await ctx.reply(formatCompactJson(res.data))
+					const q = extractGameQuestion(res)
+					await options.onGameQuestion?.(ctx, 'caklontong', q)
+					await ctx.reply(formatGamePrompt('Cak Lontong', q, showGameAnswer) ?? formatCompactJson(res.data))
 				})
 
 				addCmd('tebakkata', 'Main Tebak Kata via SentinelX', '!tebakkata', async ctx => {
 					const res = await sx.games.play('tebakkata')
-					await ctx.reply(formatCompactJson(res.data))
+					const q = extractGameQuestion(res)
+					await options.onGameQuestion?.(ctx, 'tebakkata', q)
+					await ctx.reply(formatGamePrompt('Tebak Kata', q, showGameAnswer) ?? formatCompactJson(res.data))
+				})
+
+				addCmd('tebakgambar', 'Main Tebak Gambar via SentinelX', '!tebakgambar', async ctx => {
+					const res = await sx.games.play('tebakgambar')
+					const q = extractGameQuestion(res)
+					await options.onGameQuestion?.(ctx, 'tebakgambar', q)
+					const caption = formatGamePrompt('Tebak Gambar', q, showGameAnswer) ?? '*Tebak Gambar*'
+					await replyMediaFromResult(client, ctx, sx, res, 'image', caption, downloadAsBuffer)
+				})
+
+				addCmd('tebakbendera', 'Main Tebak Bendera via SentinelX', '!tebakbendera', async ctx => {
+					const res = await sx.games.play('tebakbendera')
+					const q = extractGameQuestion(res)
+					await options.onGameQuestion?.(ctx, 'tebakbendera', q)
+					const caption = formatGamePrompt('Tebak Bendera', q, showGameAnswer) ?? '*Tebak Bendera*'
+					await replyMediaFromResult(client, ctx, sx, res, 'image', caption, downloadAsBuffer)
 				})
 			}
 
