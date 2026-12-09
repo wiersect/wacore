@@ -7,7 +7,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-ESM%20%2B%20Types-3178c6?logo=typescript)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](./LICENSE)
 
-**Modular, zero-backdoor WhatsApp Multi-Device Ultra Platform (`v4.2.4`)** — a complete, production-hardened WhatsApp automation, AI agent, interactive UI, CRM, RBAC, commerce, media, security, and multi-account fleet platform shipping **45 tree-shakeable ESM subpath exports**, an official `wacore` CLI binary, **9 pluggable session backends**, an optional opt-in **SentinelX Tools** ecosystem (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
+**Modular, zero-backdoor WhatsApp Multi-Device Ultra Platform (`v4.2.5`)** — a complete, production-hardened WhatsApp automation, AI agent, interactive UI, CRM, RBAC, commerce, media, security, and multi-account fleet platform shipping **45 tree-shakeable ESM subpath exports**, an official `wacore` CLI binary, **9 pluggable session backends**, an optional opt-in **SentinelX Tools** ecosystem (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
 
 > Distributed under the **MIT License**. See [LICENSE](./LICENSE).
 
@@ -78,7 +78,7 @@ Requires **Node.js `>= 20.0.0`** (ESM `"type": "module"`).
 npm install @wiersect/wacore
 
 # Or install directly from a GitHub Release tarball
-npm install https://github.com/wiersect/wacore/releases/download/v4.2.4/wiersect-wacore-4.2.4.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v4.2.5/wiersect-wacore-4.2.5.tgz
 ```
 
 ### Optional Peer Dependencies
