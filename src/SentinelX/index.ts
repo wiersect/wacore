@@ -55,6 +55,11 @@ export type SentinelXInvokeOptions = {
 	timeoutMs?: number
 }
 
+export type SentinelXReminiFaceOptions = SentinelXInvokeOptions & {
+	/** CodeFormer face restoration fidelity (`0.0` = max enhancement, `1.0` = max identity preservation; server default: `0.65`) */
+	fidelity?: number
+}
+
 export type SentinelXUploadOptions = {
 	filename?: string
 	mimeType?: string
@@ -1455,11 +1460,35 @@ export class WiersectSentinelXClient {
 		}
 	}
 
-	/** Category 4: Image enhancement, background removal, screenshot, translation & utility tools (`/tools/*`, `/ssweb`, `/translate/*`, `/tts`). */
+	/** Category 4: Image enhancement (4x-UltraSharp, CodeFormer face, RealESRGAN anime), background removal, screenshot, translation & utility tools (`/tools/*`, `/ssweb`, `/translate/*`, `/tts`). */
 	readonly tools = {
+		/** General-purpose 4× photo upscaler (`POST /tools/remini`, `4x-UltraSharp`, up to 3072px, cost 10). */
 		remini: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
-			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
 			return this.invoke('POST', 'tools/remini', { url }, opts)
+		},
+		/** Portrait & group face restoration (`POST /tools/remini-face`, `CodeFormer` + `YuNet 2023` + `4x-UltraSharp`, optional `fidelity` 0.0–1.0 default 0.65, cost 12). */
+		reminiFace: async (
+			media: SentinelXMediaInput,
+			fidelityOrOpts?: number | SentinelXReminiFaceOptions,
+			opts?: SentinelXInvokeOptions
+		) => {
+			const invokeOpts = typeof fidelityOrOpts === 'number' ? opts : fidelityOrOpts
+			const rawFidelity = typeof fidelityOrOpts === 'number' ? fidelityOrOpts : fidelityOrOpts?.fidelity
+			if (rawFidelity !== undefined && (!Number.isFinite(rawFidelity) || rawFidelity < 0 || rawFidelity > 1)) {
+				throw new SentinelXApiError('SentinelX remini-face fidelity must be a number between 0.0 and 1.0', {
+					statusCode: 400,
+					endpoint: '/tools/remini-face'
+				})
+			}
+
+			const url = await this.resolveMediaUrl(media, 'file', invokeOpts?.signal)
+			return this.invoke('POST', 'tools/remini-face', { url, fidelity: rawFidelity }, invokeOpts)
+		},
+		/** Anime, manga, game screenshots, 2D illustrations, stickers & logos 4× upscaler (`POST /tools/remini-anime`, `RealESRGAN_x4plus_anime_6B`, up to 4096px, cost 10). */
+		reminiAnime: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke('POST', 'tools/remini-anime', { url }, opts)
 		},
 		removebg: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
 			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
@@ -2006,9 +2035,9 @@ const formatGamePrompt = (title: string, q: SentinelXGameQuestion, showAnswer: b
 
 /**
  * Opt-in `WiersectPlugin` mounting selectable SentinelX Tools bot commands (`!brat`, `!ttp`, `!remini`,
- * `!removebg`, `!ocr`, `!ssweb`, `!tiktok`, `!ig`, `!fb`, `!twitter`, `!ytmp4`, `!sxai`, `!gempa`, `!kbbi`,
- * `!jadwalsholat`, `!doa`, `!caklontong`, `!tebakkata`, `!tebakgambar`, `!tebakbendera`) with full teardown
- * support via `client.unregister('wiersect:sentinelx')`.
+ * `!reminiface`, `!reminianime`, `!removebg`, `!ocr`, `!ssweb`, `!tiktok`, `!ig`, `!fb`, `!twitter`, `!ytmp4`,
+ * `!sxai`, `!gempa`, `!kbbi`, `!jadwalsholat`, `!doa`, `!caklontong`, `!tebakkata`, `!tebakgambar`,
+ * `!tebakbendera`) with full teardown support via `client.unregister('wiersect:sentinelx')`.
  */
 export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectPlugin => {
 	const enabled = new Set<SentinelXPluginCategory>(options.categories ?? DEFAULT_PLUGIN_CATEGORIES)
@@ -2067,7 +2096,7 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 			}
 
 			if (enabled.has('tools')) {
-				addCmd('remini', 'Tingkatkan kualitas foto HD via SentinelX', 'Reply/kirim foto dengan !remini', async ctx => {
+				addCmd('remini', 'HD Foto 4× (4x-UltraSharp) via SentinelX', 'Reply/kirim foto dengan !remini', async ctx => {
 					const buf = await getInputMediaBuffer(ctx)
 					if (!buf) {
 						await ctx.reply('Kirim atau reply gambar dengan perintah !remini')
@@ -2075,8 +2104,76 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					}
 
 					const res = await sx.tools.remini(buf)
-					await replyMediaFromResult(client, ctx, sx, res, 'image', 'HD oleh SentinelX Remini', downloadAsBuffer)
+					await replyMediaFromResult(
+						client,
+						ctx,
+						sx,
+						res,
+						'image',
+						'HD Foto oleh SentinelX 4x-UltraSharp',
+						downloadAsBuffer
+					)
 				})
+
+				addCmd(
+					'reminiface',
+					'HD Wajah & Foto Grup (CodeFormer + YuNet) via SentinelX',
+					'Reply/kirim foto dengan !reminiface [fidelity 0.0-1.0]',
+					async ctx => {
+						const buf = await getInputMediaBuffer(ctx)
+						if (!buf) {
+							await ctx.reply('Kirim atau reply foto dengan perintah !reminiface [fidelity 0.0-1.0]')
+							return
+						}
+
+						const rawArg = ctx.argText.trim()
+						let fidelity: number | undefined
+						if (rawArg) {
+							const parsed = Number(rawArg)
+							if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+								await ctx.reply('Nilai fidelity harus berupa angka antara 0.0 sampai 1.0 (contoh: !reminiface 0.65)')
+								return
+							}
+
+							fidelity = parsed
+						}
+
+						const res = await sx.tools.reminiFace(buf, fidelity)
+						await replyMediaFromResult(
+							client,
+							ctx,
+							sx,
+							res,
+							'image',
+							'HD Wajah oleh SentinelX CodeFormer',
+							downloadAsBuffer
+						)
+					}
+				)
+
+				addCmd(
+					'reminianime',
+					'HD Anime, Game, Ilustrasi 2D & Stiker (RealESRGAN Anime) via SentinelX',
+					'Reply/kirim gambar dengan !reminianime',
+					async ctx => {
+						const buf = await getInputMediaBuffer(ctx)
+						if (!buf) {
+							await ctx.reply('Kirim atau reply gambar anime/game dengan perintah !reminianime')
+							return
+						}
+
+						const res = await sx.tools.reminiAnime(buf)
+						await replyMediaFromResult(
+							client,
+							ctx,
+							sx,
+							res,
+							'image',
+							'HD Anime & Game oleh SentinelX RealESRGAN',
+							downloadAsBuffer
+						)
+					}
+				)
 
 				addCmd('removebg', 'Hapus background foto via SentinelX', 'Reply/kirim foto dengan !removebg', async ctx => {
 					const buf = await getInputMediaBuffer(ctx)

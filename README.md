@@ -7,7 +7,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-ESM%20%2B%20Types-3178c6?logo=typescript)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](./LICENSE)
 
-**Modular, zero-backdoor WhatsApp Multi-Device Ultra Platform (`v4.2.5`)** — a complete, production-hardened WhatsApp automation, AI agent, interactive UI, CRM, RBAC, commerce, media, security, and multi-account fleet platform shipping **45 tree-shakeable ESM subpath exports**, an official `wacore` CLI binary, **9 pluggable session backends**, an optional opt-in **SentinelX Tools** ecosystem (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
+**Modular, zero-backdoor WhatsApp Multi-Device Ultra Platform (`v4.2.6`)** — a complete, production-hardened WhatsApp automation, AI agent, interactive UI, CRM, RBAC, commerce, media, security, and multi-account fleet platform shipping **45 tree-shakeable ESM subpath exports**, an official `wacore` CLI binary, **9 pluggable session backends**, an optional opt-in **SentinelX Tools** ecosystem (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
 
 > Distributed under the **MIT License**. See [LICENSE](./LICENSE).
 
@@ -78,7 +78,7 @@ Requires **Node.js `>= 20.0.0`** (ESM `"type": "module"`).
 npm install @wiersect/wacore
 
 # Or install directly from a GitHub Release tarball
-npm install https://github.com/wiersect/wacore/releases/download/v4.2.5/wiersect-wacore-4.2.5.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v4.2.6/wiersect-wacore-4.2.6.tgz
 ```
 
 ### Optional Peer Dependencies
@@ -619,11 +619,12 @@ await harness.close()
 
 ## Opt-In SentinelX Tools Ecosystem (`@wiersect/wacore/sentinelx`)
 
-`@wiersect/wacore/sentinelx` is a **100% opt-in** integration for [`https://tools.sentinelx.me`](https://tools.sentinelx.me) (**230 endpoints across 18 categories**). If you do not configure `sentinelx` or import `@wiersect/wacore/sentinelx`, it adds **zero network calls and zero runtime overhead**.
+`@wiersect/wacore/sentinelx` is a **100% opt-in** integration for [`https://tools.sentinelx.me`](https://tools.sentinelx.me) (**232 endpoints across 18 categories**). If you do not configure `sentinelx` or import `@wiersect/wacore/sentinelx`, it adds **zero network calls and zero runtime overhead**.
 
 ### Highlights
-- **18 Typed Categories & 230 Endpoints:** `ai`, `downloader`, `maker`, `tools`, `convert`, `games`, `islami`, `info`, `news`, `stalker`, `search`, `primbon`, `random`, `anime`, `sound`, `text`, `textpro`, `database`, plus generic `sx.invoke(method, path, params)`.
-- **Zero-Boilerplate Media & Async Handling:** Passing a raw WhatsApp `Buffer` to `[Upload]` tools (`tools.remini`, `tools.removebg`, `convert.ocr`, `ai.editImage`, `maker.qc`, `maker.welcome`, etc.) automatically uploads via multipart field `'file'` (`POST /api/v1/upload`, 0 quota cost), transparently polls `202` async jobs (`/job-status` with `quotaRefunded` detection), and exposes `res.cost` & `res.quotaLeft`.
+- **18 Typed Categories & 232 Endpoints:** `ai`, `downloader`, `maker`, `tools`, `convert`, `games`, `islami`, `info`, `news`, `stalker`, `search`, `primbon`, `random`, `anime`, `sound`, `text`, `textpro`, `database`, plus generic `sx.invoke(method, path, params)`.
+- **3 SOTA Local ONNX HD Enhancers (`tools.remini`, `tools.reminiFace`, `tools.reminiAnime`):** `4x-UltraSharp` general photo upscaling (`tools/remini`, 4× up to 3072px, cost 10), `CodeFormer` + `YuNet 2023` + `4x-UltraSharp` portrait/group face restoration (`tools/remini-face`, optional `fidelity` `0.0–1.0` default `0.65`, auto-fallback when no face detected, cost 12), and `RealESRGAN_x4plus_anime_6B` anime/manga/game/2D/sticker upscaling (`tools/remini-anime`, 4× up to 4096px, cost 10).
+- **Zero-Boilerplate Media & Async Handling:** Passing a raw WhatsApp `Buffer` to `[Upload]` tools (`tools.remini`, `tools.reminiFace`, `tools.reminiAnime`, `tools.removebg`, `convert.ocr`, `ai.editImage`, `maker.qc`, `maker.welcome`, etc.) automatically uploads via multipart field `'file'` (`POST /api/v1/upload`, 0 quota cost), transparently polls `202` async jobs (`/job-status` with `quotaRefunded` detection), and exposes `res.cost` & `res.quotaLeft`.
 - **Rich Downloader Metadata & Multi-Slide Carousels:** `extractDownloaderMedia()` & `formatDownloaderCaption()` parse creator info, duration, and nullable engagement metrics (`views`, `likes`, `comments`, `shares` — skipping `null` hidden stats while keeping genuine `0`), detect MIME from `result[].type` & `ext`, and handle multi-item photo/video carousels.
 - **Normalized Games & Default Welcome Avatars:** `sx.games.play()` automatically unwraps nested `data.data` payloads across all game banks (including `tebakgambar`, `tebakbendera`, `tebakgame`, `tebakkabupaten`, `tebaklagu`, `family100`, `caklontong`), and `maker.welcome()` / `maker.goodbye()` accept optional or empty `pp` (`''`) to fall back to SentinelX's built-in default avatar.
 - **Scoped Account API (`/api/account/v1`):** Full support for `accountKey: 'sxa_...'` (`getProfile`, `getQuota`, `listPackages`, `purchasePackage`, `listTransactions`, IP whitelist management, `revokeToken`).
@@ -641,7 +642,7 @@ const client = await connectWiersect({
 })
 
 // 1) Instant opt-in command packs (pick only the categories you want)
-// Maker: !brat, !ttp (auto WebP stickers) | Tools: !remini, !removebg, !ocr, !ssweb
+// Maker: !brat, !ttp (auto WebP stickers) | Tools: !remini, !reminiface [fidelity], !reminianime, !removebg, !ocr, !ssweb
 // Downloader: !tiktok, !ig, !fb, !twitter, !ytmp4 (with engagement captions & multi-slide)
 // AI: !sxai | Info: !gempa, !kbbi | Islami: !jadwalsholat, !doa
 // Games: !caklontong, !tebakkata, !tebakgambar, !tebakbendera
