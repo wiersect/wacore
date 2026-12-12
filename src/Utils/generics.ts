@@ -2,7 +2,7 @@ import { Boom } from '@hapi/boom'
 import { createHash, randomBytes } from 'crypto'
 import type Long from 'long'
 import { proto } from 'protococktail'
-const baileysVersion = [2, 3000, 1057886179]
+const baileysVersion = [2, 3000, 1058683571]
 import type {
 	BaileysEventEmitter,
 	BaileysEventMap,

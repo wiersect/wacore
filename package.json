@@ -1,8 +1,8 @@
 {
   "name": "@wiersect/wacore",
   "type": "module",
-  "version": "4.2.6",
-  "description": "Wiersect WhatsApp Multi-Device Ultra Platform v4.2 — 45 ESM Subpaths: Hardened MD Protocol, Custom Crockford Pairing, Bidirectional LID/PN Resolution, Auto-BizBot Interactive UI, SQLite RBAC/Economy/Cart, Opt-In SentinelX Tools SDK, Zero-Dep QR/PNG, CRM, Workflows, i18n, Campaigns, AI Guard, Media Transcode, WBKP Backup, CLI, Dashboard, MCP & 9 Session Backends",
+  "version": "4.2.7",
+  "description": "Wiersect WhatsApp Multi-Device Ultra Platform v4.2 — 46 ESM Subpaths: Hardened MD Protocol, Native OTP Copy-Code Engine, Custom Crockford Pairing, Bidirectional LID/PN Resolution, Interactive UI, SQLite RBAC/Economy/Cart, Opt-In SentinelX Tools SDK, Zero-Dep QR/PNG, CRM, Workflows, i18n, Campaigns, AI Guard, Media Transcode, WBKP Backup, CLI, Dashboard, MCP & 9 Session Backends",
   "keywords": [
     "whatsapp",
     "whatsapp-api",
@@ -44,6 +44,10 @@
     "./media": {
       "types": "./lib/Media/index.d.ts",
       "default": "./lib/Media/index.js"
+    },
+    "./otp": {
+      "types": "./lib/Otp/index.d.ts",
+      "default": "./lib/Otp/index.js"
     },
     "./pairing": {
       "types": "./lib/Pairing/index.d.ts",

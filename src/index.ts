@@ -8,7 +8,7 @@ import makeWASocket from './Socket/index'
 
 export { proto } from 'protococktail'
 
-// @wiersect/wacore v4.2 modular platform (45 subpath exports)
+// @wiersect/wacore v4.2 modular platform (46 ESM subpaths)
 export * from './Adapters/index'
 export * from './Ai/index'
 export * from './Backup/index'
@@ -33,6 +33,7 @@ export * from './Lifecycle/index'
 export * from './Loader/index'
 export * from './Mcp/index'
 export * from './Media/index'
+export * from './Otp/index'
 export * from './Outbox/index'
 export * from './Pairing/index'
 export * from './Persistence/index'

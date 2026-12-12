@@ -92,7 +92,7 @@ describe('@wiersect/wacore v4.2.0 protocol comparative audit fixes & DX enhancem
 	it('uses phone-pairing safe defaults (Ubuntu Chrome, syncFullHistory: false, live WA revision)', () => {
 		expect(DEFAULT_CONNECTION_CONFIG.browser).toEqual(Browsers.ubuntu('Chrome'))
 		expect(DEFAULT_CONNECTION_CONFIG.syncFullHistory).toBe(false)
-		expect(DEFAULT_CONNECTION_CONFIG.version).toEqual([2, 3000, 1057886179])
+		expect(DEFAULT_CONNECTION_CONFIG.version).toEqual([2, 3000, 1058683571])
 	})
 
 	it('strictly rejects Crockford-invalid characters (0, I, O, U) in custom pairing codes', () => {

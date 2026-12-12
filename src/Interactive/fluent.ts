@@ -55,6 +55,15 @@ export const Buttons = {
 		...(icon ? { icon } : {})
 	}),
 
+	otpCopy: (copyCode: string, text = 'Salin kode', id?: string): NativeFlowButtonInput => ({
+		name: 'cta_copy',
+		buttonParamsJson: JSON.stringify({
+			display_text: text,
+			id: id ?? `otp_copy_${Date.now()}`,
+			copy_code: copyCode
+		})
+	}),
+
 	call: (text: string, phoneNumber: string, icon?: string): NativeFlowButtonInput => ({
 		text,
 		call: phoneNumber,
@@ -290,6 +299,10 @@ export class InteractiveBuilder {
 		return this.button(Buttons.copy(text, copyCode, icon))
 	}
 
+	otpCopy(copyCode: string, text = 'Salin kode', id?: string): this {
+		return this.button(Buttons.otpCopy(copyCode, text, id))
+	}
+
 	call(text: string, phoneNumber: string, icon?: string): this {
 		return this.button(Buttons.call(text, phoneNumber, icon))
 	}
@@ -370,6 +383,10 @@ export class CarouselCardBuilder {
 
 	copy(text: string, copyCode: string, icon?: string): this {
 		return this.button(Buttons.copy(text, copyCode, icon))
+	}
+
+	otpCopy(copyCode: string, text = 'Salin kode', id?: string): this {
+		return this.button(Buttons.otpCopy(copyCode, text, id))
 	}
 
 	build(): CarouselCardInput {

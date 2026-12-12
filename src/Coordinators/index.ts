@@ -1,6 +1,7 @@
 import { toContactMessagePayload, type VCardBuilder, type VCardInput } from '../Contacts'
 import { CarouselBuilder, InteractiveBuilder } from '../Interactive/fluent'
 import type { AlbumItemInput, SendAlbumOptions, StatusMentionOptions, StickerConversionOptions } from '../Media'
+import { buildOtpMessage, buildOtpStatusMessage, type OtpTemplateOptions, type OtpTerminalStatus } from '../Otp'
 import type { BroadcastOptions, BroadcastResult } from '../Scheduler'
 import type { makeCommunitiesSocket } from '../Socket/communities'
 import type {
@@ -82,6 +83,19 @@ export const createWiersectCoordinators = (host: CoordinatorHost) => {
 			const payload = builderOrPayload instanceof InteractiveBuilder ? builderOrPayload.build() : builderOrPayload
 			return host.sendMessage(jid, payload, options)
 		},
+		sendOtp: (
+			jid: string,
+			code: string,
+			otpOptions?: OtpTemplateOptions & { buttonId?: string; expiresAt?: number },
+			options?: MiscMessageGenerationOptions
+		) => host.sendMessage(jid, buildOtpMessage(code, otpOptions), options),
+		sendOtpStatus: (
+			jid: string,
+			codeOrMasked: string,
+			status: OtpTerminalStatus,
+			otpOptions?: OtpTemplateOptions,
+			options?: MiscMessageGenerationOptions
+		) => host.sendMessage(jid, buildOtpStatusMessage(codeOrMasked, status, otpOptions), options),
 		sendCarousel: (
 			jid: string,
 			builderOrPayload: CarouselBuilder | AnyMessageContent,

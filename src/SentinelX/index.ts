@@ -10,7 +10,7 @@ export const DEFAULT_SENTINELX_ORIGIN = 'https://tools.sentinelx.me'
 
 export type SentinelXTier = 'developer' | 'free'
 export type SentinelXAuthMode = 'header' | 'query'
-export type SentinelXMediaInput = string | URL | Buffer | Uint8Array
+export type SentinelXMediaInput = string | URL | Buffer | Uint8Array | Blob
 
 export type SentinelXJobProgress = {
 	jobId: string
@@ -55,7 +55,28 @@ export type SentinelXInvokeOptions = {
 	timeoutMs?: number
 }
 
-export type SentinelXReminiFaceOptions = SentinelXInvokeOptions & {
+export type SentinelXDirectUploadOptions = SentinelXInvokeOptions & {
+	/**
+	 * When `true` and media input is binary (`Buffer`, `Uint8Array`, or `Blob`), upload directly to the endpoint
+	 * in a single `multipart/form-data` `POST` request (`-F file=@...`) instead of calling `POST /upload` first.
+	 */
+	directUpload?: boolean
+	/** Custom filename when uploading binary directly via `multipart/form-data` */
+	filename?: string
+	/** Custom MIME type override when uploading binary directly via `multipart/form-data` */
+	mimeType?: string
+}
+
+export type SentinelXMultipartInvokeOptions = SentinelXInvokeOptions & {
+	/** Multipart form field name for the uploaded file (default: `'file'`) */
+	fieldName?: string
+	/** Custom filename for the uploaded file */
+	filename?: string
+	/** Custom MIME type override for the uploaded file */
+	mimeType?: string
+}
+
+export type SentinelXReminiFaceOptions = SentinelXDirectUploadOptions & {
 	/** CodeFormer face restoration fidelity (`0.0` = max enhancement, `1.0` = max identity preservation; server default: `0.65`) */
 	fidelity?: number
 }
@@ -88,6 +109,37 @@ export type SentinelXDownloadResult = {
 	buffer: Buffer
 	mimeType: string
 	url: string
+}
+
+export type SentinelXReminiResult = {
+	url?: string
+	mime?: string
+	mode?: string
+	model?: string
+	faces_restored?: number
+	[key: string]: unknown
+}
+
+export type SentinelXAiImageEditResult = {
+	url?: string
+	mime?: string
+	summary?: string
+	ringkasan?: string
+	edits?: string[]
+	[key: string]: unknown
+}
+
+export type SentinelXWhatsAppBusinessInfo = {
+	number?: string
+	e164?: string
+	country?: string
+	operator?: string
+	account_type?: string
+	is_business?: boolean
+	is_official?: boolean
+	nama_bisnis?: string | null
+	foto_profil?: string | null
+	[key: string]: unknown
 }
 
 export type SentinelXDownloaderMediaItem = {
@@ -266,6 +318,31 @@ const asNonEmptyString = (value: unknown): string | undefined => {
 	return trimmed.length > 0 ? trimmed : undefined
 }
 
+const isBinaryMediaInput = (input: SentinelXMediaInput): input is Buffer | Uint8Array | Blob =>
+	typeof input !== 'string' && !(input instanceof URL)
+
+const appendMediaToForm = (
+	form: FormData,
+	fieldName: string,
+	input: Buffer | Uint8Array | Blob,
+	options: { filename?: string; mimeType?: string }
+): void => {
+	if (input instanceof Blob) {
+		const filename = options.filename ?? 'upload.bin'
+		form.append(fieldName, input, filename)
+		return
+	}
+
+	const buf = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength)
+	const inspected = inspectMediaBuffer(buf)
+	const mime =
+		options.mimeType ?? (inspected.mimeType !== 'application/octet-stream' ? inspected.mimeType : 'image/png')
+	const ext = inspected.ext !== 'bin' ? inspected.ext : 'png'
+	const filename = options.filename ?? `upload.${ext}`
+	const blob = new Blob([new Uint8Array(buf)], { type: mime })
+	form.append(fieldName, blob, filename)
+}
+
 const normalizeOrigin = (raw: string | undefined): URL => {
 	const candidate = (raw ?? DEFAULT_SENTINELX_ORIGIN).trim().replace(/\/+$/, '')
 	const parsed = new URL(candidate)
@@ -332,7 +409,8 @@ const MEDIA_URL_KEYS = [
 	'link',
 	'preview',
 	'gambar',
-	'img'
+	'img',
+	'foto_profil'
 ] as const
 
 const NESTED_MEDIA_CONTAINERS = [
@@ -361,7 +439,8 @@ const EXT_MIME_MAP: Record<string, string> = {
 	'.png': 'image/png',
 	'.jpg': 'image/jpeg',
 	'.jpeg': 'image/jpeg',
-	'.gif': 'image/gif'
+	'.gif': 'image/gif',
+	'.svg': 'image/svg+xml'
 }
 
 const asHttpUrl = (value: unknown): string | undefined => {
@@ -421,7 +500,7 @@ const inferMimeFromKeyOrUrl = (key: string | undefined, url: string): string | u
 		return 'audio/mpeg'
 	}
 
-	if (key === 'image' || key === 'image_url' || key === 'gambar' || key === 'img') {
+	if (key === 'image' || key === 'image_url' || key === 'gambar' || key === 'img' || key === 'foto_profil') {
 		return 'image/jpeg'
 	}
 
@@ -969,20 +1048,7 @@ export class WiersectSentinelXClient {
 
 		const form = new FormData()
 		const fieldName = options.fieldName ?? 'file'
-
-		if (input instanceof Blob) {
-			const filename = options.filename ?? 'upload.bin'
-			form.append(fieldName, input, filename)
-		} else {
-			const buf = Buffer.isBuffer(input) ? input : Buffer.from(input.buffer, input.byteOffset, input.byteLength)
-			const inspected = inspectMediaBuffer(buf)
-			const mime =
-				options.mimeType ?? (inspected.mimeType !== 'application/octet-stream' ? inspected.mimeType : 'image/png')
-			const ext = inspected.ext !== 'bin' ? inspected.ext : 'png'
-			const filename = options.filename ?? `upload.${ext}`
-			const blob = new Blob([new Uint8Array(buf)], { type: mime })
-			form.append(fieldName, blob, filename)
-		}
+		appendMediaToForm(form, fieldName, input, options)
 
 		const res = await this.fetchWithTimeout(url.toString(), {
 			method: 'POST',
@@ -1129,34 +1195,11 @@ export class WiersectSentinelXClient {
 		}
 	}
 
-	/**
-	 * Generic escape-hatch executor for any SentinelX Tool API endpoint (all 230 documented endpoints + future additions).
-	 * Automatically handles async `202` `/job-status` polling when `autoPollAsync` is enabled.
-	 */
-	async invoke<T = unknown>(
-		method: 'GET' | 'POST',
-		path: string,
-		params?: Record<string, unknown>,
-		opts: SentinelXInvokeOptions = {}
+	private async handleToolResponse<T>(
+		res: Response,
+		normalized: string,
+		opts: SentinelXInvokeOptions
 	): Promise<SentinelXResponse<T>> {
-		const normalized = normalizeToolPath(path)
-		const url = new URL(`${this.toolBaseUrl}/${normalized}`)
-		const headers: Record<string, string> = { Accept: 'application/json' }
-		this.buildToolAuth(url, headers)
-
-		const cleaned = cleanParams(params)
-		const init: RequestInit = { method, headers, signal: opts.signal }
-
-		if (method === 'GET') {
-			for (const [key, value] of Object.entries(cleaned)) {
-				url.searchParams.set(key, String(value))
-			}
-		} else {
-			headers['Content-Type'] = 'application/json'
-			init.body = JSON.stringify(cleaned)
-		}
-
-		const res = await this.fetchWithTimeout(url.toString(), init, opts.timeoutMs)
 		const json = await parseJsonPayload(res, `/${normalized}`)
 
 		const jobId =
@@ -1202,6 +1245,77 @@ export class WiersectSentinelXClient {
 			...billing,
 			raw: json
 		}
+	}
+
+	/**
+	 * Generic escape-hatch executor for any SentinelX Tool API endpoint (all 232 local endpoints + future additions).
+	 * Automatically handles async `202` `/job-status` polling when `autoPollAsync` is enabled.
+	 */
+	async invoke<T = unknown>(
+		method: 'GET' | 'POST',
+		path: string,
+		params?: Record<string, unknown>,
+		opts: SentinelXInvokeOptions = {}
+	): Promise<SentinelXResponse<T>> {
+		const normalized = normalizeToolPath(path)
+		const url = new URL(`${this.toolBaseUrl}/${normalized}`)
+		const headers: Record<string, string> = { Accept: 'application/json' }
+		this.buildToolAuth(url, headers)
+
+		const cleaned = cleanParams(params)
+		const init: RequestInit = { method, headers, signal: opts.signal }
+
+		if (method === 'GET') {
+			for (const [key, value] of Object.entries(cleaned)) {
+				url.searchParams.set(key, String(value))
+			}
+		} else {
+			headers['Content-Type'] = 'application/json'
+			init.body = JSON.stringify(cleaned)
+		}
+
+		const res = await this.fetchWithTimeout(url.toString(), init, opts.timeoutMs)
+		return this.handleToolResponse<T>(res, normalized, opts)
+	}
+
+	/**
+	 * Direct `multipart/form-data` `POST` executor (`-F file=@...`) for SentinelX endpoints that accept direct binary
+	 * uploads without a separate `/upload` round-trip (`POST /ai-image`, `POST /tools/remini`, `POST /tools/remini-face`,
+	 * `POST /tools/remini-anime`, etc.). Automatically handles async `202` `/job-status` polling.
+	 */
+	async invokeMultipart<T = unknown>(
+		path: string,
+		file: Buffer | Uint8Array | Blob,
+		params?: Record<string, unknown>,
+		opts: SentinelXMultipartInvokeOptions = {}
+	): Promise<SentinelXResponse<T>> {
+		const normalized = normalizeToolPath(path)
+		const url = new URL(`${this.toolBaseUrl}/${normalized}`)
+		const headers: Record<string, string> = { Accept: 'application/json' }
+		this.buildToolAuth(url, headers)
+
+		const form = new FormData()
+		appendMediaToForm(form, opts.fieldName ?? 'file', file, {
+			filename: opts.filename,
+			mimeType: opts.mimeType
+		})
+
+		const cleaned = cleanParams(params)
+		for (const [key, value] of Object.entries(cleaned)) {
+			form.append(key, String(value))
+		}
+
+		const res = await this.fetchWithTimeout(
+			url.toString(),
+			{
+				method: 'POST',
+				headers,
+				body: form,
+				signal: opts.signal
+			},
+			opts.timeoutMs
+		)
+		return this.handleToolResponse<T>(res, normalized, opts)
 	}
 
 	/**
@@ -1315,9 +1429,22 @@ export class WiersectSentinelXClient {
 		claudeSonnet: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'claude-sonnet', { text }, opts),
 		gpt55: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'gpt-5.5', { text }, opts),
 		gptNano: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'gpt-nano', { text }, opts),
-		editImage: async (media: SentinelXMediaInput, prompt: string, opts?: SentinelXInvokeOptions) => {
-			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
-			return this.invoke('GET', 'ai-image', { url, prompt }, opts)
+		/**
+		 * Local Vision-planned AI image editor (`POST /ai-image`, cost 40): supports 19 visual styles, rembg, DSLR bokeh,
+		 * color splash, sticker outline, HD upscale, YuNet face-aware smart crop, frames, text overlay, and optional
+		 * single-request `directUpload: true` (`multipart/form-data`).
+		 */
+		editImage: async (
+			media: SentinelXMediaInput,
+			prompt: string,
+			opts?: SentinelXDirectUploadOptions
+		): Promise<SentinelXResponse<SentinelXAiImageEditResult>> => {
+			if (opts?.directUpload && isBinaryMediaInput(media)) {
+				return this.invokeMultipart<SentinelXAiImageEditResult>('ai-image', media, { prompt }, opts)
+			}
+
+			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
+			return this.invoke<SentinelXAiImageEditResult>('POST', 'ai-image', { url, prompt }, opts)
 		},
 		math: (text: string, opts?: SentinelXInvokeOptions) => this.invoke('GET', 'math', { text }, opts),
 		simi: (text: string, language?: string, opts?: SentinelXInvokeOptions) =>
@@ -1462,17 +1589,24 @@ export class WiersectSentinelXClient {
 
 	/** Category 4: Image enhancement (4x-UltraSharp, CodeFormer face, RealESRGAN anime), background removal, screenshot, translation & utility tools (`/tools/*`, `/ssweb`, `/translate/*`, `/tts`). */
 	readonly tools = {
-		/** General-purpose 4× photo upscaler (`POST /tools/remini`, `4x-UltraSharp`, up to 3072px, cost 10). */
-		remini: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+		/** General-purpose 4× photo upscaler (`POST /tools/remini`, `4x-UltraSharp`, up to 3072px, supports `directUpload: true`, cost 10). */
+		remini: async (
+			media: SentinelXMediaInput,
+			opts?: SentinelXDirectUploadOptions
+		): Promise<SentinelXResponse<SentinelXReminiResult>> => {
+			if (opts?.directUpload && isBinaryMediaInput(media)) {
+				return this.invokeMultipart<SentinelXReminiResult>('tools/remini', media, undefined, opts)
+			}
+
 			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
-			return this.invoke('POST', 'tools/remini', { url }, opts)
+			return this.invoke<SentinelXReminiResult>('POST', 'tools/remini', { url }, opts)
 		},
-		/** Portrait & group face restoration (`POST /tools/remini-face`, `CodeFormer` + `YuNet 2023` + `4x-UltraSharp`, optional `fidelity` 0.0–1.0 default 0.65, cost 12). */
+		/** Portrait & group face restoration (`POST /tools/remini-face`, `CodeFormer` + `YuNet 2023` + `4x-UltraSharp`, optional `fidelity` 0.0–1.0 default 0.65, supports `directUpload: true`, cost 12). */
 		reminiFace: async (
 			media: SentinelXMediaInput,
 			fidelityOrOpts?: number | SentinelXReminiFaceOptions,
-			opts?: SentinelXInvokeOptions
-		) => {
+			opts?: SentinelXDirectUploadOptions
+		): Promise<SentinelXResponse<SentinelXReminiResult>> => {
 			const invokeOpts = typeof fidelityOrOpts === 'number' ? opts : fidelityOrOpts
 			const rawFidelity = typeof fidelityOrOpts === 'number' ? fidelityOrOpts : fidelityOrOpts?.fidelity
 			if (rawFidelity !== undefined && (!Number.isFinite(rawFidelity) || rawFidelity < 0 || rawFidelity > 1)) {
@@ -1482,13 +1616,29 @@ export class WiersectSentinelXClient {
 				})
 			}
 
+			if (invokeOpts?.directUpload && isBinaryMediaInput(media)) {
+				return this.invokeMultipart<SentinelXReminiResult>(
+					'tools/remini-face',
+					media,
+					{ fidelity: rawFidelity },
+					invokeOpts
+				)
+			}
+
 			const url = await this.resolveMediaUrl(media, 'file', invokeOpts?.signal)
-			return this.invoke('POST', 'tools/remini-face', { url, fidelity: rawFidelity }, invokeOpts)
+			return this.invoke<SentinelXReminiResult>('POST', 'tools/remini-face', { url, fidelity: rawFidelity }, invokeOpts)
 		},
-		/** Anime, manga, game screenshots, 2D illustrations, stickers & logos 4× upscaler (`POST /tools/remini-anime`, `RealESRGAN_x4plus_anime_6B`, up to 4096px, cost 10). */
-		reminiAnime: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
+		/** Anime, manga, game screenshots, 2D illustrations, stickers & logos 4× upscaler (`POST /tools/remini-anime`, `RealESRGAN_x4plus_anime_6B`, up to 4096px, supports `directUpload: true`, cost 10). */
+		reminiAnime: async (
+			media: SentinelXMediaInput,
+			opts?: SentinelXDirectUploadOptions
+		): Promise<SentinelXResponse<SentinelXReminiResult>> => {
+			if (opts?.directUpload && isBinaryMediaInput(media)) {
+				return this.invokeMultipart<SentinelXReminiResult>('tools/remini-anime', media, undefined, opts)
+			}
+
 			const url = await this.resolveMediaUrl(media, 'file', opts?.signal)
-			return this.invoke('POST', 'tools/remini-anime', { url }, opts)
+			return this.invoke<SentinelXReminiResult>('POST', 'tools/remini-anime', { url }, opts)
 		},
 		removebg: async (media: SentinelXMediaInput, opts?: SentinelXInvokeOptions) => {
 			const url = await this.resolveMediaUrl(media, 'image', opts?.signal)
@@ -1643,8 +1793,12 @@ export class WiersectSentinelXClient {
 			this.invoke('GET', 'stalker/tiktok', { username }, opts),
 		telegram: (username: string, opts?: SentinelXInvokeOptions) =>
 			this.invoke('GET', 'stalker/telegram-info', { username }, opts),
-		whatsappBusiness: (number: string, opts?: SentinelXInvokeOptions) =>
-			this.invoke('GET', 'stalker/whatsapp-busines-info', { number }, opts),
+		/** Looks up WhatsApp Business, Official Business, or personal account info directly via public wa.me directory (`GET /stalker/whatsapp-busines-info`). */
+		whatsappBusiness: (
+			number: string,
+			opts?: SentinelXInvokeOptions
+		): Promise<SentinelXResponse<SentinelXWhatsAppBusinessInfo>> =>
+			this.invoke<SentinelXWhatsAppBusinessInfo>('GET', 'stalker/whatsapp-busines-info', { number }, opts),
 		whatsappGroup: (url: string, opts?: SentinelXInvokeOptions) =>
 			this.invoke('GET', 'stalker/whatsapp-group', { url }, opts),
 		mobileLegends: (userId: string, server: string, opts?: SentinelXInvokeOptions) =>
@@ -1864,7 +2018,7 @@ export type SentinelXPluginOptions = SentinelXClientOptions & {
 	downloadMediaAsBuffer?: boolean
 	/** Maximum number of media slides sent for multi-item downloader responses like `!ig` (default: `5`) */
 	maxMediaItems?: number
-	/** Reveal game answers in built-in `!caklontong` / `!tebakkata` / `!tebakgambar` / `!tebakbendera` messages (default: `false`) */
+	/** Reveal game answers in built-in `!caklontong` / `!tebakkata` / `!tebakgambar` / `!tebakbendera` / `!tebaklagu` / `!tebakkabupaten` messages (default: `false`) */
 	showGameAnswer?: boolean
 	/** Optional callback invoked when a game command fetches a question, allowing custom quiz session tracking */
 	onGameQuestion?: (
@@ -2036,8 +2190,8 @@ const formatGamePrompt = (title: string, q: SentinelXGameQuestion, showAnswer: b
 /**
  * Opt-in `WiersectPlugin` mounting selectable SentinelX Tools bot commands (`!brat`, `!ttp`, `!remini`,
  * `!reminiface`, `!reminianime`, `!removebg`, `!ocr`, `!ssweb`, `!tiktok`, `!ig`, `!fb`, `!twitter`, `!ytmp4`,
- * `!sxai`, `!gempa`, `!kbbi`, `!jadwalsholat`, `!doa`, `!caklontong`, `!tebakkata`, `!tebakgambar`,
- * `!tebakbendera`) with full teardown support via `client.unregister('wiersect:sentinelx')`.
+ * `!sxai`, `!editimg`, `!gempa`, `!kbbi`, `!jadwalsholat`, `!doa`, `!caklontong`, `!tebakkata`, `!tebakgambar`,
+ * `!tebakbendera`, `!tebaklagu`, `!tebakkabupaten`) with full teardown support via `client.unregister('wiersect:sentinelx')`.
  */
 export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectPlugin => {
 	const enabled = new Set<SentinelXPluginCategory>(options.categories ?? DEFAULT_PLUGIN_CATEGORIES)
@@ -2139,15 +2293,14 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 						}
 
 						const res = await sx.tools.reminiFace(buf, fidelity)
-						await replyMediaFromResult(
-							client,
-							ctx,
-							sx,
-							res,
-							'image',
-							'HD Wajah oleh SentinelX CodeFormer',
-							downloadAsBuffer
-						)
+						const facesRestored =
+							isRecord(res.data) && typeof res.data.faces_restored === 'number' && res.data.faces_restored > 0
+								? res.data.faces_restored
+								: undefined
+						const caption = facesRestored
+							? `HD Wajah oleh SentinelX CodeFormer (${facesRestored} wajah direstorasi)`
+							: 'HD Wajah oleh SentinelX CodeFormer'
+						await replyMediaFromResult(client, ctx, sx, res, 'image', caption, downloadAsBuffer)
 					}
 				)
 
@@ -2330,6 +2483,31 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					const res = await sx.ai.chat(prompt)
 					await ctx.reply(extractTextReply(res.data) || 'AI tidak mengembalikan jawaban.')
 				})
+
+				addCmd(
+					'editimg',
+					'Edit foto berbasis prompt AI lokal (19 gaya, bokeh, rembg, HD, crop) via SentinelX',
+					'Reply/kirim foto dengan !editimg <prompt>',
+					async ctx => {
+						const prompt = ctx.argText.trim()
+						if (!prompt) {
+							await ctx.reply('Gunakan: Reply/kirim foto dengan !editimg <prompt>')
+							return
+						}
+
+						const buf = await getInputMediaBuffer(ctx)
+						if (!buf) {
+							await ctx.reply('Kirim atau reply gambar dengan perintah !editimg <prompt>')
+							return
+						}
+
+						const res = await sx.ai.editImage(buf, prompt)
+						const summary =
+							(isRecord(res.data) && (asNonEmptyString(res.data.summary) ?? asNonEmptyString(res.data.ringkasan))) ||
+							'Edit AI oleh SentinelX'
+						await replyMediaFromResult(client, ctx, sx, res, 'image', summary, downloadAsBuffer)
+					}
+				)
 			}
 
 			if (enabled.has('info')) {
@@ -2398,6 +2576,32 @@ export const sentinelxPlugin = (options: SentinelXPluginOptions = {}): WiersectP
 					const caption = formatGamePrompt('Tebak Bendera', q, showGameAnswer) ?? '*Tebak Bendera*'
 					await replyMediaFromResult(client, ctx, sx, res, 'image', caption, downloadAsBuffer)
 				})
+
+				addCmd('tebaklagu', 'Main Tebak Lagu (audio preview Apple iTunes) via SentinelX', '!tebaklagu', async ctx => {
+					const res = await sx.games.play('tebaklagu')
+					const q = extractGameQuestion(res)
+					await options.onGameQuestion?.(ctx, 'tebaklagu', q)
+					await replyMediaFromResult(client, ctx, sx, res, 'audio', undefined, downloadAsBuffer)
+					if (res.url) {
+						const prompt = formatGamePrompt('Tebak Lagu', q, showGameAnswer)
+						if (prompt) {
+							await ctx.reply(prompt)
+						}
+					}
+				})
+
+				addCmd(
+					'tebakkabupaten',
+					'Main Tebak Kabupaten/Kota Indonesia (lambang resmi) via SentinelX',
+					'!tebakkabupaten',
+					async ctx => {
+						const res = await sx.games.play('tebakkabupaten')
+						const q = extractGameQuestion(res)
+						await options.onGameQuestion?.(ctx, 'tebakkabupaten', q)
+						const caption = formatGamePrompt('Tebak Kabupaten', q, showGameAnswer) ?? '*Tebak Kabupaten*'
+						await replyMediaFromResult(client, ctx, sx, res, 'image', caption, downloadAsBuffer)
+					}
+				)
 			}
 
 			return () => {

@@ -7,7 +7,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-ESM%20%2B%20Types-3178c6?logo=typescript)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](./LICENSE)
 
-**Modular, zero-backdoor WhatsApp Multi-Device Ultra Platform (`v4.2.6`)** — a complete, production-hardened WhatsApp automation, AI agent, interactive UI, CRM, RBAC, commerce, media, security, and multi-account fleet platform shipping **45 tree-shakeable ESM subpath exports**, an official `wacore` CLI binary, **9 pluggable session backends**, an optional opt-in **SentinelX Tools** ecosystem (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
+**Modular, zero-backdoor WhatsApp Multi-Device Ultra Platform (`v4.2.7`)** — a complete, production-hardened WhatsApp automation, AI agent, interactive UI, native OTP verification, CRM, RBAC, commerce, media, security, and multi-account fleet platform shipping **46 tree-shakeable ESM subpath exports**, an official `wacore` CLI binary, **9 pluggable session backends**, an optional opt-in **SentinelX Tools** ecosystem (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
 
 > Distributed under the **MIT License**. See [LICENSE](./LICENSE).
 
@@ -31,7 +31,7 @@
 12. [Resilience, Multi-Account Fleet, HTTP Bridge, Web Dashboard & Chaos Testing](#resilience-multi-account-fleet-http-bridge-web-dashboard--chaos-testing)
 13. [Opt-In SentinelX Tools Ecosystem (`@wiersect/wacore/sentinelx`)](#opt-in-sentinelx-tools-ecosystem-wiersectwacoresentinelx)
 14. [Official `wacore` CLI (`npx wacore`)](#official-wacore-cli-npx-wacore)
-15. [Complete 45 ESM Subpath Exports Reference](#complete-45-esm-subpath-exports-reference)
+15. [Complete 46 ESM Subpath Exports Reference](#complete-46-esm-subpath-exports-reference)
 16. [Runnable Examples & Development](#runnable-examples--development)
 
 ---
@@ -78,7 +78,7 @@ Requires **Node.js `>= 20.0.0`** (ESM `"type": "module"`).
 npm install @wiersect/wacore
 
 # Or install directly from a GitHub Release tarball
-npm install https://github.com/wiersect/wacore/releases/download/v4.2.6/wiersect-wacore-4.2.6.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v4.2.7/wiersect-wacore-4.2.7.tgz
 ```
 
 ### Optional Peer Dependencies
@@ -339,6 +339,39 @@ const carousel = createCarousel()
 	.build()
 
 await client.sendMessage(ctx.chat, carousel)
+```
+
+### Native OTP Verification Cards & Lifecycle Engine (`@wiersect/wacore/otp`)
+
+Standalone, zero-SentinelX WhatsApp OTP verification with native **`Salin kode` / `Copy code` (`cta_copy`)** buttons, automatic expiration & used-state transitions into muted gray footer cards (`"Kode ini sudah kedaluwarsa."` / `"Kode ini sudah digunakan."` with copy button removed), salted HMAC-SHA256 hash storage (zero plaintext persisted to SQLite), resend cooldowns, sliding rate limits, and brute-force lockout:
+
+```ts
+import { createOtpManager, createSqliteOtpManager } from '@wiersect/wacore/otp'
+
+// Stateless one-liner directly on client.messages
+await client.messages.sendOtp(userJid, '781601', { ttlMs: 5 * 60_000, locale: 'id' })
+
+// Full auto-expiring & verify-on-use lifecycle manager (in-memory or SQLite)
+const otp = await createSqliteOtpManager('./store.db', client, {
+	digits: 6,
+	ttlMs: 5 * 60_000, // 5 minutes
+	maxAttempts: 5,
+	cooldownMs: 60_000,
+	locale: 'id', // 'id' | 'en'
+	onExpire: 'replace', // 'replace' | 'notify' | 'revoke' | 'edit' | 'none'
+	onUsed: 'replace'
+})
+
+// 1. Sends "*781601* adalah kode verifikasi Anda..." + gray footer + native "Salin kode" button
+const issued = await otp.issue(userJid, { purpose: 'login' })
+
+// 2. When the user submits the code: verifies in constant time and automatically updates
+//    the WhatsApp bubble to a button-less gray footer card ("Kode ini sudah digunakan.")
+//    (or automatically flips to "Kode ini sudah kedaluwarsa." once ttlMs elapses!)
+const check = await otp.verify(userJid, submittedCode, { purpose: 'login' })
+if (!check.ok) {
+	console.log('OTP rejected:', check.reason, check.attemptsRemaining)
+}
 ```
 
 ### Stickers with WhatsApp EXIF Metadata, Media Inspector, FFmpeg Transcoding & vCard 3.0
@@ -619,14 +652,16 @@ await harness.close()
 
 ## Opt-In SentinelX Tools Ecosystem (`@wiersect/wacore/sentinelx`)
 
-`@wiersect/wacore/sentinelx` is a **100% opt-in** integration for [`https://tools.sentinelx.me`](https://tools.sentinelx.me) (**232 endpoints across 18 categories**). If you do not configure `sentinelx` or import `@wiersect/wacore/sentinelx`, it adds **zero network calls and zero runtime overhead**.
+`@wiersect/wacore/sentinelx` is a **100% opt-in** integration for [`https://tools.sentinelx.me`](https://tools.sentinelx.me) (**232/232 native local endpoints across 18 categories** with zero third-party fallback). If you do not configure `sentinelx` or import `@wiersect/wacore/sentinelx`, it adds **zero network calls and zero runtime overhead**.
 
 ### Highlights
-- **18 Typed Categories & 232 Endpoints:** `ai`, `downloader`, `maker`, `tools`, `convert`, `games`, `islami`, `info`, `news`, `stalker`, `search`, `primbon`, `random`, `anime`, `sound`, `text`, `textpro`, `database`, plus generic `sx.invoke(method, path, params)`.
-- **3 SOTA Local ONNX HD Enhancers (`tools.remini`, `tools.reminiFace`, `tools.reminiAnime`):** `4x-UltraSharp` general photo upscaling (`tools/remini`, 4× up to 3072px, cost 10), `CodeFormer` + `YuNet 2023` + `4x-UltraSharp` portrait/group face restoration (`tools/remini-face`, optional `fidelity` `0.0–1.0` default `0.65`, auto-fallback when no face detected, cost 12), and `RealESRGAN_x4plus_anime_6B` anime/manga/game/2D/sticker upscaling (`tools/remini-anime`, 4× up to 4096px, cost 10).
-- **Zero-Boilerplate Media & Async Handling:** Passing a raw WhatsApp `Buffer` to `[Upload]` tools (`tools.remini`, `tools.reminiFace`, `tools.reminiAnime`, `tools.removebg`, `convert.ocr`, `ai.editImage`, `maker.qc`, `maker.welcome`, etc.) automatically uploads via multipart field `'file'` (`POST /api/v1/upload`, 0 quota cost), transparently polls `202` async jobs (`/job-status` with `quotaRefunded` detection), and exposes `res.cost` & `res.quotaLeft`.
+- **18 Typed Categories & 232 Local Endpoints:** `ai`, `downloader`, `maker`, `tools`, `convert`, `games`, `islami`, `info`, `news`, `stalker`, `search`, `primbon`, `random`, `anime`, `sound`, `text`, `textpro`, `database`, plus generic `sx.invoke(method, path, params)` and single-request multipart `sx.invokeMultipart(path, file, params)`.
+- **Local Vision AI Image Editor (`ai.editImage`, `POST /api/v1/ai-image`):** Powered by SentinelX's local Vision Planner + Python engine (19 visual styles, rembg, DSLR bokeh, color splash, sticker outline, HD upscale, YuNet face-aware crop, frames, text overlay) with edit summary reporting and optional `{ directUpload: true }` multipart upload.
+- **3 SOTA Local ONNX HD Enhancers (`tools.remini`, `tools.reminiFace`, `tools.reminiAnime`):** `4x-UltraSharp` general photo upscaling (`tools/remini`, 4× up to 3072px, cost 10), `CodeFormer` + `YuNet 2023` + `4x-UltraSharp` portrait/group face restoration (`tools/remini-face`, optional `fidelity` `0.0–1.0` default `0.65`, `faces_restored` telemetry, auto-fallback when no face detected, cost 12), and `RealESRGAN_x4plus_anime_6B` anime/manga/game/2D/sticker upscaling (`tools/remini-anime`, 4× up to 4096px, cost 10) — all supporting both URL/auto-upload and single-request `{ directUpload: true }`.
+- **Zero-Boilerplate Media & Async Handling:** Passing a raw WhatsApp `Buffer` to `[Upload]` tools automatically uploads via multipart field `'file'` (`POST /api/v1/upload`, 0 quota cost) — or streams directly in one request when `directUpload: true` is passed — transparently polls `202` async jobs (`/job-status` with `quotaRefunded` detection), and exposes `res.cost` & `res.quotaLeft`.
+- **Native WhatsApp Business Directory Lookup (`stalker.whatsappBusiness`):** Resolves E.164 normalization, country, Indonesian carrier, account classification (Official Business / Business / Personal), `nama_bisnis`, and `foto_profil` directly from SentinelX's native local directory lookup.
 - **Rich Downloader Metadata & Multi-Slide Carousels:** `extractDownloaderMedia()` & `formatDownloaderCaption()` parse creator info, duration, and nullable engagement metrics (`views`, `likes`, `comments`, `shares` — skipping `null` hidden stats while keeping genuine `0`), detect MIME from `result[].type` & `ext`, and handle multi-item photo/video carousels.
-- **Normalized Games & Default Welcome Avatars:** `sx.games.play()` automatically unwraps nested `data.data` payloads across all game banks (including `tebakgambar`, `tebakbendera`, `tebakgame`, `tebakkabupaten`, `tebaklagu`, `family100`, `caklontong`), and `maker.welcome()` / `maker.goodbye()` accept optional or empty `pp` (`''`) to fall back to SentinelX's built-in default avatar.
+- **Normalized Games & Upgraded Official Media Banks:** `sx.games.play()` automatically unwraps nested `data.data` payloads across all game banks (including `tebaklagu` with Apple iTunes HTTPS `.m4a` audio previews, `tebakkabupaten` with Wikimedia Commons official regency emblems, `tebakgambar`, `tebakbendera`, `tebakgame`, `family100`, `caklontong`), and `maker.welcome()` / `maker.goodbye()` accept optional or empty `pp` (`''`) to fall back to SentinelX's built-in default avatar.
 - **Scoped Account API (`/api/account/v1`):** Full support for `accountKey: 'sxa_...'` (`getProfile`, `getQuota`, `listPackages`, `purchasePackage`, `listTransactions`, IP whitelist management, `revokeToken`).
 
 ```ts
@@ -644,8 +679,8 @@ const client = await connectWiersect({
 // 1) Instant opt-in command packs (pick only the categories you want)
 // Maker: !brat, !ttp (auto WebP stickers) | Tools: !remini, !reminiface [fidelity], !reminianime, !removebg, !ocr, !ssweb
 // Downloader: !tiktok, !ig, !fb, !twitter, !ytmp4 (with engagement captions & multi-slide)
-// AI: !sxai | Info: !gempa, !kbbi | Islami: !jadwalsholat, !doa
-// Games: !caklontong, !tebakkata, !tebakgambar, !tebakbendera
+// AI: !sxai, !editimg | Info: !gempa, !kbbi | Islami: !jadwalsholat, !doa
+// Games: !caklontong, !tebakkata, !tebakgambar, !tebakbendera, !tebaklagu, !tebakkabupaten
 await client.register(
 	sentinelxPlugin({
 		categories: ['maker', 'tools', 'downloader', 'games'],
@@ -682,7 +717,7 @@ client.router.command('hd', async ctx => {
 
 ---
 
-## Complete 45 ESM Subpath Exports Reference
+## Complete 46 ESM Subpath Exports Reference
 
 | Category | Subpath Import | Key Exports |
 | --- | --- | --- |
@@ -707,7 +742,8 @@ client.router.command('hd', async ctx => {
 | | `@wiersect/wacore/crm` | `createHelpdesk`, `WiersectHelpdesk`, live-agent takeover, SLA & CSAT analytics |
 | | `@wiersect/wacore/campaigns` | `createCampaignManager`, tags, `STOP`/`BERHENTI` opt-out, spintax A/B broadcasts |
 | | `@wiersect/wacore/i18n` | `createI18n`, phone-prefix auto locale detection & interpolation |
-| **Media & Rich UI** | `@wiersect/wacore/interactive` | `Buttons`, `createInteractive`, `createCarousel`, Flows, button response parser |
+| **Media & Rich UI** | `@wiersect/wacore/interactive` | `Buttons` (incl. `Buttons.otpCopy`), `createInteractive`, `createCarousel`, Flows, button response parser |
+| | `@wiersect/wacore/otp` | `createOtpManager`, `createSqliteOtpManager`, `buildOtpMessage`, `buildOtpStatusMessage`, `generateOtpCode` |
 | | `@wiersect/wacore/media` | `sendStickerMessage`, `prepareStickerBuffer`, `injectStickerExif`, `extractStickerExif`, pure-JS PTT waveform |
 | | `@wiersect/wacore/transcode` | `inspectMediaBuffer`, `transcodeToWebpSticker`, `transcodeToOpusPtt` |
 | | `@wiersect/wacore/contacts` | `buildVCard`, `parseVCard`, vCard 3.0 contact helpers |
