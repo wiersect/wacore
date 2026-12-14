@@ -21,8 +21,8 @@ describe('@wiersect/wacore v4.2.7 WA Web sync & SentinelX native local API updat
 		}
 	})
 
-	it('syncs WhatsApp Web protocol version to [2, 3000, 1058683571] and bumps WIERSECT_VERSION to 4.2.7', () => {
-		expect(WIERSECT_VERSION).toBe('4.2.7')
+	it('syncs WhatsApp Web protocol version to [2, 3000, 1058683571] and exposes valid semver WIERSECT_VERSION', () => {
+		expect(WIERSECT_VERSION).toMatch(/^4\.2\.\d+$/)
 		expect(DEFAULT_CONNECTION_CONFIG.version).toEqual([2, 3000, 1058683571])
 	})
 

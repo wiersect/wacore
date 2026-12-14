@@ -2,6 +2,17 @@ import { toContactMessagePayload, type VCardBuilder, type VCardInput } from '../
 import { CarouselBuilder, InteractiveBuilder } from '../Interactive/fluent'
 import type { AlbumItemInput, SendAlbumOptions, StatusMentionOptions, StickerConversionOptions } from '../Media'
 import { buildOtpMessage, buildOtpStatusMessage, type OtpTemplateOptions, type OtpTerminalStatus } from '../Otp'
+import {
+	editRichResponse,
+	type RichEditOptions,
+	type RichHtmlArtifactSendOptions,
+	type RichHtmlSendOptions,
+	type RichResponseBuilder,
+	type RichSendOptions,
+	sendRichHtml,
+	sendRichHtmlArtifact,
+	sendRichResponse
+} from '../Rich'
 import type { BroadcastOptions, BroadcastResult } from '../Scheduler'
 import type { makeCommunitiesSocket } from '../Socket/communities'
 import type {
@@ -96,6 +107,20 @@ export const createWiersectCoordinators = (host: CoordinatorHost) => {
 			otpOptions?: OtpTemplateOptions,
 			options?: MiscMessageGenerationOptions
 		) => host.sendMessage(jid, buildOtpStatusMessage(codeOrMasked, status, otpOptions), options),
+		sendRichResponse: (
+			jid: string,
+			builderOrFn: RichResponseBuilder | ((builder: RichResponseBuilder) => unknown),
+			options?: RichSendOptions
+		) => sendRichResponse(host, jid, builderOrFn, options),
+		sendRichHtml: (jid: string, html: string, options?: RichHtmlSendOptions) => sendRichHtml(host, jid, html, options),
+		sendRichHtmlArtifact: (jid: string, html: string, options?: RichHtmlArtifactSendOptions) =>
+			sendRichHtmlArtifact(host, jid, html, options),
+		editRichResponse: (
+			jid: string,
+			targetMessageId: string,
+			builderOrFn: RichResponseBuilder | ((builder: RichResponseBuilder) => unknown),
+			options?: RichEditOptions
+		) => editRichResponse(host, jid, targetMessageId, builderOrFn, options),
 		sendCarousel: (
 			jid: string,
 			builderOrPayload: CarouselBuilder | AnyMessageContent,

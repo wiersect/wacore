@@ -85,11 +85,13 @@ import type {
 	AuthenticationState,
 	BaileysEventMap,
 	GroupMetadata,
+	MessageRelayOptions,
 	MiscMessageGenerationOptions,
 	ParticipantAction,
 	PollMessageOptions,
 	SocketStatus,
 	UserFacingSocketConfig,
+	WAMediaUploadFunction,
 	WAMessage,
 	WAMessageKey,
 	WAPresence
@@ -112,6 +114,8 @@ export type OfflineTransportOverrides = {
 	) => Promise<{ status: string; jid: string; content?: unknown }[]>
 	groupMetadata?: (jid: string) => Promise<GroupMetadata>
 	sendPresenceUpdate?: (type: WAPresence, toJid?: string) => Promise<void>
+	relayMessage?: (jid: string, message: proto.IMessage, options: MessageRelayOptions) => Promise<string>
+	waUploadToServer?: WAMediaUploadFunction
 }
 
 export type WiersectClientConfig = UserFacingSocketConfig & {
@@ -414,6 +418,8 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		sock.groupParticipantsUpdate) as typeof sock.groupParticipantsUpdate
 	const effectiveGroupMetadata = offlineTransport?.groupMetadata ?? sock.groupMetadata
 	const effectiveSendPresenceUpdate = offlineTransport?.sendPresenceUpdate ?? sock.sendPresenceUpdate
+	const effectiveRelayMessage = offlineTransport?.relayMessage ?? sock.relayMessage
+	const effectiveWaUploadToServer = offlineTransport?.waUploadToServer ?? sock.waUploadToServer
 
 	const queuedSendMessage = async (
 		jid: string,
@@ -836,6 +842,8 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 		groupParticipantsUpdate: effectiveGroupParticipantsUpdate,
 		groupMetadata: effectiveGroupMetadata,
 		sendPresenceUpdate: effectiveSendPresenceUpdate,
+		relayMessage: effectiveRelayMessage,
+		waUploadToServer: effectiveWaUploadToServer,
 		sendAlbum,
 		sendSticker,
 		sendStatusMention,
@@ -952,6 +960,8 @@ export const createWiersectClient = (config: WiersectClientConfig) => {
 			groupParticipantsUpdate: effectiveGroupParticipantsUpdate,
 			groupMetadata: effectiveGroupMetadata,
 			sendPresenceUpdate: effectiveSendPresenceUpdate,
+			relayMessage: effectiveRelayMessage,
+			waUploadToServer: effectiveWaUploadToServer,
 			store,
 			sendQueue,
 			router,

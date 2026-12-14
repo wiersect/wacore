@@ -7,7 +7,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-ESM%20%2B%20Types-3178c6?logo=typescript)](https://www.typescriptlang.org/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-10b981)](./LICENSE)
 
-**Modular, zero-backdoor WhatsApp Multi-Device Ultra Platform (`v4.2.7`)** — a complete, production-hardened WhatsApp automation, AI agent, interactive UI, native OTP verification, CRM, RBAC, commerce, media, security, and multi-account fleet platform shipping **46 tree-shakeable ESM subpath exports**, an official `wacore` CLI binary, **9 pluggable session backends**, an optional opt-in **SentinelX Tools** ecosystem (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
+**Modular, zero-backdoor WhatsApp Multi-Device Ultra Platform (`v4.2.8`)** — a complete, production-hardened WhatsApp automation, AI agent, interactive UI, native OTP verification, Rich Interactive HTML apps, CRM, RBAC, commerce, media, security, and multi-account fleet platform shipping **47 tree-shakeable ESM subpath exports**, an official `wacore` CLI binary, **9 pluggable session backends**, an optional opt-in **SentinelX Tools** ecosystem (`@wiersect/wacore/sentinelx`), and **zero added runtime npm dependencies**.
 
 > Distributed under the **MIT License**. See [LICENSE](./LICENSE).
 
@@ -31,7 +31,7 @@
 12. [Resilience, Multi-Account Fleet, HTTP Bridge, Web Dashboard & Chaos Testing](#resilience-multi-account-fleet-http-bridge-web-dashboard--chaos-testing)
 13. [Opt-In SentinelX Tools Ecosystem (`@wiersect/wacore/sentinelx`)](#opt-in-sentinelx-tools-ecosystem-wiersectwacoresentinelx)
 14. [Official `wacore` CLI (`npx wacore`)](#official-wacore-cli-npx-wacore)
-15. [Complete 46 ESM Subpath Exports Reference](#complete-46-esm-subpath-exports-reference)
+15. [Complete 47 ESM Subpath Exports Reference](#complete-47-esm-subpath-exports-reference)
 16. [Runnable Examples & Development](#runnable-examples--development)
 
 ---
@@ -78,7 +78,7 @@ Requires **Node.js `>= 20.0.0`** (ESM `"type": "module"`).
 npm install @wiersect/wacore
 
 # Or install directly from a GitHub Release tarball
-npm install https://github.com/wiersect/wacore/releases/download/v4.2.7/wiersect-wacore-4.2.7.tgz
+npm install https://github.com/wiersect/wacore/releases/download/v4.2.8/wiersect-wacore-4.2.8.tgz
 ```
 
 ### Optional Peer Dependencies
@@ -373,6 +373,51 @@ if (!check.ok) {
 	console.log('OTP rejected:', check.reason, check.attemptsRemaining)
 }
 ```
+
+### Rich Interactive HTML Apps & Meta AI Rich Responses (`@wiersect/wacore/rich`)
+
+Send inline interactive HTML5/CSS/JS widgets & mini-games (such as 2048, slot machines, music searchers, or dashboards), encrypted HTML file artifacts, syntax-highlighted code blocks, tables, LaTeX, and maps using WhatsApp's `botForwardedMessage` → `richResponseMessage` (`AIRichResponseMessage` / `GenAIUnifiedResponse`) protocol:
+
+```ts
+import { createRichResponse, extractRichResponse } from '@wiersect/wacore/rich'
+
+// 1) One-liner inline interactive HTML5/JS mini-app inside the chat bubble
+await client.messages.sendRichHtml(
+	userJid,
+	`<div style="padding:16px;background:#0f172a;color:#fff;font-family:system-ui">
+		<h3>Mini Counter</h3>
+		<button onclick="this.textContent=Number(this.textContent)+1">0</button>
+	</div>`,
+	{
+		title: 'Wiersect Mini App',
+		height: 360,
+		scrollControls: true,
+		fallbackText: 'Buka di WhatsApp versi terbaru untuk menampilkan widget interaktif.'
+	}
+)
+
+// 2) Encrypted HTML file artifact uploaded via WhatsApp CDN (GenAIFilePrimitive)
+await client.messages.sendRichHtmlArtifact(userJid, '<html><body><h1>Interactive Artifact</h1></body></html>', {
+	fileName: 'game.html',
+	title: 'Mini Game'
+})
+
+// 3) Rich Markdown, syntax-highlighted Code, Tables, LaTeX & Maps with live edit
+const sent = await client.messages.sendRichResponse(userJid, rich =>
+	rich
+		.title('System Report')
+		.markdown('**All services healthy**')
+		.code('const latencyMs = 12\nconsole.log("OK")', 'typescript')
+		.table([['Service', 'Status'], ['API', 'UP'], ['SQLite', 'UP']])
+		.latex('E = mc^2')
+		.footer('Powered by @wiersect/wacore')
+)
+
+// Update the sent Rich Response bubble in place
+await client.messages.editRichResponse(userJid, sent.key.id!, createRichResponse().markdown('**Updated Report**'))
+```
+
+> **Protocol note:** Inline HTML WebViews rely on WhatsApp's internal Meta AI Rich Response primitive (`botForwardedMessage` + `GenAIaeacdsnwHtmlPrimitive`), so rendering depends on the recipient's WhatsApp client version and may display an untrusted-media download confirmation prompt before opening.
 
 ### Stickers with WhatsApp EXIF Metadata, Media Inspector, FFmpeg Transcoding & vCard 3.0
 
@@ -717,7 +762,7 @@ client.router.command('hd', async ctx => {
 
 ---
 
-## Complete 46 ESM Subpath Exports Reference
+## Complete 47 ESM Subpath Exports Reference
 
 | Category | Subpath Import | Key Exports |
 | --- | --- | --- |
@@ -744,6 +789,7 @@ client.router.command('hd', async ctx => {
 | | `@wiersect/wacore/i18n` | `createI18n`, phone-prefix auto locale detection & interpolation |
 | **Media & Rich UI** | `@wiersect/wacore/interactive` | `Buttons` (incl. `Buttons.otpCopy`), `createInteractive`, `createCarousel`, Flows, button response parser |
 | | `@wiersect/wacore/otp` | `createOtpManager`, `createSqliteOtpManager`, `buildOtpMessage`, `buildOtpStatusMessage`, `generateOtpCode` |
+| | `@wiersect/wacore/rich` | `createRichResponse`, `sendRichHtml`, `sendRichHtmlArtifact`, `sendRichResponse`, `editRichResponse`, `extractRichResponse` |
 | | `@wiersect/wacore/media` | `sendStickerMessage`, `prepareStickerBuffer`, `injectStickerExif`, `extractStickerExif`, pure-JS PTT waveform |
 | | `@wiersect/wacore/transcode` | `inspectMediaBuffer`, `transcodeToWebpSticker`, `transcodeToOpusPtt` |
 | | `@wiersect/wacore/contacts` | `buildVCard`, `parseVCard`, vCard 3.0 contact helpers |

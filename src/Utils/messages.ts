@@ -1090,6 +1090,7 @@ export const normalizeMessageContent = (content: WAMessageContent | null | undef
 			message?.statusMentionMessage ||
 			message?.groupStatusMentionMessage ||
 			message?.botInvokeMessage ||
+			message?.botForwardedMessage ||
 			message?.lottieStickerMessage
 		)
 	}

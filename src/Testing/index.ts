@@ -1,11 +1,13 @@
 import { Boom } from '@hapi/boom'
 import type { AddressInfo } from 'node:net'
 import P from 'pino'
+import type { proto } from 'protococktail'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { createWiersectClient, type WiersectClient, type WiersectClientConfig } from '../Client'
 import { useMemoryAuthState } from '../Session'
 import type {
 	AnyMessageContent,
+	MessageRelayOptions,
 	MiscMessageGenerationOptions,
 	ParticipantAction,
 	WAMessage,
@@ -20,6 +22,14 @@ export type HarnessOutboxEntry = {
 	content: AnyMessageContent
 	options?: MiscMessageGenerationOptions
 	message: WAMessage
+	timestamp: number
+}
+
+export type HarnessRelayedEntry = {
+	jid: string
+	message: proto.IMessage
+	options: MessageRelayOptions
+	messageId: string
 	timestamp: number
 }
 
@@ -88,6 +98,7 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 	memAuth.state.creds.me = { id: botJid, name: botName }
 
 	const outbox: HarnessOutboxEntry[] = []
+	const relayed: HarnessRelayedEntry[] = []
 	const rejectedCalls: { callId: string; callFrom: string }[] = []
 	const readKeys: WAMessageKey[] = []
 	const groupActions: HarnessGroupAction[] = []
@@ -164,6 +175,27 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 			}),
 			sendPresenceUpdate: async (type, jid) => {
 				presenceUpdates.push({ type, jid })
+			},
+			relayMessage: async (jid, message, relayOpts) => {
+				const messageId = relayOpts.messageId ?? `MOCK-RELAY-${++seq}`
+				relayed.push({
+					jid,
+					message,
+					options: relayOpts,
+					messageId,
+					timestamp: Date.now()
+				})
+				return messageId
+			},
+			waUploadToServer: async (_filePath, opts) => {
+				const id = ++seq
+				const directPath = `/v/t62.7119-24/mock-${opts.mediaType}-${id}.enc`
+				return {
+					mediaUrl: `https://mmg.whatsapp.net${directPath}`,
+					directPath,
+					meta_hmac: undefined,
+					ts: Math.floor(Date.now() / 1000)
+				}
 			}
 		}
 	})
@@ -342,6 +374,7 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 	return {
 		client,
 		outbox,
+		relayed,
 		rejectedCalls,
 		readKeys,
 		groupActions,
@@ -353,8 +386,12 @@ export const createWiersectTestHarness = (options: WiersectTestHarnessOptions = 
 		injectCall,
 		injectPollVote,
 		lastSent: () => outbox[outbox.length - 1],
+		lastRelayed: () => relayed[relayed.length - 1],
 		clearOutbox: () => {
 			outbox.splice(0, outbox.length)
+		},
+		clearRelayed: () => {
+			relayed.splice(0, relayed.length)
 		},
 		waitForOutbox,
 		close: async () => {

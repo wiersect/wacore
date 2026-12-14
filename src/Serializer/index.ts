@@ -221,6 +221,16 @@ export const unwrapMessageContent = (content: proto.IMessage | null | undefined)
 			continue
 		}
 
+		if (current.botInvokeMessage?.message) {
+			current = current.botInvokeMessage.message
+			continue
+		}
+
+		if (current.botForwardedMessage?.message) {
+			current = current.botForwardedMessage.message
+			continue
+		}
+
 		break
 	}
 
@@ -303,6 +313,10 @@ export const extractMessageText = (content: proto.IMessage | null | undefined): 
 		unwrapped.pollCreationMessageV3?.name ||
 		unwrapped.pollCreationMessageV5?.name ||
 		unwrapped.eventMessage?.name ||
+		unwrapped.richResponseMessage?.submessages
+			?.map(sub => sub.messageText || sub.latexMetadata?.text || '')
+			.filter(Boolean)
+			.join('\n') ||
 		''
 	)
 }
